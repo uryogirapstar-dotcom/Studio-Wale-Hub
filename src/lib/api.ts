@@ -1,0 +1,472 @@
+import type {
+  AdminOverviewResponse,
+  AdminStatusResponse,
+  GuestAccountSummary,
+  GuestDashboardResponse,
+  GuestInitResponse,
+  GuestLoginResponse,
+  GuestProfileUpdatePayload,
+  OrderRecord,
+  OrderStatus,
+  PaymentRequestRecord,
+  PaymentSettings,
+  PlatformCategory,
+  ReferralSettings,
+  ReferralSummaryResponse,
+  ServiceItem,
+  SupportSettings,
+  SupportTicketRecord,
+  TicketStatus,
+} from '../types';
+
+export interface StoredGuestCredentials {
+  guestId: string;
+  guestKey: string;
+  recoveryCode: string;
+}
+
+const GUEST_STORAGE_KEY = 'swh_guest_credentials_v1';
+
+export function loadStoredGuest(): StoredGuestCredentials | null {
+  try {
+    const raw = window.localStorage.getItem(GUEST_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredGuestCredentials>;
+    if (
+      typeof parsed.guestId === 'string' &&
+      typeof parsed.guestKey === 'string' &&
+      parsed.guestId.length > 0 &&
+      parsed.guestKey.length > 0
+    ) {
+      return {
+        guestId: parsed.guestId,
+        guestKey: parsed.guestKey,
+        recoveryCode: typeof parsed.recoveryCode === 'string' ? parsed.recoveryCode : '',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredGuest(creds: StoredGuestCredentials): void {
+  try {
+    window.localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(creds));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function updateStoredRecoveryCode(recoveryCode: string): void {
+  const current = loadStoredGuest();
+  if (!current) return;
+  saveStoredGuest({ ...current, recoveryCode });
+}
+
+export function clearStoredGuest(): void {
+  try {
+    window.localStorage.removeItem(GUEST_STORAGE_KEY);
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function requestJson<T>(
+  url: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const response = await fetch(url, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as { error?: string };
+  if (!response.ok) {
+    throw new ApiError(payload.error || 'Request failed. Please try again.', response.status);
+  }
+  return payload as T;
+}
+
+function guestHeaders(creds: StoredGuestCredentials): HeadersInit {
+  return {
+    'X-Guest-Id': creds.guestId,
+    'X-Guest-Key': creds.guestKey,
+  };
+}
+
+function adminHeaders(token: string): HeadersInit {
+  return {
+    Authorization: `Bearer ${token}`,
+  };
+}
+
+export async function fetchBootstrap(): Promise<{
+  services: ServiceItem[];
+  paymentSettings: PaymentSettings;
+  supportSettings: SupportSettings;
+  referralSettings: ReferralSettings;
+}> {
+  return requestJson('/api/bootstrap');
+}
+
+export async function initGuestSession(
+  existing: StoredGuestCredentials | null,
+): Promise<{
+  reused: boolean;
+  guest: GuestInitResponse['guest'];
+  guestKey?: string;
+  recoveryCode?: string;
+}> {
+  return requestJson('/api/guest/init', {
+    method: 'POST',
+    headers: existing ? guestHeaders(existing) : undefined,
+  });
+}
+
+export async function recoverGuestByCode(recoveryCode: string): Promise<GuestInitResponse> {
+  return requestJson('/api/guest/recover', {
+    method: 'POST',
+    body: JSON.stringify({ recoveryCode }),
+  });
+}
+
+export async function updateGuestProfile(
+  creds: StoredGuestCredentials,
+  payload: GuestProfileUpdatePayload,
+): Promise<{ guest: GuestAccountSummary }> {
+  return requestJson('/api/guest/profile', {
+    method: 'PUT',
+    headers: guestHeaders(creds),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function loginGuestWithContact(
+  identifier: string,
+  password: string,
+): Promise<GuestLoginResponse> {
+  return requestJson('/api/guest/login', {
+    method: 'POST',
+    body: JSON.stringify({ identifier, password }),
+  });
+}
+
+export async function rotateGuestRecoveryCode(
+  creds: StoredGuestCredentials,
+): Promise<{ recoveryCode: string }> {
+  return requestJson('/api/guest/rotate-recovery', {
+    method: 'POST',
+    headers: guestHeaders(creds),
+  });
+}
+
+export async function fetchSupportTickets(
+  creds: StoredGuestCredentials,
+): Promise<{ tickets: SupportTicketRecord[]; supportSettings: SupportSettings }> {
+  return requestJson('/api/support/tickets', {
+    headers: guestHeaders(creds),
+  });
+}
+
+export async function createSupportTicket(
+  creds: StoredGuestCredentials,
+  payload: { subject: string; message: string; referenceId?: string },
+): Promise<{ ticket: SupportTicketRecord }> {
+  return requestJson('/api/support/tickets', {
+    method: 'POST',
+    headers: guestHeaders(creds),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchReferralSummary(
+  creds: StoredGuestCredentials,
+): Promise<ReferralSummaryResponse> {
+  return requestJson('/api/referrals/me', {
+    headers: guestHeaders(creds),
+  });
+}
+
+export async function applyReferralCode(
+  creds: StoredGuestCredentials,
+  referralCode: string,
+): Promise<{ ok: boolean; referredByCode: string }> {
+  return requestJson('/api/referrals/apply', {
+    method: 'POST',
+    headers: guestHeaders(creds),
+    body: JSON.stringify({ referralCode }),
+  });
+}
+
+export async function fetchGuestDashboard(
+  creds: StoredGuestCredentials,
+): Promise<GuestDashboardResponse> {
+  return requestJson('/api/guest/me', {
+    headers: guestHeaders(creds),
+  });
+}
+
+export async function submitPaymentRequest(
+  creds: StoredGuestCredentials,
+  payload: { amount: number; utrReference: string; senderNote: string },
+): Promise<{ payment: PaymentRequestRecord; walletBalance: number }> {
+  return requestJson('/api/payments', {
+    method: 'POST',
+    headers: guestHeaders(creds),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function createCustomerOrder(
+  creds: StoredGuestCredentials,
+  payload: { serviceId: string; targetLink: string; quantity: number },
+): Promise<{ order: OrderRecord; walletBalance: number }> {
+  return requestJson('/api/orders', {
+    method: 'POST',
+    headers: guestHeaders(creds),
+    body: JSON.stringify(payload),
+  });
+}
+
+// Admin API (token held only in React memory)
+export async function fetchAdminStatus(token: string | null): Promise<AdminStatusResponse> {
+  return requestJson('/api/admin/status', {
+    headers: token ? adminHeaders(token) : undefined,
+  });
+}
+
+export async function setupAdminPassword(
+  password: string,
+): Promise<{ token: string; expiresAt: number }> {
+  return requestJson('/api/admin/setup', {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  });
+}
+
+export async function loginAdmin(
+  password: string,
+): Promise<{ token: string; expiresAt: number }> {
+  return requestJson('/api/admin/login', {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  });
+}
+
+export async function logoutAdmin(token: string | null): Promise<void> {
+  if (!token) return;
+  await requestJson('/api/admin/logout', {
+    method: 'POST',
+    headers: adminHeaders(token),
+  }).catch(() => undefined);
+}
+
+export async function changeAdminPassword(
+  token: string,
+  currentPassword: string,
+  newPassword: string,
+): Promise<{ ok: boolean }> {
+  return requestJson('/api/admin/change-password', {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
+}
+
+export async function fetchAdminOverview(token: string): Promise<AdminOverviewResponse> {
+  return requestJson('/api/admin/overview', {
+    headers: adminHeaders(token),
+  });
+}
+
+export async function saveAdminPaymentSettings(
+  token: string,
+  payload: {
+    upiId: string;
+    accountLabel: string;
+    instructions: string;
+    qrDataUrl?: string;
+    removeQr?: boolean;
+  },
+): Promise<{ paymentSettings: PaymentSettings }> {
+  return requestJson('/api/admin/payment-settings', {
+    method: 'PUT',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function createAdminService(
+  token: string,
+  payload: {
+    platform: PlatformCategory;
+    name: string;
+    description: string;
+    ratePer1000: number;
+    minQuantity: number;
+    maxQuantity: number;
+    deliveryNote: string;
+    active: boolean;
+  },
+): Promise<{ service: ServiceItem }> {
+  return requestJson('/api/admin/services', {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAdminService(
+  token: string,
+  id: string,
+  payload: Partial<{
+    platform: PlatformCategory;
+    name: string;
+    description: string;
+    ratePer1000: number;
+    minQuantity: number;
+    maxQuantity: number;
+    deliveryNote: string;
+    active: boolean;
+  }>,
+): Promise<{ service: ServiceItem }> {
+  return requestJson(`/api/admin/services/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteAdminService(token: string, id: string): Promise<{ ok: boolean }> {
+  return requestJson(`/api/admin/services/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: adminHeaders(token),
+  });
+}
+
+export async function approveAdminPayment(
+  token: string,
+  id: string,
+  payload: { creditAmount?: number; adminNote?: string },
+): Promise<{ payment: PaymentRequestRecord; walletBalance: number }> {
+  return requestJson(`/api/admin/payments/${encodeURIComponent(id)}/approve`, {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function rejectAdminPayment(
+  token: string,
+  id: string,
+  adminNote: string,
+): Promise<{ payment: PaymentRequestRecord }> {
+  return requestJson(`/api/admin/payments/${encodeURIComponent(id)}/reject`, {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify({ adminNote }),
+  });
+}
+
+export async function creditCustomerWallet(
+  token: string,
+  guestId: string,
+  amount: number,
+  reason: string,
+): Promise<{ guestId: string; walletBalance: number }> {
+  return requestJson(`/api/admin/customers/${encodeURIComponent(guestId)}/credit`, {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify({ amount, reason }),
+  });
+}
+
+export async function updateAdminOrder(
+  token: string,
+  id: string,
+  payload: { status?: Exclude<OrderStatus, 'refunded'>; adminNote?: string },
+): Promise<{ order: OrderRecord }> {
+  return requestJson(`/api/admin/orders/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function refundAdminOrder(
+  token: string,
+  id: string,
+  payload: { amount?: number; reason?: string },
+): Promise<{ order: OrderRecord; walletBalance: number }> {
+  return requestJson(`/api/admin/orders/${encodeURIComponent(id)}/refund`, {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function saveAdminSupportSettings(
+  token: string,
+  payload: Omit<SupportSettings, 'updatedAt'>,
+): Promise<{ supportSettings: SupportSettings }> {
+  return requestJson('/api/admin/support-settings', {
+    method: 'PUT',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAdminTicket(
+  token: string,
+  id: string,
+  payload: { status?: TicketStatus; adminReply?: string },
+): Promise<{ ticket: SupportTicketRecord }> {
+  return requestJson(`/api/admin/tickets/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function saveAdminReferralSettings(
+  token: string,
+  payload: Omit<ReferralSettings, 'updatedAt'>,
+): Promise<{ referralSettings: ReferralSettings }> {
+  return requestJson('/api/admin/referral-settings', {
+    method: 'PUT',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export function formatINR(amount: number): string {
+  return new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    minimumFractionDigits: amount % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  }).format(amount);
+}
+
+export function formatDateTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return new Intl.DateTimeFormat('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}

@@ -1,0 +1,568 @@
+import { useCallback, useEffect, useState } from 'react';
+import { ClipboardList, Menu, PlusCircle, ShoppingBag, Wallet } from 'lucide-react';
+import type {
+  AppTab,
+  GuestAccountSummary,
+  GuestProfileUpdatePayload,
+  OrderRecord,
+  PaymentRequestRecord,
+  PaymentSettings,
+  ReferralSettings,
+  ReferralSummaryResponse,
+  ServiceItem,
+  SupportSettings,
+  SupportTicketRecord,
+  WalletTransaction,
+} from './types';
+import {
+  applyReferralCode,
+  clearStoredGuest,
+  createCustomerOrder,
+  createSupportTicket,
+  fetchBootstrap,
+  fetchGuestDashboard,
+  fetchReferralSummary,
+  fetchSupportTickets,
+  formatINR,
+  initGuestSession,
+  loadStoredGuest,
+  loginGuestWithContact,
+  saveStoredGuest,
+  submitPaymentRequest,
+  updateGuestProfile,
+  type StoredGuestCredentials,
+} from './lib/api';
+import { BrandLogo } from './components/BrandAssets';
+import { CreateOrderView } from './components/CreateOrderView';
+import { OrdersView } from './components/OrdersView';
+import { MenuView } from './components/MenuView';
+import { ProfileView } from './components/ProfileView';
+import { SupportView } from './components/SupportView';
+import { ReferEarnView } from './components/ReferEarnView';
+import { AddMoneyModal } from './components/AddMoneyModal';
+import { AdminPanel } from './components/AdminPanel';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { useAppUpdate } from './hooks/useAppUpdate';
+import {
+  clearOfflineGuestSnapshot,
+  loadOfflineSnapshot,
+  saveOfflineSnapshot,
+} from './lib/offlineCache';
+
+const EMPTY_PAYMENT_SETTINGS: PaymentSettings = {
+  qrImageAvailable: false,
+  qrImageUrl: null,
+  upiId: '',
+  accountLabel: 'STUDIO WALE HUB',
+  instructions:
+    'Scan the QR code in any UPI app, pay the exact amount, and submit your UTR reference below.',
+  updatedAt: '',
+};
+
+const EMPTY_SUPPORT_SETTINGS: SupportSettings = {
+  whatsappNumber: '',
+  telegramHandle: '',
+  email: '',
+  hoursText: '',
+  welcomeMessage: 'Need help with a deposit, order, or refund? Send us a support ticket below.',
+  updatedAt: '',
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<AppTab>('create');
+  const [showAdmin, setShowAdmin] = useState(false);
+  const [showProfile, setShowProfile] = useState(false);
+  const [showSupport, setShowSupport] = useState(false);
+  const [showRefer, setShowRefer] = useState(false);
+  const appUpdate = useAppUpdate();
+
+  // Admin session token lives strictly in React memory (never persisted in browser storage)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+
+  const [creds, setCreds] = useState<StoredGuestCredentials | null>(null);
+  const [guestSummary, setGuestSummary] = useState<GuestAccountSummary | null>(null);
+  const [walletBalance, setWalletBalance] = useState<number>(0);
+  const [services, setServices] = useState<ServiceItem[]>([]);
+  const [paymentSettings, setPaymentSettings] = useState<PaymentSettings>(EMPTY_PAYMENT_SETTINGS);
+  const [supportSettings, setSupportSettings] = useState<SupportSettings>(EMPTY_SUPPORT_SETTINGS);
+  const [referralSettings, setReferralSettings] = useState<ReferralSettings | null>(null);
+  const [tickets, setTickets] = useState<SupportTicketRecord[]>([]);
+  const [referralSummary, setReferralSummary] = useState<ReferralSummaryResponse | null>(null);
+  const [pendingRefFromUrl, setPendingRefFromUrl] = useState<string>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('ref')?.trim().toUpperCase() || '';
+    } catch {
+      return '';
+    }
+  });
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [payments, setPayments] = useState<PaymentRequestRecord[]>([]);
+  const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
+
+  const [booting, setBooting] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [bootError, setBootError] = useState<string | null>(null);
+
+  const [addMoneyOpen, setAddMoneyOpen] = useState(false);
+  const [suggestedAmount, setSuggestedAmount] = useState<number | undefined>(undefined);
+
+  const requireOnline = () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      throw new Error(
+        'Internet connection is required for payments, orders, and account updates. Please connect and try again.',
+      );
+    }
+  };
+
+  const syncGuestDashboard = useCallback(async (activeCreds: StoredGuestCredentials) => {
+    const [dashboard, ticketRes, refRes] = await Promise.all([
+      fetchGuestDashboard(activeCreds),
+      fetchSupportTickets(activeCreds),
+      fetchReferralSummary(activeCreds),
+    ]);
+    setGuestSummary(dashboard.guest);
+    setWalletBalance(dashboard.guest.walletBalance);
+    setOrders(dashboard.orders);
+    setPayments(dashboard.payments);
+    setTransactions(dashboard.transactions);
+    setTickets(ticketRes.tickets);
+    setSupportSettings(ticketRes.supportSettings);
+    setReferralSummary(refRes);
+    setReferralSettings(refRes.settings);
+    saveOfflineSnapshot({
+      guestSummary: dashboard.guest,
+      walletBalance: dashboard.guest.walletBalance,
+      orders: dashboard.orders,
+      payments: dashboard.payments,
+      transactions: dashboard.transactions,
+      tickets: ticketRes.tickets,
+      supportSettings: ticketRes.supportSettings,
+      referralSummary: refRes,
+      referralSettings: refRes.settings,
+    });
+  }, []);
+
+  const syncPublicData = useCallback(async () => {
+    const bootstrap = await fetchBootstrap();
+    setServices(bootstrap.services);
+    setPaymentSettings(bootstrap.paymentSettings);
+    setSupportSettings(bootstrap.supportSettings);
+    setReferralSettings(bootstrap.referralSettings);
+    saveOfflineSnapshot({
+      services: bootstrap.services,
+      paymentSettings: bootstrap.paymentSettings,
+      supportSettings: bootstrap.supportSettings,
+      referralSettings: bootstrap.referralSettings,
+    });
+  }, []);
+
+  const initializeApp = useCallback(async () => {
+    setBooting(true);
+    setBootError(null);
+
+    // Hydrate immediately from last offline snapshot so features stay visible without internet
+    const cached = loadOfflineSnapshot();
+    const stored = loadStoredGuest();
+    if (cached) {
+      if (Array.isArray(cached.services)) setServices(cached.services);
+      if (cached.paymentSettings) setPaymentSettings(cached.paymentSettings);
+      if (cached.supportSettings) setSupportSettings(cached.supportSettings);
+      if (cached.referralSettings !== undefined) setReferralSettings(cached.referralSettings);
+      if (cached.guestSummary) setGuestSummary(cached.guestSummary);
+      if (typeof cached.walletBalance === 'number') setWalletBalance(cached.walletBalance);
+      if (Array.isArray(cached.orders)) setOrders(cached.orders);
+      if (Array.isArray(cached.payments)) setPayments(cached.payments);
+      if (Array.isArray(cached.transactions)) setTransactions(cached.transactions);
+      if (Array.isArray(cached.tickets)) setTickets(cached.tickets);
+      if (cached.referralSummary !== undefined) setReferralSummary(cached.referralSummary);
+      if (stored) setCreds(stored);
+      // Show the app immediately if user is offline with cached data
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setBooting(false);
+        return;
+      }
+    }
+
+    try {
+      const bootstrap = await fetchBootstrap();
+      setServices(bootstrap.services);
+      setPaymentSettings(bootstrap.paymentSettings);
+      setSupportSettings(bootstrap.supportSettings);
+      setReferralSettings(bootstrap.referralSettings);
+      saveOfflineSnapshot({
+        services: bootstrap.services,
+        paymentSettings: bootstrap.paymentSettings,
+        supportSettings: bootstrap.supportSettings,
+        referralSettings: bootstrap.referralSettings,
+      });
+
+      const initResult = await initGuestSession(stored);
+
+      let activeCreds: StoredGuestCredentials;
+      if (initResult.reused && stored) {
+        activeCreds = stored;
+      } else {
+        activeCreds = {
+          guestId: initResult.guest.guestId,
+          guestKey: initResult.guestKey || '',
+          recoveryCode: initResult.recoveryCode || '',
+        };
+        saveStoredGuest(activeCreds);
+      }
+
+      setCreds(activeCreds);
+      await syncGuestDashboard(activeCreds);
+    } catch (err) {
+      // Never block browsing offline — allow viewing all cached screens & UI freely
+      if (cached || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        setBootError(null);
+      } else {
+        setBootError(err instanceof Error ? err.message : 'Unable to connect to STUDIO WALE HUB.');
+      }
+    } finally {
+      setBooting(false);
+    }
+  }, [syncGuestDashboard]);
+
+  useEffect(() => {
+    initializeApp();
+  }, [initializeApp]);
+
+  // Automatically re-sync live wallet, services, and orders when internet reconnects
+  useEffect(() => {
+    const onOnline = () => {
+      initializeApp();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [initializeApp]);
+
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await syncPublicData();
+      if (creds) {
+        await syncGuestDashboard(creds);
+      }
+    } catch {
+      // Preserve last loaded state on transient network error
+    } finally {
+      setRefreshing(false);
+    }
+  }, [creds, syncPublicData, syncGuestDashboard]);
+
+  function openAddMoney(amount?: number) {
+    setSuggestedAmount(amount);
+    setAddMoneyOpen(true);
+  }
+
+  async function handleSubmitPayment(payload: {
+    amount: number;
+    utrReference: string;
+    senderNote: string;
+  }): Promise<PaymentRequestRecord> {
+    requireOnline();
+    if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
+    const res = await submitPaymentRequest(creds, payload);
+    await syncGuestDashboard(creds);
+    return res.payment;
+  }
+
+  async function handlePlaceOrder(payload: {
+    serviceId: string;
+    targetLink: string;
+    quantity: number;
+  }) {
+    requireOnline();
+    if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
+    await createCustomerOrder(creds, payload);
+    await syncGuestDashboard(creds);
+  }
+
+  async function handleSaveProfile(payload: GuestProfileUpdatePayload) {
+    requireOnline();
+    if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
+    const res = await updateGuestProfile(creds, payload);
+    setGuestSummary(res.guest);
+    saveOfflineSnapshot({ guestSummary: res.guest });
+  }
+
+  async function handleLoginWithContact(identifier: string, password: string) {
+    requireOnline();
+    const res = await loginGuestWithContact(identifier, password);
+    const nextCreds: StoredGuestCredentials = {
+      guestId: res.guest.guestId,
+      guestKey: res.guestKey,
+      recoveryCode: '',
+    };
+    saveStoredGuest(nextCreds);
+    setCreds(nextCreds);
+    setGuestSummary(res.guest);
+    await syncGuestDashboard(nextCreds);
+  }
+
+  async function handleStartNewGuest() {
+    requireOnline();
+    clearStoredGuest();
+    clearOfflineGuestSnapshot();
+    const initResult = await initGuestSession(null);
+    const nextCreds: StoredGuestCredentials = {
+      guestId: initResult.guest.guestId,
+      guestKey: initResult.guestKey || '',
+      recoveryCode: initResult.recoveryCode || '',
+    };
+    saveStoredGuest(nextCreds);
+    setCreds(nextCreds);
+    setGuestSummary(initResult.guest);
+    await syncGuestDashboard(nextCreds);
+  }
+
+  async function handleSubmitTicket(payload: {
+    subject: string;
+    message: string;
+    referenceId?: string;
+  }) {
+    requireOnline();
+    if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
+    await createSupportTicket(creds, payload);
+    await syncGuestDashboard(creds);
+  }
+
+  async function handleApplyReferral(code: string) {
+    requireOnline();
+    if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
+    await applyReferralCode(creds, code);
+    setPendingRefFromUrl('');
+    await syncGuestDashboard(creds);
+  }
+
+  function resetOverlays() {
+    setShowAdmin(false);
+    setShowProfile(false);
+    setShowSupport(false);
+    setShowRefer(false);
+  }
+
+  const pendingOrdersCount = orders.filter(
+    (o) => o.status === 'pending' || o.status === 'in_progress',
+  ).length;
+
+  return (
+    <div className="min-h-dvh flex flex-col text-slate-100">
+      {/* Compact Top Bar with Brand Logo, Wallet Balance & Add Money */}
+      <header className="sticky top-0 z-30 h-16 border-b border-violet-300/14 bg-[#080b1d]/88 backdrop-blur-xl">
+        <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              resetOverlays();
+              setActiveTab('create');
+            }}
+            className="flex items-center gap-2.5 min-w-0 cursor-pointer shrink-0"
+          >
+            <BrandLogo size="sm" />
+            <span className="font-display font-bold text-sm sm:text-base tracking-tight gold-text whitespace-nowrap truncate">
+              STUDIO WALE HUB
+            </span>
+          </button>
+
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 h-10 rounded-xl bg-[#121636]/90 border border-violet-300/18">
+              <Wallet className="w-4 h-4 text-amber-300 shrink-0 hidden sm:block" />
+              <span className="font-mono text-xs sm:text-sm font-semibold text-white tabular-nums whitespace-nowrap">
+                {formatINR(walletBalance)}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => openAddMoney()}
+              className="gold-button h-10 px-3 sm:px-4 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+            >
+              <PlusCircle className="w-4 h-4 shrink-0" />
+              <span>Add Money</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <OfflineIndicator />
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-28">
+        {booting ? (
+          <div className="glossy-card rounded-3xl p-10 text-center space-y-3 mt-6">
+            <div className="flex justify-center">
+              <BrandLogo size="lg" />
+            </div>
+            <p className="font-display text-lg font-semibold text-white">STUDIO WALE HUB</p>
+            <p className="text-sm text-slate-400">Preparing your private guest wallet...</p>
+          </div>
+        ) : bootError ? (
+          <div className="glossy-card rounded-3xl p-8 text-center space-y-4 mt-6">
+            <p className="text-lg font-semibold text-white">Connection issue</p>
+            <p className="text-sm text-rose-200">{bootError}</p>
+            <button
+              type="button"
+              onClick={initializeApp}
+              className="gold-button min-h-[48px] px-6 rounded-2xl text-sm font-bold cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        ) : showAdmin ? (
+          <AdminPanel
+            token={adminToken}
+            onTokenChange={setAdminToken}
+            onBack={() => setShowAdmin(false)}
+            onPublicDataChanged={handleRefresh}
+          />
+        ) : showProfile && guestSummary ? (
+          <ProfileView
+            guest={guestSummary}
+            onBack={() => setShowProfile(false)}
+            onSaveProfile={handleSaveProfile}
+            onLogin={handleLoginWithContact}
+            onStartNewGuest={handleStartNewGuest}
+          />
+        ) : showSupport ? (
+          <SupportView
+            guestId={creds?.guestId || ''}
+            settings={supportSettings}
+            tickets={tickets}
+            onBack={() => setShowSupport(false)}
+            onRefresh={handleRefresh}
+            refreshing={refreshing}
+            onSubmitTicket={handleSubmitTicket}
+          />
+        ) : showRefer ? (
+          <ReferEarnView
+            summary={referralSummary}
+            pendingRefFromUrl={pendingRefFromUrl}
+            onBack={() => setShowRefer(false)}
+            onRefresh={handleRefresh}
+            refreshing={refreshing}
+            onApplyCode={handleApplyReferral}
+          />
+        ) : activeTab === 'orders' ? (
+          <OrdersView
+            orders={orders}
+            payments={payments}
+            onRefresh={handleRefresh}
+            refreshing={refreshing}
+            onGoCreateOrder={() => setActiveTab('create')}
+            onOpenAddMoney={() => openAddMoney()}
+          />
+        ) : activeTab === 'menu' ? (
+          <MenuView
+            guestId={creds?.guestId || ''}
+            displayName={guestSummary?.displayName}
+            contactEmail={guestSummary?.contactEmail}
+            contactPhone={guestSummary?.contactPhone}
+            walletBalance={walletBalance}
+            referralPercent={referralSettings?.commissionPercent}
+            referralEnabled={referralSettings?.enabled}
+            transactions={transactions}
+            onOpenAddMoney={() => openAddMoney()}
+            onOpenProfile={() => setShowProfile(true)}
+            onOpenRefer={() => setShowRefer(true)}
+            onOpenSupport={() => setShowSupport(true)}
+            onOpenAdmin={() => setShowAdmin(true)}
+            updateAvailable={appUpdate.needRefresh}
+            checkingUpdate={appUpdate.checking}
+            updateMessage={appUpdate.statusMessage}
+            onCheckUpdate={appUpdate.checkForUpdate}
+            onApplyUpdate={appUpdate.applyUpdate}
+          />
+        ) : (
+          <CreateOrderView
+            services={services}
+            walletBalance={walletBalance}
+            guestId={creds?.guestId || ''}
+            displayName={guestSummary?.displayName}
+            onPlaceOrder={handlePlaceOrder}
+            onOpenAddMoney={openAddMoney}
+            onOpenProfile={() => setShowProfile(true)}
+            onRefresh={handleRefresh}
+            refreshing={refreshing}
+          />
+        )}
+      </main>
+
+      {/* Fixed Bottom Navigation: My Orders, Create Order, Menu */}
+      <nav
+        aria-label="Primary navigation"
+        className="fixed bottom-0 left-0 right-0 z-40 border-t border-violet-300/18 bg-[#080b1d]/92 backdrop-blur-xl pb-safe"
+      >
+        <div className="max-w-lg mx-auto grid grid-cols-3 items-center h-16 px-2">
+          <button
+            type="button"
+            onClick={() => {
+              resetOverlays();
+              setActiveTab('orders');
+            }}
+            className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+              !showAdmin && !showProfile && !showSupport && !showRefer && activeTab === 'orders'
+                ? 'text-amber-300'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <ClipboardList className="w-5 h-5" />
+            <span className="text-[11px] font-semibold whitespace-nowrap">
+              My Orders{pendingOrdersCount > 0 ? ` (${pendingOrdersCount})` : ''}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              resetOverlays();
+              setActiveTab('create');
+            }}
+            className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+              !showAdmin && !showProfile && !showSupport && !showRefer && activeTab === 'create'
+                ? 'text-amber-300'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <ShoppingBag className="w-5 h-5" />
+            <span className="text-[11px] font-semibold whitespace-nowrap">Create Order</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              resetOverlays();
+              setActiveTab('menu');
+            }}
+            className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+              (!showAdmin && !showProfile && !showSupport && !showRefer && activeTab === 'menu') ||
+              showAdmin ||
+              showProfile ||
+              showSupport ||
+              showRefer
+                ? 'text-amber-300'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Menu className="w-5 h-5" />
+            <span className="text-[11px] font-semibold whitespace-nowrap">Menu</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Add Money Modal */}
+      <AddMoneyModal
+        key={addMoneyOpen ? `open-${suggestedAmount ?? 'default'}` : 'closed'}
+        open={addMoneyOpen}
+        initialAmount={suggestedAmount}
+        guestId={creds?.guestId || ''}
+        paymentSettings={paymentSettings}
+        payments={payments}
+        refreshing={refreshing}
+        onRefreshStatus={handleRefresh}
+        onClose={() => setAddMoneyOpen(false)}
+        onSubmitPayment={handleSubmitPayment}
+      />
+    </div>
+  );
+}

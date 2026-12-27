@@ -1,0 +1,1968 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+const DATA_DIR = path.resolve(__dirname, 'data');
+const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+const DB_FILE = path.resolve(DATA_DIR, 'studio-wale-hub.json');
+
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const RATE_WINDOW_MS = 5 * 60 * 1000;
+const MAX_AUTH_ATTEMPTS = 12;
+const MAX_QR_BYTES = 2 * 1024 * 1024; // 2 MB
+
+type PlatformCategory = 'instagram' | 'facebook' | 'youtube';
+type OrderStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'refunded';
+type PaymentStatus = 'pending' | 'approved' | 'rejected';
+
+interface ServiceItem {
+  id: string;
+  platform: PlatformCategory;
+  name: string;
+  description: string;
+  ratePer1000: number;
+  minQuantity: number;
+  maxQuantity: number;
+  active: boolean;
+  deliveryNote: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+type TicketStatus = 'open' | 'replied' | 'resolved';
+
+interface GuestRecord {
+  guestId: string;
+  keyHash: string;
+  recoveryHash: string;
+  walletBalance: number;
+  displayName?: string;
+  username?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  contactHint?: string;
+  profilePasswordHash?: string | null;
+  referralCode?: string;
+  referredByGuestId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface SupportSettings {
+  whatsappNumber: string;
+  telegramHandle: string;
+  email: string;
+  hoursText: string;
+  welcomeMessage: string;
+  updatedAt: string;
+}
+
+interface SupportTicketRecord {
+  id: string;
+  guestId: string;
+  subject: string;
+  message: string;
+  referenceId: string;
+  status: TicketStatus;
+  adminReply: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ReferralSettings {
+  enabled: boolean;
+  commissionPercent: number;
+  minDepositForBonus: number;
+  updatedAt: string;
+}
+
+interface ReferralRecord {
+  id: string;
+  referrerGuestId: string;
+  referredGuestId: string;
+  bonusEarned: number;
+  qualifyingDeposits: number;
+  createdAt: string;
+  lastRewardAt: string | null;
+}
+
+function publicGuestSummary(guest: GuestRecord) {
+  return {
+    guestId: guest.guestId,
+    walletBalance: roundMoney(guest.walletBalance),
+    createdAt: guest.createdAt,
+    displayName: guest.displayName || '',
+    username: guest.username || '',
+    contactEmail: guest.contactEmail || '',
+    contactPhone: guest.contactPhone || '',
+    contactHint: guest.contactHint || '',
+    hasProfilePassword: Boolean(guest.profilePasswordHash),
+    referralCode: guest.referralCode || '',
+    referredByGuestId: guest.referredByGuestId || null,
+  };
+}
+
+function normalizeEmail(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) && email.length <= 120;
+}
+
+function normalizePhone(raw: string): string {
+  return raw.replace(/[^0-9]/g, '');
+}
+
+function isValidPhone(phone: string): boolean {
+  return phone.length >= 10 && phone.length <= 15;
+}
+
+interface WalletTransaction {
+  id: string;
+  guestId: string;
+  type: 'credit' | 'debit' | 'refund';
+  amount: number;
+  reason: string;
+  referenceId: string | null;
+  createdAt: string;
+}
+
+interface OrderRecord {
+  id: string;
+  guestId: string;
+  serviceId: string;
+  serviceName: string;
+  platform: PlatformCategory;
+  targetLink: string;
+  quantity: number;
+  unitRatePer1000: number;
+  totalAmount: number;
+  status: OrderStatus;
+  adminNote: string;
+  refundedAmount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface PaymentRequestRecord {
+  id: string;
+  guestId: string;
+  amount: number;
+  utrReference: string;
+  senderNote: string;
+  status: PaymentStatus;
+  adminNote: string;
+  createdAt: string;
+  reviewedAt: string | null;
+}
+
+interface StoredPaymentSettings {
+  qrFileName: string | null;
+  qrMimeType: string | null;
+  qrVersion: number;
+  upiId: string;
+  accountLabel: string;
+  instructions: string;
+  updatedAt: string;
+}
+
+interface DatabaseSchema {
+  version: number;
+  recoveryPepper: string;
+  admin: {
+    passwordHash: string | null;
+    updatedAt: string | null;
+  };
+  paymentSettings: StoredPaymentSettings;
+  supportSettings: SupportSettings;
+  referralSettings: ReferralSettings;
+  services: ServiceItem[];
+  guests: GuestRecord[];
+  orders: OrderRecord[];
+  payments: PaymentRequestRecord[];
+  transactions: WalletTransaction[];
+  tickets: SupportTicketRecord[];
+  referrals: ReferralRecord[];
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function roundMoney(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function ensureDirs(): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+
+function createDefaultServices(): ServiceItem[] {
+  const ts = nowIso();
+  return [
+    {
+      id: 'srv-ig-followers',
+      platform: 'instagram',
+      name: 'Instagram Followers',
+      description: 'High-quality profile followers for steady brand credibility.',
+      ratePer1000: 180,
+      minQuantity: 100,
+      maxQuantity: 50000,
+      active: true,
+      deliveryNote: 'Manual queue · Starts after admin check',
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'srv-ig-likes',
+      platform: 'instagram',
+      name: 'Instagram Post & Reel Likes',
+      description: 'Clean likes boost for posts and reels on public profiles.',
+      ratePer1000: 55,
+      minQuantity: 100,
+      maxQuantity: 100000,
+      active: true,
+      deliveryNote: 'Manual queue · Public link required',
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'srv-ig-views',
+      platform: 'instagram',
+      name: 'Instagram Reel Views',
+      description: 'Wide-reach video views for reels and creator launches.',
+      ratePer1000: 25,
+      minQuantity: 500,
+      maxQuantity: 500000,
+      active: true,
+      deliveryNote: 'Manual queue · Public reel link required',
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'srv-fb-page-likes',
+      platform: 'facebook',
+      name: 'Facebook Page Followers',
+      description: 'Grow audience reach on business pages and creator hubs.',
+      ratePer1000: 220,
+      minQuantity: 100,
+      maxQuantity: 25000,
+      active: true,
+      deliveryNote: 'Manual queue · Public page link required',
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'srv-fb-post-likes',
+      platform: 'facebook',
+      name: 'Facebook Post Likes',
+      description: 'Engagement likes for public announcements and promotions.',
+      ratePer1000: 95,
+      minQuantity: 100,
+      maxQuantity: 50000,
+      active: true,
+      deliveryNote: 'Manual queue · Public post link required',
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'srv-fb-video-views',
+      platform: 'facebook',
+      name: 'Facebook Video & Reel Views',
+      description: 'Extra visibility for Facebook reels and campaign videos.',
+      ratePer1000: 45,
+      minQuantity: 500,
+      maxQuantity: 200000,
+      active: true,
+      deliveryNote: 'Manual queue · Public video link required',
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'srv-yt-subscribers',
+      platform: 'youtube',
+      name: 'YouTube Subscribers',
+      description: 'Steady channel subscribers for creators and music channels.',
+      ratePer1000: 950,
+      minQuantity: 50,
+      maxQuantity: 10000,
+      active: true,
+      deliveryNote: 'Manual queue · Public channel URL required',
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'srv-yt-views',
+      platform: 'youtube',
+      name: 'YouTube Video Views',
+      description: 'High-retention style views for standard videos and shorts.',
+      ratePer1000: 140,
+      minQuantity: 250,
+      maxQuantity: 250000,
+      active: true,
+      deliveryNote: 'Manual queue · Unlisted/private videos unsupported',
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'srv-yt-likes',
+      platform: 'youtube',
+      name: 'YouTube Likes',
+      description: 'Boost engagement signals on new YouTube video uploads.',
+      ratePer1000: 165,
+      minQuantity: 100,
+      maxQuantity: 25000,
+      active: true,
+      deliveryNote: 'Manual queue · Public video URL required',
+      createdAt: ts,
+      updatedAt: ts,
+    },
+  ];
+}
+
+function createInitialDb(): DatabaseSchema {
+  const ts = nowIso();
+  return {
+    version: 2,
+    recoveryPepper: crypto.randomBytes(32).toString('hex'),
+    admin: {
+      passwordHash: null,
+      updatedAt: null,
+    },
+    paymentSettings: {
+      qrFileName: null,
+      qrMimeType: null,
+      qrVersion: 0,
+      upiId: '',
+      accountLabel: 'STUDIO WALE HUB',
+      instructions:
+        'Scan the QR code in any UPI app, pay the exact amount, and submit your 12-digit UTR / transaction reference below. Your wallet is credited only after manual admin verification.',
+      updatedAt: ts,
+    },
+    supportSettings: {
+      whatsappNumber: '',
+      telegramHandle: '',
+      email: '',
+      hoursText: '10:00 AM – 10:00 PM IST',
+      welcomeMessage:
+        'Need help with a deposit, order, or refund? Message us using the ticket form below or reach out on our official support links.',
+      updatedAt: ts,
+    },
+    referralSettings: {
+      enabled: true,
+      commissionPercent: 5,
+      minDepositForBonus: 50,
+      updatedAt: ts,
+    },
+    services: createDefaultServices(),
+    guests: [],
+    orders: [],
+    payments: [],
+    transactions: [],
+    tickets: [],
+    referrals: [],
+  };
+}
+
+function loadDb(): DatabaseSchema {
+  ensureDirs();
+  if (!fs.existsSync(DB_FILE)) {
+    const initial = createInitialDb();
+    saveDb(initial);
+    return initial;
+  }
+  const raw = fs.readFileSync(DB_FILE, 'utf8');
+  const parsed = JSON.parse(raw) as Partial<DatabaseSchema>;
+  const fallback = createInitialDb();
+  const guests = Array.isArray(parsed.guests) ? parsed.guests : [];
+  // Ensure any pre-existing guest records receive a unique referral code
+  for (const g of guests) {
+    if (!g.referralCode) {
+      g.referralCode = `REF-${randomCodeChars(6)}`;
+    }
+    if (g.referredByGuestId === undefined) {
+      g.referredByGuestId = null;
+    }
+  }
+  return {
+    version: 2,
+    recoveryPepper:
+      typeof parsed.recoveryPepper === 'string' && parsed.recoveryPepper.length >= 32
+        ? parsed.recoveryPepper
+        : fallback.recoveryPepper,
+    admin: parsed.admin ?? fallback.admin,
+    paymentSettings: parsed.paymentSettings ?? fallback.paymentSettings,
+    supportSettings: parsed.supportSettings ?? fallback.supportSettings,
+    referralSettings: parsed.referralSettings ?? fallback.referralSettings,
+    services: Array.isArray(parsed.services) ? parsed.services : fallback.services,
+    guests,
+    orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+    payments: Array.isArray(parsed.payments) ? parsed.payments : [],
+    transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+    tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
+    referrals: Array.isArray(parsed.referrals) ? parsed.referrals : [],
+  };
+}
+
+function saveDb(data: DatabaseSchema): void {
+  ensureDirs();
+  const tempPath = `${DB_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tempPath, DB_FILE);
+}
+
+const db = loadDb();
+
+// In-memory admin session tokens (never persisted in browser storage)
+const adminSessions = new Map<string, number>();
+
+// Simple per-IP rate limiter for sensitive auth/recovery endpoints
+const attemptBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkRateLimit(bucketKey: string): boolean {
+  const now = Date.now();
+  const existing = attemptBuckets.get(bucketKey);
+  if (!existing || existing.resetAt <= now) {
+    attemptBuckets.set(bucketKey, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    return true;
+  }
+  if (existing.count >= MAX_AUTH_ATTEMPTS) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
+function clearExpiredSessions(): void {
+  const now = Date.now();
+  for (const [token, expiresAt] of adminSessions.entries()) {
+    if (expiresAt <= now) {
+      adminSessions.delete(token);
+    }
+  }
+}
+
+function hashSecretScrypt(value: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(value, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifySecretScrypt(value: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(value, salt, 64);
+  const expected = Buffer.from(keyHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function safeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+function safeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(sha256Hex(a), 'hex');
+  const bufB = Buffer.from(sha256Hex(b), 'hex');
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function randomCodeChars(length: number): string {
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += RECOVERY_ALPHABET[crypto.randomInt(0, RECOVERY_ALPHABET.length)];
+  }
+  return out;
+}
+
+function generateGuestId(): string {
+  let candidate = '';
+  do {
+    candidate = `SWH-${randomCodeChars(6)}`;
+  } while (db.guests.some((g) => g.guestId === candidate));
+  return candidate;
+}
+
+function generateReferralCode(): string {
+  let candidate = '';
+  do {
+    candidate = `REF-${randomCodeChars(6)}`;
+  } while (db.guests.some((g) => g.referralCode === candidate));
+  return candidate;
+}
+
+function generateRecoveryCode(): string {
+  let code = '';
+  let hash = '';
+  do {
+    code = `SW-${randomCodeChars(4)}-${randomCodeChars(4)}-${randomCodeChars(4)}`;
+    hash = hashRecoveryCode(code);
+  } while (db.guests.some((g) => g.recoveryHash === hash));
+  return code;
+}
+
+function normalizeRecoveryCode(code: string): string {
+  return code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function hashRecoveryCode(code: string): string {
+  const normalized = normalizeRecoveryCode(code);
+  return crypto
+    .createHmac('sha256', db.recoveryPepper)
+    .update(normalized)
+    .digest('hex');
+}
+
+function generateEntityId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto
+    .randomBytes(3)
+    .toString('hex')
+    .toUpperCase()}`;
+}
+
+function getEnvAdminPassword(): string {
+  return (process.env.ADMIN_PASSWORD || '').trim();
+}
+
+function isAdminConfigured(): boolean {
+  return getEnvAdminPassword().length > 0 || Boolean(db.admin.passwordHash);
+}
+
+function verifyAdminPassword(candidate: string): boolean {
+  const envPass = getEnvAdminPassword();
+  if (envPass.length > 0) {
+    return safeEqualString(candidate, envPass);
+  }
+  if (!db.admin.passwordHash) return false;
+  return verifySecretScrypt(candidate, db.admin.passwordHash);
+}
+
+function getBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice('Bearer '.length).trim();
+  return token.length > 0 ? token : null;
+}
+
+function isValidAdminToken(token: string | null): boolean {
+  if (!token) return false;
+  clearExpiredSessions();
+  const expiresAt = adminSessions.get(token);
+  return typeof expiresAt === 'number' && expiresAt > Date.now();
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const token = getBearerToken(req);
+  if (!isValidAdminToken(token)) {
+    res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  next();
+}
+
+function authenticateGuest(req: Request): GuestRecord | null {
+  const guestId = String(req.headers['x-guest-id'] || '').trim().toUpperCase();
+  const guestKey = String(req.headers['x-guest-key'] || '').trim();
+  if (!guestId || !guestKey || guestId.length > 32 || guestKey.length > 160) {
+    return null;
+  }
+  const guest = db.guests.find((g) => g.guestId === guestId);
+  if (!guest) return null;
+  const providedHash = sha256Hex(guestKey);
+  if (!safeEqualHex(providedHash, guest.keyHash)) return null;
+  return guest;
+}
+
+function requireGuest(req: Request, res: Response, next: NextFunction): void {
+  const guest = authenticateGuest(req);
+  if (!guest) {
+    res.status(401).json({ error: 'Valid guest session required.' });
+    return;
+  }
+  (req as Request & { guest: GuestRecord }).guest = guest;
+  next();
+}
+
+function publicPaymentSettings() {
+  const hasQr = Boolean(
+    db.paymentSettings.qrFileName &&
+      fs.existsSync(resolveQrPath(db.paymentSettings.qrFileName)),
+  );
+  return {
+    qrImageAvailable: hasQr,
+    qrImageUrl: hasQr
+      ? `/api/payment-qr/image?v=${db.paymentSettings.qrVersion}`
+      : null,
+    upiId: db.paymentSettings.upiId,
+    accountLabel: db.paymentSettings.accountLabel,
+    instructions: db.paymentSettings.instructions,
+    updatedAt: db.paymentSettings.updatedAt,
+  };
+}
+
+function resolveQrPath(fileName: string): string {
+  const safeBase = path.basename(fileName);
+  const resolved = path.resolve(UPLOADS_DIR, safeBase);
+  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new Error('Invalid file path');
+  }
+  return resolved;
+}
+
+function detectImageType(buffer: Buffer): { ext: string; mime: string } | null {
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  if (
+    buffer.length >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff
+  ) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  return null;
+}
+
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function isPlatform(value: unknown): value is PlatformCategory {
+  return value === 'instagram' || value === 'facebook' || value === 'youtube';
+}
+
+function sanitizeText(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(express.json({ limit: '4mb' }));
+
+// Baseline security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Public catalog, payment QR info, support info & referral info
+app.get('/api/bootstrap', (_req, res) => {
+  const activeServices = db.services.filter((s) => s.active);
+  res.json({
+    services: activeServices,
+    paymentSettings: publicPaymentSettings(),
+    supportSettings: db.supportSettings,
+    referralSettings: db.referralSettings,
+  });
+});
+
+app.get('/api/services', (_req, res) => {
+  res.json({
+    services: db.services.filter((s) => s.active),
+  });
+});
+
+app.get('/api/payment-qr/image', (_req, res) => {
+  const fileName = db.paymentSettings.qrFileName;
+  const mime = db.paymentSettings.qrMimeType || 'image/png';
+  if (!fileName) {
+    res.status(404).json({ error: 'No payment QR code uploaded yet.' });
+    return;
+  }
+  try {
+    const resolved = resolveQrPath(fileName);
+    if (!fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'QR image file not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(resolved);
+  } catch {
+    res.status(400).json({ error: 'Invalid QR path.' });
+  }
+});
+
+// Guest identity initialization (no login or signup)
+app.post('/api/guest/init', (req, res) => {
+  const existingGuest = authenticateGuest(req);
+  if (existingGuest) {
+    res.json({
+      reused: true,
+      guest: publicGuestSummary(existingGuest),
+    });
+    return;
+  }
+
+  const guestId = generateGuestId();
+  const guestKey = crypto.randomBytes(32).toString('hex');
+  const recoveryCode = generateRecoveryCode();
+  const ts = nowIso();
+
+  const record: GuestRecord = {
+    guestId,
+    keyHash: sha256Hex(guestKey),
+    recoveryHash: hashRecoveryCode(recoveryCode),
+    walletBalance: 0,
+    displayName: '',
+    username: '',
+    contactHint: '',
+    profilePasswordHash: null,
+    referralCode: generateReferralCode(),
+    referredByGuestId: null,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  db.guests.push(record);
+  saveDb(db);
+
+  res.status(201).json({
+    reused: false,
+    guest: publicGuestSummary(record),
+    guestKey,
+    recoveryCode,
+  });
+});
+
+// Recover existing guest wallet & orders via recovery code
+app.post('/api/guest/recover', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`recover:${ip}`)) {
+    res.status(429).json({ error: 'Too many recovery attempts. Please wait a few minutes.' });
+    return;
+  }
+
+  const rawCode = sanitizeText(req.body?.recoveryCode, 40);
+  const normalized = normalizeRecoveryCode(rawCode);
+  if (normalized.length < 10) {
+    res.status(400).json({ error: 'Enter a valid recovery code.' });
+    return;
+  }
+
+  const targetHash = hashRecoveryCode(rawCode);
+  const guest = db.guests.find((g) => safeEqualHex(g.recoveryHash, targetHash));
+  if (!guest) {
+    res.status(404).json({ error: 'No account matched that recovery code.' });
+    return;
+  }
+
+  // Rotate device key on recovery so reinstalled device gets a fresh key
+  const newGuestKey = crypto.randomBytes(32).toString('hex');
+  guest.keyHash = sha256Hex(newGuestKey);
+  guest.updatedAt = nowIso();
+  saveDb(db);
+
+  res.json({
+    guest: publicGuestSummary(guest),
+    guestKey: newGuestKey,
+    recoveryCode: rawCode.toUpperCase().trim(),
+  });
+});
+
+// Optional Profile Signup: link Mobile Number or Gmail/Email + Password to current Guest ID
+app.put('/api/guest/profile', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const displayName = sanitizeText(req.body?.displayName, 60);
+  const rawEmail = sanitizeText(req.body?.email, 120);
+  const rawPhone = sanitizeText(req.body?.phone, 24);
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  const email = rawEmail ? normalizeEmail(rawEmail) : '';
+  const phone = rawPhone ? normalizePhone(rawPhone) : '';
+
+  if (email && !isValidEmail(email)) {
+    res.status(400).json({ error: 'Enter a valid Gmail or email address.' });
+    return;
+  }
+
+  if (phone && !isValidPhone(phone)) {
+    res.status(400).json({ error: 'Enter a valid mobile number (10 to 15 digits).' });
+    return;
+  }
+
+  if (!email && !phone) {
+    res.status(400).json({ error: 'Enter either a Mobile Number or Gmail / Email ID.' });
+    return;
+  }
+
+  if (email) {
+    const emailTaken = db.guests.find(
+      (g) => g.guestId !== guest.guestId && (g.contactEmail || '').toLowerCase() === email,
+    );
+    if (emailTaken) {
+      res.status(409).json({
+        error: 'This Gmail / Email is already registered. Use Sign In below to access that account.',
+      });
+      return;
+    }
+  }
+
+  if (phone) {
+    const phoneTaken = db.guests.find(
+      (g) => g.guestId !== guest.guestId && normalizePhone(g.contactPhone || '') === phone,
+    );
+    if (phoneTaken) {
+      res.status(409).json({
+        error: 'This Mobile Number is already registered. Use Sign In below to access that account.',
+      });
+      return;
+    }
+  }
+
+  if (!guest.profilePasswordHash && password.length < 6) {
+    res.status(400).json({ error: 'Create a password (at least 6 characters) so you can log back in later.' });
+    return;
+  }
+
+  if (password.length > 0 && (password.length < 6 || password.length > 128)) {
+    res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+    return;
+  }
+
+  guest.displayName = displayName;
+  guest.contactEmail = email;
+  guest.contactPhone = phone;
+  if (password.length >= 6) {
+    guest.profilePasswordHash = hashSecretScrypt(password);
+  }
+  guest.updatedAt = nowIso();
+  saveDb(db);
+
+  res.json({ guest: publicGuestSummary(guest) });
+});
+
+// Login into a saved Profile using Mobile Number or Gmail/Email + Password
+app.post('/api/guest/login', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`guest-login:${ip}`)) {
+    res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
+    return;
+  }
+
+  const rawIdentifier = sanitizeText(req.body?.identifier, 120);
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!rawIdentifier || !password) {
+    res.status(400).json({ error: 'Enter your Mobile Number or Gmail / Email and password.' });
+    return;
+  }
+
+  const emailLookup = normalizeEmail(rawIdentifier);
+  const phoneLookup = normalizePhone(rawIdentifier);
+
+  const guest = db.guests.find((g) => {
+    const emailMatch = Boolean(
+      g.contactEmail && emailLookup.includes('@') && g.contactEmail.toLowerCase() === emailLookup,
+    );
+    const phoneMatch = Boolean(
+      g.contactPhone && phoneLookup.length >= 10 && normalizePhone(g.contactPhone) === phoneLookup,
+    );
+    return emailMatch || phoneMatch;
+  });
+
+  if (!guest || !guest.profilePasswordHash || !verifySecretScrypt(password, guest.profilePasswordHash)) {
+    res.status(401).json({ error: 'Invalid Mobile Number / Gmail ID or password.' });
+    return;
+  }
+
+  const newGuestKey = crypto.randomBytes(32).toString('hex');
+  guest.keyHash = sha256Hex(newGuestKey);
+  guest.updatedAt = nowIso();
+  saveDb(db);
+
+  res.json({
+    guest: publicGuestSummary(guest),
+    guestKey: newGuestKey,
+  });
+});
+
+// Guest dashboard (strictly scoped to authenticated guestId)
+app.get('/api/guest/me', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const orders = db.orders
+    .filter((o) => o.guestId === guest.guestId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const payments = db.payments
+    .filter((p) => p.guestId === guest.guestId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const transactions = db.transactions
+    .filter((t) => t.guestId === guest.guestId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  res.json({
+    guest: publicGuestSummary(guest),
+    orders,
+    payments,
+    transactions,
+  });
+});
+
+// Rotate recovery code for current authenticated guest
+app.post('/api/guest/rotate-recovery', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const recoveryCode = generateRecoveryCode();
+  guest.recoveryHash = hashRecoveryCode(recoveryCode);
+  guest.updatedAt = nowIso();
+  saveDb(db);
+
+  res.json({ recoveryCode });
+});
+
+// Customer Support Tickets (strictly scoped to authenticated guest)
+app.get('/api/support/tickets', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const tickets = db.tickets
+    .filter((t) => t.guestId === guest.guestId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  res.json({ tickets, supportSettings: db.supportSettings });
+});
+
+app.post('/api/support/tickets', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const subject = sanitizeText(req.body?.subject, 120);
+  const message = sanitizeText(req.body?.message, 1200);
+  const referenceId = sanitizeText(req.body?.referenceId, 60);
+
+  if (subject.length < 3) {
+    res.status(400).json({ error: 'Enter a short subject (at least 3 characters).' });
+    return;
+  }
+  if (message.length < 8) {
+    res.status(400).json({ error: 'Please describe your issue (at least 8 characters).' });
+    return;
+  }
+
+  const ts = nowIso();
+  const ticket: SupportTicketRecord = {
+    id: generateEntityId('TKT'),
+    guestId: guest.guestId,
+    subject,
+    message,
+    referenceId,
+    status: 'open',
+    adminReply: '',
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  db.tickets.push(ticket);
+  saveDb(db);
+  res.status(201).json({ ticket });
+});
+
+// Customer Refer & Earn (real commissions only on admin-verified deposits)
+app.get('/api/referrals/me', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  if (!guest.referralCode) {
+    guest.referralCode = generateReferralCode();
+    saveDb(db);
+  }
+  const referrals = db.referrals
+    .filter((r) => r.referrerGuestId === guest.guestId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const totalEarned = roundMoney(referrals.reduce((sum, r) => sum + r.bonusEarned, 0));
+  const referrer = guest.referredByGuestId
+    ? db.guests.find((g) => g.guestId === guest.referredByGuestId)
+    : null;
+
+  res.json({
+    settings: db.referralSettings,
+    referralCode: guest.referralCode,
+    referredByCode: referrer?.referralCode || null,
+    stats: {
+      totalInvited: referrals.length,
+      totalEarned,
+    },
+    referrals,
+  });
+});
+
+app.post('/api/referrals/apply', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  if (!db.referralSettings.enabled) {
+    res.status(400).json({ error: 'Refer & Earn is currently paused by the admin.' });
+    return;
+  }
+  if (guest.referredByGuestId) {
+    res.status(409).json({ error: 'A referral code has already been applied to your account.' });
+    return;
+  }
+
+  const rawCode = sanitizeText(req.body?.referralCode, 40).toUpperCase();
+  if (!rawCode || rawCode.length < 6) {
+    res.status(400).json({ error: 'Enter a valid referral code.' });
+    return;
+  }
+
+  const referrer = db.guests.find(
+    (g) => (g.referralCode || '').toUpperCase() === rawCode,
+  );
+  if (!referrer) {
+    res.status(404).json({ error: 'Referral code not found.' });
+    return;
+  }
+  if (referrer.guestId === guest.guestId) {
+    res.status(400).json({ error: 'You cannot use your own referral code.' });
+    return;
+  }
+
+  const ts = nowIso();
+  guest.referredByGuestId = referrer.guestId;
+  guest.updatedAt = ts;
+
+  const existing = db.referrals.find(
+    (r) => r.referrerGuestId === referrer.guestId && r.referredGuestId === guest.guestId,
+  );
+  if (!existing) {
+    db.referrals.push({
+      id: generateEntityId('REF'),
+      referrerGuestId: referrer.guestId,
+      referredGuestId: guest.guestId,
+      bonusEarned: 0,
+      qualifyingDeposits: 0,
+      createdAt: ts,
+      lastRewardAt: null,
+    });
+  }
+  saveDb(db);
+
+  res.status(201).json({
+    ok: true,
+    referredByCode: referrer.referralCode,
+  });
+});
+
+// Customer Add Money request (NO automatic credit!)
+app.post('/api/payments', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const amountNum = Number(req.body?.amount);
+  const utrReference = sanitizeText(req.body?.utrReference, 80).toUpperCase();
+  const senderNote = sanitizeText(req.body?.senderNote, 240);
+
+  if (!Number.isFinite(amountNum) || amountNum < 1 || amountNum > 1000000000) {
+    res.status(400).json({ error: 'Enter an amount between ₹1 and ₹1,000,000,000.' });
+    return;
+  }
+  const amount = roundMoney(amountNum);
+
+  const normalizedUtr = utrReference.replace(/[^A-Z0-9]/g, '');
+  if (normalizedUtr.length < 6) {
+    res.status(400).json({ error: 'Enter a valid UTR / transaction reference (at least 6 letters or digits).' });
+    return;
+  }
+
+  const duplicate = db.payments.find(
+    (p) =>
+      p.utrReference.toUpperCase().replace(/[^A-Z0-9]/g, '') === normalizedUtr &&
+      (p.status === 'pending' || p.status === 'approved'),
+  );
+  if (duplicate) {
+    res.status(409).json({
+      error: 'This UTR / transaction reference has already been submitted.',
+    });
+    return;
+  }
+
+  const record: PaymentRequestRecord = {
+    id: generateEntityId('PAY'),
+    guestId: guest.guestId,
+    amount,
+    utrReference,
+    senderNote,
+    status: 'pending',
+    adminNote: '',
+    createdAt: nowIso(),
+    reviewedAt: null,
+  };
+
+  db.payments.push(record);
+  saveDb(db);
+
+  res.status(201).json({
+    payment: record,
+    walletBalance: roundMoney(guest.walletBalance),
+  });
+});
+
+// Customer Create Order (deducts server-calculated price, sets status to pending — NO auto delivery!)
+app.post('/api/orders', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const serviceId = sanitizeText(req.body?.serviceId, 80);
+  const targetLink = sanitizeText(req.body?.targetLink, 500);
+  const quantityNum = Number(req.body?.quantity);
+
+  const service = db.services.find((s) => s.id === serviceId && s.active);
+  if (!service) {
+    res.status(404).json({ error: 'Selected service is unavailable.' });
+    return;
+  }
+
+  if (!targetLink || !isValidHttpUrl(targetLink)) {
+    res.status(400).json({ error: 'Enter a valid http:// or https:// profile, post, or video link.' });
+    return;
+  }
+
+  if (!Number.isInteger(quantityNum) || quantityNum < service.minQuantity || quantityNum > service.maxQuantity) {
+    res.status(400).json({
+      error: `Quantity must be a whole number between ${service.minQuantity.toLocaleString('en-IN')} and ${service.maxQuantity.toLocaleString('en-IN')}.`,
+    });
+    return;
+  }
+
+  const totalAmount = roundMoney((quantityNum / 1000) * service.ratePer1000);
+  if (totalAmount <= 0) {
+    res.status(400).json({ error: 'Calculated order total is invalid.' });
+    return;
+  }
+
+  if (guest.walletBalance < totalAmount) {
+    res.status(400).json({
+      error: `Insufficient wallet balance. Need ₹${totalAmount.toFixed(2)}, available ₹${roundMoney(guest.walletBalance).toFixed(2)}.`,
+    });
+    return;
+  }
+
+  const ts = nowIso();
+  const orderId = generateEntityId('ORD');
+
+  guest.walletBalance = roundMoney(guest.walletBalance - totalAmount);
+  guest.updatedAt = ts;
+
+  const order: OrderRecord = {
+    id: orderId,
+    guestId: guest.guestId,
+    serviceId: service.id,
+    serviceName: service.name,
+    platform: service.platform,
+    targetLink,
+    quantity: quantityNum,
+    unitRatePer1000: service.ratePer1000,
+    totalAmount,
+    status: 'pending',
+    adminNote: '',
+    refundedAmount: 0,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  db.orders.push(order);
+  db.transactions.push({
+    id: generateEntityId('TXN'),
+    guestId: guest.guestId,
+    type: 'debit',
+    amount: totalAmount,
+    reason: `Order placed: ${service.name} (${quantityNum.toLocaleString('en-IN')})`,
+    referenceId: orderId,
+    createdAt: ts,
+  });
+
+  saveDb(db);
+
+  res.status(201).json({
+    order,
+    walletBalance: guest.walletBalance,
+  });
+});
+
+// ========================
+// ADMIN AUTHENTICATION
+// ========================
+
+app.get('/api/admin/status', (req, res) => {
+  const token = getBearerToken(req);
+  res.json({
+    configured: isAdminConfigured(),
+    envManaged: getEnvAdminPassword().length > 0,
+    authenticated: isValidAdminToken(token),
+  });
+});
+
+// One-time bootstrap claim when ADMIN_PASSWORD env var is unset and no password hash exists
+app.post('/api/admin/setup', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`admin-setup:${ip}`)) {
+    res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+    return;
+  }
+
+  if (getEnvAdminPassword().length > 0) {
+    res.status(409).json({ error: 'Admin password is managed by server environment configuration.' });
+    return;
+  }
+  if (db.admin.passwordHash) {
+    res.status(409).json({ error: 'Admin password has already been configured.' });
+    return;
+  }
+
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (password.length < 8 || password.length > 128) {
+    res.status(400).json({ error: 'Choose an admin password between 8 and 128 characters.' });
+    return;
+  }
+
+  db.admin.passwordHash = hashSecretScrypt(password);
+  db.admin.updatedAt = nowIso();
+  saveDb(db);
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  adminSessions.set(token, expiresAt);
+
+  res.status(201).json({ token, expiresAt });
+});
+
+app.post('/api/admin/login', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`admin-login:${ip}`)) {
+    res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
+    return;
+  }
+
+  if (!isAdminConfigured()) {
+    res.status(400).json({ error: 'Admin password is not configured yet.' });
+    return;
+  }
+
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!password || !verifyAdminPassword(password)) {
+    res.status(401).json({ error: 'Incorrect admin password.' });
+    return;
+  }
+
+  clearExpiredSessions();
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  adminSessions.set(token, expiresAt);
+
+  res.json({ token, expiresAt });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  const token = getBearerToken(req);
+  if (token) {
+    adminSessions.delete(token);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/change-password', requireAdmin, (req, res) => {
+  if (getEnvAdminPassword().length > 0) {
+    res.status(409).json({ error: 'Password is controlled by the ADMIN_PASSWORD environment variable.' });
+    return;
+  }
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!verifyAdminPassword(currentPassword)) {
+    res.status(401).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
+    return;
+  }
+
+  db.admin.passwordHash = hashSecretScrypt(newPassword);
+  db.admin.updatedAt = nowIso();
+  saveDb(db);
+  res.json({ ok: true });
+});
+
+// ========================
+// PROTECTED ADMIN ROUTES
+// ========================
+
+app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  const pendingPayments = db.payments.filter((p) => p.status === 'pending').length;
+  const pendingOrders = db.orders.filter(
+    (o) => o.status === 'pending' || o.status === 'in_progress',
+  ).length;
+  const openTickets = db.tickets.filter((t) => t.status === 'open').length;
+  const totalWalletLiability = roundMoney(
+    db.guests.reduce((sum, g) => sum + g.walletBalance, 0),
+  );
+  const approvedDepositsTotal = roundMoney(
+    db.payments
+      .filter((p) => p.status === 'approved')
+      .reduce((sum, p) => sum + p.amount, 0),
+  );
+  const totalReferralPayouts = roundMoney(
+    db.referrals.reduce((sum, r) => sum + r.bonusEarned, 0),
+  );
+
+  const customers = db.guests
+    .map((g) => ({
+      guestId: g.guestId,
+      displayName: g.displayName || '',
+      username: g.username || '',
+      contactEmail: g.contactEmail || '',
+      contactPhone: g.contactPhone || '',
+      hasProfilePassword: Boolean(g.profilePasswordHash),
+      walletBalance: roundMoney(g.walletBalance),
+      orderCount: db.orders.filter((o) => o.guestId === g.guestId).length,
+      pendingPayments: db.payments.filter(
+        (p) => p.guestId === g.guestId && p.status === 'pending',
+      ).length,
+      createdAt: g.createdAt,
+    }))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  res.json({
+    stats: {
+      totalCustomers: db.guests.length,
+      pendingPayments,
+      pendingOrders,
+      openTickets,
+      totalWalletLiability,
+      approvedDepositsTotal,
+      totalReferralPayouts,
+    },
+    paymentSettings: publicPaymentSettings(),
+    supportSettings: db.supportSettings,
+    referralSettings: db.referralSettings,
+    services: [...db.services].sort((a, b) => a.platform.localeCompare(b.platform) || a.name.localeCompare(b.name)),
+    payments: [...db.payments].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    orders: [...db.orders].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    tickets: [...db.tickets].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    referrals: [...db.referrals].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    customers,
+  });
+});
+
+// Admin Support Settings & Ticket Replies
+app.put('/api/admin/support-settings', requireAdmin, (req, res) => {
+  const whatsappNumber = sanitizeText(req.body?.whatsappNumber, 24).replace(/[^0-9+]/g, '');
+  const telegramHandle = sanitizeText(req.body?.telegramHandle, 40).replace(/^@/, '').replace(/[^a-zA-Z0-9_]/g, '');
+  const email = sanitizeText(req.body?.email, 120);
+  const hoursText = sanitizeText(req.body?.hoursText, 80);
+  const welcomeMessage = sanitizeText(req.body?.welcomeMessage, 400);
+
+  db.supportSettings = {
+    whatsappNumber,
+    telegramHandle,
+    email,
+    hoursText,
+    welcomeMessage,
+    updatedAt: nowIso(),
+  };
+  saveDb(db);
+  res.json({ supportSettings: db.supportSettings });
+});
+
+app.patch('/api/admin/tickets/:id', requireAdmin, (req, res) => {
+  const id = sanitizeText(req.params.id, 80);
+  const ticket = db.tickets.find((t) => t.id === id);
+  if (!ticket) {
+    res.status(404).json({ error: 'Support ticket not found.' });
+    return;
+  }
+
+  const allowed: TicketStatus[] = ['open', 'replied', 'resolved'];
+  const nextStatus = req.body?.status;
+  if (nextStatus !== undefined && !allowed.includes(nextStatus)) {
+    res.status(400).json({ error: 'Invalid ticket status.' });
+    return;
+  }
+  if (typeof req.body?.adminReply === 'string') {
+    ticket.adminReply = sanitizeText(req.body.adminReply, 1200);
+    if (ticket.adminReply && !nextStatus) {
+      ticket.status = 'replied';
+    }
+  }
+  if (nextStatus) {
+    ticket.status = nextStatus;
+  }
+  ticket.updatedAt = nowIso();
+  saveDb(db);
+  res.json({ ticket });
+});
+
+// Admin Referral Settings
+app.put('/api/admin/referral-settings', requireAdmin, (req, res) => {
+  const enabled = Boolean(req.body?.enabled);
+  const commissionPercent = roundMoney(Number(req.body?.commissionPercent));
+  const minDepositForBonus = roundMoney(Number(req.body?.minDepositForBonus));
+
+  if (!Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 50) {
+    res.status(400).json({ error: 'Commission percent must be between 0 and 50.' });
+    return;
+  }
+  if (!Number.isFinite(minDepositForBonus) || minDepositForBonus < 1 || minDepositForBonus > 1000000) {
+    res.status(400).json({ error: 'Minimum deposit for bonus must be at least ₹1.' });
+    return;
+  }
+
+  db.referralSettings = {
+    enabled,
+    commissionPercent,
+    minDepositForBonus,
+    updatedAt: nowIso(),
+  };
+  saveDb(db);
+  res.json({ referralSettings: db.referralSettings });
+});
+
+// Upload / replace payment QR code & details
+app.put('/api/admin/payment-settings', requireAdmin, (req, res) => {
+  const upiId = sanitizeText(req.body?.upiId, 120);
+  const accountLabel = sanitizeText(req.body?.accountLabel, 80) || 'STUDIO WALE HUB';
+  const instructions = sanitizeText(req.body?.instructions, 500);
+  const removeQr = Boolean(req.body?.removeQr);
+  const qrDataUrl = typeof req.body?.qrDataUrl === 'string' ? req.body.qrDataUrl.trim() : '';
+
+  if (removeQr && db.paymentSettings.qrFileName) {
+    try {
+      const oldPath = resolveQrPath(db.paymentSettings.qrFileName);
+      if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+    } catch {
+      // Ignore missing file
+    }
+    db.paymentSettings.qrFileName = null;
+    db.paymentSettings.qrMimeType = null;
+    db.paymentSettings.qrVersion += 1;
+  }
+
+  if (qrDataUrl) {
+    const match = qrDataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) {
+      res.status(400).json({ error: 'Upload a valid PNG, JPG, or WebP QR code image.' });
+      return;
+    }
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length === 0 || buffer.length > MAX_QR_BYTES) {
+      res.status(400).json({ error: 'QR code image must be smaller than 2 MB.' });
+      return;
+    }
+    const detected = detectImageType(buffer);
+    if (!detected) {
+      res.status(400).json({ error: 'Uploaded file is not a valid PNG, JPG, or WebP image.' });
+      return;
+    }
+
+    // Remove previous QR file if extension changed
+    if (db.paymentSettings.qrFileName) {
+      try {
+        const oldPath = resolveQrPath(db.paymentSettings.qrFileName);
+        if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+
+    const fileName = `payment-qr.${detected.ext}`;
+    const targetPath = resolveQrPath(fileName);
+    fs.writeFileSync(targetPath, buffer);
+    db.paymentSettings.qrFileName = fileName;
+    db.paymentSettings.qrMimeType = detected.mime;
+    db.paymentSettings.qrVersion += 1;
+  }
+
+  db.paymentSettings.upiId = upiId;
+  db.paymentSettings.accountLabel = accountLabel;
+  db.paymentSettings.instructions = instructions;
+  db.paymentSettings.updatedAt = nowIso();
+  saveDb(db);
+
+  res.json({ paymentSettings: publicPaymentSettings() });
+});
+
+// Create service
+app.post('/api/admin/services', requireAdmin, (req, res) => {
+  const platform = req.body?.platform;
+  const name = sanitizeText(req.body?.name, 80);
+  const description = sanitizeText(req.body?.description, 220);
+  const deliveryNote = sanitizeText(req.body?.deliveryNote, 120) || 'Manual queue · Admin processed';
+  const ratePer1000 = roundMoney(Number(req.body?.ratePer1000));
+  const minQuantity = Number(req.body?.minQuantity);
+  const maxQuantity = Number(req.body?.maxQuantity);
+  const active = req.body?.active !== false;
+
+  if (!isPlatform(platform)) {
+    res.status(400).json({ error: 'Choose Instagram, Facebook, or YouTube.' });
+    return;
+  }
+  if (name.length < 3) {
+    res.status(400).json({ error: 'Service name must be at least 3 characters.' });
+    return;
+  }
+  if (!Number.isFinite(ratePer1000) || ratePer1000 <= 0 || ratePer1000 > 100000) {
+    res.status(400).json({ error: 'Enter a valid price per 1,000.' });
+    return;
+  }
+  if (
+    !Number.isInteger(minQuantity) ||
+    !Number.isInteger(maxQuantity) ||
+    minQuantity < 1 ||
+    maxQuantity < minQuantity ||
+    maxQuantity > 10000000
+  ) {
+    res.status(400).json({ error: 'Check minimum and maximum order quantities.' });
+    return;
+  }
+
+  const ts = nowIso();
+  const service: ServiceItem = {
+    id: generateEntityId('SRV'),
+    platform,
+    name,
+    description,
+    ratePer1000,
+    minQuantity,
+    maxQuantity,
+    active,
+    deliveryNote,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  db.services.push(service);
+  saveDb(db);
+  res.status(201).json({ service });
+});
+
+// Update service
+app.put('/api/admin/services/:id', requireAdmin, (req, res) => {
+  const id = sanitizeText(req.params.id, 80);
+  const service = db.services.find((s) => s.id === id);
+  if (!service) {
+    res.status(404).json({ error: 'Service not found.' });
+    return;
+  }
+
+  const platform = req.body?.platform ?? service.platform;
+  const name = req.body?.name !== undefined ? sanitizeText(req.body.name, 80) : service.name;
+  const description =
+    req.body?.description !== undefined
+      ? sanitizeText(req.body.description, 220)
+      : service.description;
+  const deliveryNote =
+    req.body?.deliveryNote !== undefined
+      ? sanitizeText(req.body.deliveryNote, 120)
+      : service.deliveryNote;
+  const ratePer1000 =
+    req.body?.ratePer1000 !== undefined
+      ? roundMoney(Number(req.body.ratePer1000))
+      : service.ratePer1000;
+  const minQuantity =
+    req.body?.minQuantity !== undefined ? Number(req.body.minQuantity) : service.minQuantity;
+  const maxQuantity =
+    req.body?.maxQuantity !== undefined ? Number(req.body.maxQuantity) : service.maxQuantity;
+  const active = typeof req.body?.active === 'boolean' ? req.body.active : service.active;
+
+  if (!isPlatform(platform)) {
+    res.status(400).json({ error: 'Invalid platform category.' });
+    return;
+  }
+  if (name.length < 3) {
+    res.status(400).json({ error: 'Service name must be at least 3 characters.' });
+    return;
+  }
+  if (!Number.isFinite(ratePer1000) || ratePer1000 <= 0 || ratePer1000 > 100000) {
+    res.status(400).json({ error: 'Invalid price per 1,000.' });
+    return;
+  }
+  if (
+    !Number.isInteger(minQuantity) ||
+    !Number.isInteger(maxQuantity) ||
+    minQuantity < 1 ||
+    maxQuantity < minQuantity
+  ) {
+    res.status(400).json({ error: 'Invalid quantity range.' });
+    return;
+  }
+
+  service.platform = platform;
+  service.name = name;
+  service.description = description;
+  service.deliveryNote = deliveryNote;
+  service.ratePer1000 = ratePer1000;
+  service.minQuantity = minQuantity;
+  service.maxQuantity = maxQuantity;
+  service.active = active;
+  service.updatedAt = nowIso();
+  saveDb(db);
+
+  res.json({ service });
+});
+
+// Delete service
+app.delete('/api/admin/services/:id', requireAdmin, (req, res) => {
+  const id = sanitizeText(req.params.id, 80);
+  const idx = db.services.findIndex((s) => s.id === id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Service not found.' });
+    return;
+  }
+  db.services.splice(idx, 1);
+  saveDb(db);
+  res.json({ ok: true });
+});
+
+// Verify payment and credit customer wallet atomically
+app.post('/api/admin/payments/:id/approve', requireAdmin, (req, res) => {
+  const id = sanitizeText(req.params.id, 80);
+  const payment = db.payments.find((p) => p.id === id);
+  if (!payment) {
+    res.status(404).json({ error: 'Payment request not found.' });
+    return;
+  }
+  if (payment.status !== 'pending') {
+    res.status(409).json({ error: `Payment is already ${payment.status}.` });
+    return;
+  }
+  const alreadyCredited = db.transactions.some(
+    (t) => t.type === 'credit' && t.referenceId === payment.id,
+  );
+  if (alreadyCredited) {
+    res.status(409).json({ error: 'This payment has already been credited to a wallet.' });
+    return;
+  }
+
+  const guest = db.guests.find((g) => g.guestId === payment.guestId);
+  if (!guest) {
+    res.status(404).json({ error: 'Customer account not found.' });
+    return;
+  }
+
+  const creditAmount =
+    req.body?.creditAmount !== undefined
+      ? roundMoney(Number(req.body.creditAmount))
+      : payment.amount;
+  if (!Number.isFinite(creditAmount) || creditAmount <= 0 || creditAmount > 1000000000) {
+    res.status(400).json({ error: 'Invalid credit amount.' });
+    return;
+  }
+
+  const ts = nowIso();
+  const adminNote = sanitizeText(req.body?.adminNote, 240);
+
+  payment.amount = creditAmount;
+  payment.status = 'approved';
+  payment.adminNote = adminNote;
+  payment.reviewedAt = ts;
+
+  guest.walletBalance = roundMoney(guest.walletBalance + creditAmount);
+  guest.updatedAt = ts;
+
+  db.transactions.push({
+    id: generateEntityId('TXN'),
+    guestId: guest.guestId,
+    type: 'credit',
+    amount: creditAmount,
+    reason: `Verified deposit (UTR: ${payment.utrReference})`,
+    referenceId: payment.id,
+    createdAt: ts,
+  });
+
+  // Real referral commission ONLY after admin verifies deposit
+  if (
+    db.referralSettings.enabled &&
+    db.referralSettings.commissionPercent > 0 &&
+    creditAmount >= db.referralSettings.minDepositForBonus &&
+    guest.referredByGuestId
+  ) {
+    const referrer = db.guests.find((g) => g.guestId === guest.referredByGuestId);
+    if (referrer && referrer.guestId !== guest.guestId) {
+      const bonus = roundMoney((creditAmount * db.referralSettings.commissionPercent) / 100);
+      if (bonus > 0) {
+        referrer.walletBalance = roundMoney(referrer.walletBalance + bonus);
+        referrer.updatedAt = ts;
+
+        let refRecord = db.referrals.find(
+          (r) => r.referrerGuestId === referrer.guestId && r.referredGuestId === guest.guestId,
+        );
+        if (!refRecord) {
+          refRecord = {
+            id: generateEntityId('REF'),
+            referrerGuestId: referrer.guestId,
+            referredGuestId: guest.guestId,
+            bonusEarned: 0,
+            qualifyingDeposits: 0,
+            createdAt: ts,
+            lastRewardAt: null,
+          };
+          db.referrals.push(refRecord);
+        }
+        refRecord.bonusEarned = roundMoney(refRecord.bonusEarned + bonus);
+        refRecord.qualifyingDeposits += 1;
+        refRecord.lastRewardAt = ts;
+
+        db.transactions.push({
+          id: generateEntityId('TXN'),
+          guestId: referrer.guestId,
+          type: 'credit',
+          amount: bonus,
+          reason: `Referral bonus (${db.referralSettings.commissionPercent}%) from ${guest.guestId}`,
+          referenceId: payment.id,
+          createdAt: ts,
+        });
+      }
+    }
+  }
+
+  saveDb(db);
+  res.json({ payment, walletBalance: guest.walletBalance });
+});
+
+// Reject payment
+app.post('/api/admin/payments/:id/reject', requireAdmin, (req, res) => {
+  const id = sanitizeText(req.params.id, 80);
+  const payment = db.payments.find((p) => p.id === id);
+  if (!payment) {
+    res.status(404).json({ error: 'Payment request not found.' });
+    return;
+  }
+  if (payment.status !== 'pending') {
+    res.status(409).json({ error: `Payment is already ${payment.status}.` });
+    return;
+  }
+
+  payment.status = 'rejected';
+  payment.adminNote = sanitizeText(req.body?.adminNote, 240) || 'Payment could not be verified.';
+  payment.reviewedAt = nowIso();
+  saveDb(db);
+
+  res.json({ payment });
+});
+
+// Manual wallet adjustment by admin (credit only, audited)
+app.post('/api/admin/customers/:guestId/credit', requireAdmin, (req, res) => {
+  const guestId = sanitizeText(req.params.guestId, 40).toUpperCase();
+  const guest = db.guests.find((g) => g.guestId === guestId);
+  if (!guest) {
+    res.status(404).json({ error: 'Customer not found.' });
+    return;
+  }
+  const amount = roundMoney(Number(req.body?.amount));
+  const reason = sanitizeText(req.body?.reason, 180) || 'Manual admin wallet credit';
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000000) {
+    res.status(400).json({ error: 'Enter a credit amount between ₹0.01 and ₹1,000,000,000.' });
+    return;
+  }
+
+  const ts = nowIso();
+  guest.walletBalance = roundMoney(guest.walletBalance + amount);
+  guest.updatedAt = ts;
+  db.transactions.push({
+    id: generateEntityId('TXN'),
+    guestId: guest.guestId,
+    type: 'credit',
+    amount,
+    reason,
+    referenceId: null,
+    createdAt: ts,
+  });
+  saveDb(db);
+
+  res.json({ guestId: guest.guestId, walletBalance: guest.walletBalance });
+});
+
+// Update order status (admin controlled — no auto delivery)
+app.patch('/api/admin/orders/:id', requireAdmin, (req, res) => {
+  const id = sanitizeText(req.params.id, 80);
+  const order = db.orders.find((o) => o.id === id);
+  if (!order) {
+    res.status(404).json({ error: 'Order not found.' });
+    return;
+  }
+  if (order.status === 'refunded') {
+    res.status(409).json({ error: 'Refunded orders cannot change status.' });
+    return;
+  }
+
+  const allowedStatuses: OrderStatus[] = ['pending', 'in_progress', 'completed', 'cancelled'];
+  const nextStatus = req.body?.status;
+  if (nextStatus !== undefined && !allowedStatuses.includes(nextStatus)) {
+    res.status(400).json({ error: 'Use the Refund action to refund an order.' });
+    return;
+  }
+
+  if (nextStatus) {
+    order.status = nextStatus;
+  }
+  if (typeof req.body?.adminNote === 'string') {
+    order.adminNote = sanitizeText(req.body.adminNote, 240);
+  }
+  order.updatedAt = nowIso();
+  saveDb(db);
+
+  res.json({ order });
+});
+
+// Refund an order atomically
+app.post('/api/admin/orders/:id/refund', requireAdmin, (req, res) => {
+  const id = sanitizeText(req.params.id, 80);
+  const order = db.orders.find((o) => o.id === id);
+  if (!order) {
+    res.status(404).json({ error: 'Order not found.' });
+    return;
+  }
+  if (order.status === 'refunded') {
+    res.status(409).json({ error: 'This order has already been refunded.' });
+    return;
+  }
+
+  const guest = db.guests.find((g) => g.guestId === order.guestId);
+  if (!guest) {
+    res.status(404).json({ error: 'Customer account not found.' });
+    return;
+  }
+
+  const remaining = roundMoney(order.totalAmount - order.refundedAmount);
+  const requested =
+    req.body?.amount !== undefined ? roundMoney(Number(req.body.amount)) : remaining;
+  if (!Number.isFinite(requested) || requested <= 0 || requested > remaining) {
+    res.status(400).json({ error: `Refund amount must be between ₹0.01 and ₹${remaining.toFixed(2)}.` });
+    return;
+  }
+
+  const ts = nowIso();
+  const reason = sanitizeText(req.body?.reason, 200) || `Order refund (${order.id})`;
+
+  order.refundedAmount = roundMoney(order.refundedAmount + requested);
+  order.status = 'refunded';
+  order.adminNote = reason;
+  order.updatedAt = ts;
+
+  guest.walletBalance = roundMoney(guest.walletBalance + requested);
+  guest.updatedAt = ts;
+
+  db.transactions.push({
+    id: generateEntityId('TXN'),
+    guestId: guest.guestId,
+    type: 'refund',
+    amount: requested,
+    reason,
+    referenceId: order.id,
+    createdAt: ts,
+  });
+
+  saveDb(db);
+  res.json({ order, walletBalance: guest.walletBalance });
+});
+
+// Digital Asset Links endpoint for Android Trusted Web Activity (full-screen APK without browser bar).
+// Place your PWABuilder assetlinks.json at data/assetlinks.json or public/.well-known/assetlinks.json.
+app.get('/.well-known/assetlinks.json', (_req, res) => {
+  const candidates = [
+    path.join(DATA_DIR, 'assetlinks.json'),
+    path.resolve(__dirname, 'public', '.well-known', 'assetlinks.json'),
+  ];
+  for (const filePath of candidates) {
+    if (fs.existsSync(filePath)) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.sendFile(filePath);
+      return;
+    }
+  }
+  res.status(404).json({ error: 'assetlinks.json not configured yet.' });
+});
+
+async function startServer(): Promise<void> {
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: 'spa',
+    });
+    // Vite 8's dev client unconditionally calls transport.connect() even with
+    // hmr: false and ws: false, causing failing WebSocket errors behind the proxy.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) {
+          next();
+          return;
+        }
+        const patched = result.code
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled in middleware mode */',
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("send was called before connect");',
+            'else return;',
+          );
+        res
+          .status(200)
+          .setHeader('Content-Type', 'application/javascript; charset=utf-8')
+          .setHeader('Cache-Control', 'no-cache')
+          .send(patched);
+      } catch (err) {
+        next(err);
+      }
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.endsWith(`${path.sep}sw.js`)) {
+            res.setHeader('Service-Worker-Allowed', '/');
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      }),
+    );
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API route not found.' });
+        return;
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`STUDIO WALE HUB server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

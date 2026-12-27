@@ -1,0 +1,6 @@
+{
+  "name": "STUDIO WALE HUB",
+  "description": "Premium social media growth hub for Instagram, Facebook, and YouTube services with guest wallet, recovery code, and protected admin management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
