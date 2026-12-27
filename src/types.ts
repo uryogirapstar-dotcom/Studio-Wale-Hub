@@ -1,5 +1,7 @@
 export type PlatformCategory = 'instagram' | 'facebook' | 'youtube';
 
+export type ServiceQuality = 'normal' | 'best' | 'premium';
+
 export type OrderStatus =
   | 'pending'
   | 'in_progress'
@@ -12,6 +14,7 @@ export type PaymentStatus = 'pending' | 'approved' | 'rejected';
 export interface ServiceItem {
   id: string;
   platform: PlatformCategory;
+  quality?: ServiceQuality;
   name: string;
   description: string;
   ratePer1000: number;
@@ -39,6 +42,7 @@ export interface OrderRecord {
   serviceId: string;
   serviceName: string;
   platform: PlatformCategory;
+  serviceQuality?: ServiceQuality;
   targetLink: string;
   quantity: number;
   unitRatePer1000: number;

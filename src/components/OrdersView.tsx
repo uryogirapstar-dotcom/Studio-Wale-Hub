@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import type { OrderRecord, OrderStatus, PaymentRequestRecord, PaymentStatus } from '../types';
 import { formatDateTime, formatINR } from '../lib/api';
-import { PLATFORM_META, PlatformGlyph } from './BrandAssets';
+import { PLATFORM_META, PlatformGlyph, QUALITY_META, QualityTierIcon } from './BrandAssets';
 
 interface OrdersViewProps {
   orders: OrderRecord[];
@@ -154,6 +154,14 @@ export function OrdersView({
                             className={`w-4 h-4 shrink-0 ${PLATFORM_META[order.platform].accentClass}`}
                           />
                           <span>{PLATFORM_META[order.platform].label}</span>
+                          {order.serviceQuality && (
+                            <span
+                              className={`inline-flex items-center gap-1 text-[11px] font-semibold px-1.5 py-0.5 rounded-md border whitespace-nowrap ${QUALITY_META[order.serviceQuality].badgeClass}`}
+                            >
+                              <QualityTierIcon quality={order.serviceQuality} className="w-3 h-3" />
+                              <span>{QUALITY_META[order.serviceQuality].label}</span>
+                            </span>
+                          )}
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">{order.id}</span>
                           <span aria-hidden="true">·</span>

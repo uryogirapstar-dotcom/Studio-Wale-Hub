@@ -22,12 +22,14 @@ const MAX_AUTH_ATTEMPTS = 12;
 const MAX_QR_BYTES = 2 * 1024 * 1024; // 2 MB
 
 type PlatformCategory = 'instagram' | 'facebook' | 'youtube';
+type ServiceQuality = 'normal' | 'best' | 'premium';
 type OrderStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'refunded';
 type PaymentStatus = 'pending' | 'approved' | 'rejected';
 
 interface ServiceItem {
   id: string;
   platform: PlatformCategory;
+  quality?: ServiceQuality;
   name: string;
   description: string;
   ratePer1000: number;
@@ -144,6 +146,7 @@ interface OrderRecord {
   serviceId: string;
   serviceName: string;
   platform: PlatformCategory;
+  serviceQuality?: ServiceQuality;
   targetLink: string;
   quantity: number;
   unitRatePer1000: number;
@@ -211,131 +214,263 @@ function ensureDirs(): void {
 
 function createDefaultServices(): ServiceItem[] {
   const ts = nowIso();
-  return [
+  const catalog: Array<{
+    baseId: string;
+    platform: PlatformCategory;
+    name: string;
+    minQuantity: number;
+    maxQuantity: number;
+    tiers: Record<
+      ServiceQuality,
+      { ratePer1000: number; description: string; deliveryNote: string }
+    >;
+  }> = [
     {
-      id: 'srv-ig-followers',
+      baseId: 'srv-ig-followers',
       platform: 'instagram',
       name: 'Instagram Followers',
-      description: 'High-quality profile followers for steady brand credibility.',
-      ratePer1000: 180,
       minQuantity: 100,
       maxQuantity: 50000,
-      active: true,
-      deliveryNote: 'Manual queue · Starts after admin check',
-      createdAt: ts,
-      updatedAt: ts,
+      tiers: {
+        normal: {
+          ratePer1000: 110,
+          description: 'Standard starter followers for steady account growth.',
+          deliveryNote: 'Normal tier · Manual queue',
+        },
+        best: {
+          ratePer1000: 180,
+          description: 'High-quality profile followers for strong brand credibility.',
+          deliveryNote: 'Best tier · Starts after admin check',
+        },
+        premium: {
+          ratePer1000: 260,
+          description: 'Top-tier high-retention followers for creators and businesses.',
+          deliveryNote: 'Premium tier · Priority manual queue',
+        },
+      },
     },
     {
-      id: 'srv-ig-likes',
+      baseId: 'srv-ig-likes',
       platform: 'instagram',
       name: 'Instagram Post & Reel Likes',
-      description: 'Clean likes boost for posts and reels on public profiles.',
-      ratePer1000: 55,
       minQuantity: 100,
       maxQuantity: 100000,
-      active: true,
-      deliveryNote: 'Manual queue · Public link required',
-      createdAt: ts,
-      updatedAt: ts,
+      tiers: {
+        normal: {
+          ratePer1000: 30,
+          description: 'Standard likes boost for everyday public posts and reels.',
+          deliveryNote: 'Normal tier · Public link required',
+        },
+        best: {
+          ratePer1000: 55,
+          description: 'Clean high-quality likes for posts and reels on public profiles.',
+          deliveryNote: 'Best tier · Public link required',
+        },
+        premium: {
+          ratePer1000: 85,
+          description: 'Top-tier likes for featured reels and brand campaign posts.',
+          deliveryNote: 'Premium tier · Priority manual queue',
+        },
+      },
     },
     {
-      id: 'srv-ig-views',
+      baseId: 'srv-ig-views',
       platform: 'instagram',
       name: 'Instagram Reel Views',
-      description: 'Wide-reach video views for reels and creator launches.',
-      ratePer1000: 25,
       minQuantity: 500,
       maxQuantity: 500000,
-      active: true,
-      deliveryNote: 'Manual queue · Public reel link required',
-      createdAt: ts,
-      updatedAt: ts,
+      tiers: {
+        normal: {
+          ratePer1000: 12,
+          description: 'Standard reel views at the most affordable per-1K rate.',
+          deliveryNote: 'Normal tier · Public reel link required',
+        },
+        best: {
+          ratePer1000: 25,
+          description: 'Wide-reach video views for reels and creator launches.',
+          deliveryNote: 'Best tier · Public reel link required',
+        },
+        premium: {
+          ratePer1000: 45,
+          description: 'High-priority reel views built for launch pushes and reach.',
+          deliveryNote: 'Premium tier · Priority manual queue',
+        },
+      },
     },
     {
-      id: 'srv-fb-page-likes',
+      baseId: 'srv-fb-page-likes',
       platform: 'facebook',
       name: 'Facebook Page Followers',
-      description: 'Grow audience reach on business pages and creator hubs.',
-      ratePer1000: 220,
       minQuantity: 100,
       maxQuantity: 25000,
-      active: true,
-      deliveryNote: 'Manual queue · Public page link required',
-      createdAt: ts,
-      updatedAt: ts,
+      tiers: {
+        normal: {
+          ratePer1000: 135,
+          description: 'Affordable starter page followers for new Facebook pages.',
+          deliveryNote: 'Normal tier · Public page link required',
+        },
+        best: {
+          ratePer1000: 220,
+          description: 'High-quality followers to grow reach on business pages.',
+          deliveryNote: 'Best tier · Public page link required',
+        },
+        premium: {
+          ratePer1000: 320,
+          description: 'Premium page followers for established business and store pages.',
+          deliveryNote: 'Premium tier · Priority manual queue',
+        },
+      },
     },
     {
-      id: 'srv-fb-post-likes',
+      baseId: 'srv-fb-post-likes',
       platform: 'facebook',
       name: 'Facebook Post Likes',
-      description: 'Engagement likes for public announcements and promotions.',
-      ratePer1000: 95,
       minQuantity: 100,
       maxQuantity: 50000,
-      active: true,
-      deliveryNote: 'Manual queue · Public post link required',
-      createdAt: ts,
-      updatedAt: ts,
+      tiers: {
+        normal: {
+          ratePer1000: 55,
+          description: 'Standard post likes for regular updates and community posts.',
+          deliveryNote: 'Normal tier · Public post link required',
+        },
+        best: {
+          ratePer1000: 95,
+          description: 'Quality engagement likes for announcements and promotions.',
+          deliveryNote: 'Best tier · Public post link required',
+        },
+        premium: {
+          ratePer1000: 145,
+          description: 'Premium engagement likes for high-priority promotions and ads.',
+          deliveryNote: 'Premium tier · Priority manual queue',
+        },
+      },
     },
     {
-      id: 'srv-fb-video-views',
+      baseId: 'srv-fb-video-views',
       platform: 'facebook',
       name: 'Facebook Video & Reel Views',
-      description: 'Extra visibility for Facebook reels and campaign videos.',
-      ratePer1000: 45,
       minQuantity: 500,
       maxQuantity: 200000,
-      active: true,
-      deliveryNote: 'Manual queue · Public video link required',
-      createdAt: ts,
-      updatedAt: ts,
+      tiers: {
+        normal: {
+          ratePer1000: 25,
+          description: 'Standard views option for bulk Facebook video reach.',
+          deliveryNote: 'Normal tier · Public video link required',
+        },
+        best: {
+          ratePer1000: 45,
+          description: 'Extra visibility for Facebook reels and campaign videos.',
+          deliveryNote: 'Best tier · Public video link required',
+        },
+        premium: {
+          ratePer1000: 75,
+          description: 'Priority visibility views for flagship Facebook videos and reels.',
+          deliveryNote: 'Premium tier · Priority manual queue',
+        },
+      },
     },
     {
-      id: 'srv-yt-subscribers',
+      baseId: 'srv-yt-subscribers',
       platform: 'youtube',
       name: 'YouTube Subscribers',
-      description: 'Steady channel subscribers for creators and music channels.',
-      ratePer1000: 950,
       minQuantity: 50,
       maxQuantity: 10000,
-      active: true,
-      deliveryNote: 'Manual queue · Public channel URL required',
-      createdAt: ts,
-      updatedAt: ts,
+      tiers: {
+        normal: {
+          ratePer1000: 620,
+          description: 'Standard starter subscribers for growing new YouTube channels.',
+          deliveryNote: 'Normal tier · Public channel URL required',
+        },
+        best: {
+          ratePer1000: 950,
+          description: 'Steady high-quality subscribers for creators and music channels.',
+          deliveryNote: 'Best tier · Public channel URL required',
+        },
+        premium: {
+          ratePer1000: 1350,
+          description: 'Premium steady subscribers for serious creators and music brands.',
+          deliveryNote: 'Premium tier · Priority manual queue',
+        },
+      },
     },
     {
-      id: 'srv-yt-views',
+      baseId: 'srv-yt-views',
       platform: 'youtube',
       name: 'YouTube Video Views',
-      description: 'High-retention style views for standard videos and shorts.',
-      ratePer1000: 140,
       minQuantity: 250,
       maxQuantity: 250000,
-      active: true,
-      deliveryNote: 'Manual queue · Unlisted/private videos unsupported',
-      createdAt: ts,
-      updatedAt: ts,
+      tiers: {
+        normal: {
+          ratePer1000: 85,
+          description: 'Standard YouTube views for bulk visibility on public uploads.',
+          deliveryNote: 'Normal tier · Unlisted/private unsupported',
+        },
+        best: {
+          ratePer1000: 140,
+          description: 'High-retention style views for standard videos and shorts.',
+          deliveryNote: 'Best tier · Unlisted/private unsupported',
+        },
+        premium: {
+          ratePer1000: 210,
+          description: 'Top-tier high-retention views for flagship videos and viral shorts.',
+          deliveryNote: 'Premium tier · Priority manual queue',
+        },
+      },
     },
     {
-      id: 'srv-yt-likes',
+      baseId: 'srv-yt-likes',
       platform: 'youtube',
       name: 'YouTube Likes',
-      description: 'Boost engagement signals on new YouTube video uploads.',
-      ratePer1000: 165,
       minQuantity: 100,
       maxQuantity: 25000,
-      active: true,
-      deliveryNote: 'Manual queue · Public video URL required',
-      createdAt: ts,
-      updatedAt: ts,
+      tiers: {
+        normal: {
+          ratePer1000: 95,
+          description: 'Standard likes for steady engagement on public YouTube videos.',
+          deliveryNote: 'Normal tier · Public video URL required',
+        },
+        best: {
+          ratePer1000: 165,
+          description: 'Quality engagement signals on new YouTube video uploads.',
+          deliveryNote: 'Best tier · Public video URL required',
+        },
+        premium: {
+          ratePer1000: 240,
+          description: 'Priority likes to strengthen launch signals on YouTube uploads.',
+          deliveryNote: 'Premium tier · Priority manual queue',
+        },
+      },
     },
   ];
+
+  const items: ServiceItem[] = [];
+  for (const entry of catalog) {
+    for (const quality of ['normal', 'best', 'premium'] as ServiceQuality[]) {
+      const tier = entry.tiers[quality];
+      items.push({
+        // Preserve legacy IDs on the Normal tier so existing order links never break
+        id: quality === 'normal' ? entry.baseId : `${entry.baseId}-${quality}`,
+        platform: entry.platform,
+        quality,
+        name: entry.name,
+        description: tier.description,
+        ratePer1000: tier.ratePer1000,
+        minQuantity: entry.minQuantity,
+        maxQuantity: entry.maxQuantity,
+        active: true,
+        deliveryNote: tier.deliveryNote,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    }
+  }
+  return items;
 }
 
 function createInitialDb(): DatabaseSchema {
   const ts = nowIso();
   return {
-    version: 2,
+    version: 4,
     recoveryPepper: crypto.randomBytes(32).toString('hex'),
     admin: {
       passwordHash: null,
@@ -396,8 +531,102 @@ function loadDb(): DatabaseSchema {
       g.referredByGuestId = null;
     }
   }
-  return {
-    version: 2,
+  const prevVersion = typeof parsed.version === 'number' ? parsed.version : 1;
+  const rawServices: ServiceItem[] = Array.isArray(parsed.services) ? [...parsed.services] : [...fallback.services];
+  const rawOrders: OrderRecord[] = Array.isArray(parsed.orders) ? [...parsed.orders] : [];
+  let migrated = false;
+
+  const fallbackById = new Map(fallback.services.map((s) => [s.id, s]));
+  const services: ServiceItem[] = [];
+
+  // Old v2/v3 default middle rates — used only to detect unedited normal entries during v3 -> v4 upgrade
+  const oldV2DefaultRates: Record<string, number> = {
+    'srv-ig-followers': 180,
+    'srv-ig-likes': 55,
+    'srv-ig-views': 25,
+    'srv-fb-page-likes': 220,
+    'srv-fb-post-likes': 95,
+    'srv-fb-video-views': 45,
+    'srv-yt-subscribers': 950,
+    'srv-yt-views': 140,
+    'srv-yt-likes': 165,
+  };
+
+  // Upgrade v3 auto-seeded '-lower' -> '-premium', refresh '-best', and align unedited normal tiers
+  for (const s of rawServices) {
+    if (prevVersion < 4 && s.id.endsWith('-lower')) {
+      const premiumId = s.id.replace(/-lower$/, '-premium');
+      const premiumDef = fallbackById.get(premiumId);
+      if (premiumDef) {
+        services.push({
+          ...premiumDef,
+          active: s.active,
+        });
+        migrated = true;
+        continue;
+      }
+    }
+
+    if (prevVersion < 4 && s.id.endsWith('-best')) {
+      const bestDef = fallbackById.get(s.id);
+      if (bestDef) {
+        services.push({
+          ...bestDef,
+          active: s.active,
+        });
+        migrated = true;
+        continue;
+      }
+    }
+
+    if (
+      prevVersion < 4 &&
+      oldV2DefaultRates[s.id] !== undefined &&
+      s.ratePer1000 === oldV2DefaultRates[s.id]
+    ) {
+      const normalDef = fallbackById.get(s.id);
+      if (normalDef) {
+        services.push({
+          ...normalDef,
+          active: s.active,
+        });
+        migrated = true;
+        continue;
+      }
+    }
+
+    const nextQuality = s.quality as string | undefined;
+    if (nextQuality === 'lower') {
+      s.quality = 'premium';
+      migrated = true;
+    } else if (nextQuality !== 'normal' && nextQuality !== 'best' && nextQuality !== 'premium') {
+      s.quality = 'normal';
+      migrated = true;
+    }
+    services.push(s);
+  }
+
+  for (const o of rawOrders) {
+    if ((o.serviceQuality as string | undefined) === 'lower') {
+      o.serviceQuality = 'premium';
+      migrated = true;
+    }
+  }
+
+  // One-time v3 -> v4 upgrade: append any missing Normal/Best/Premium default services non-destructively
+  if (prevVersion < 4) {
+    const existingIds = new Set(services.map((s) => s.id));
+    for (const def of fallback.services) {
+      if (!existingIds.has(def.id)) {
+        services.push(def);
+        existingIds.add(def.id);
+      }
+    }
+    migrated = true;
+  }
+
+  const loaded: DatabaseSchema = {
+    version: 4,
     recoveryPepper:
       typeof parsed.recoveryPepper === 'string' && parsed.recoveryPepper.length >= 32
         ? parsed.recoveryPepper
@@ -406,14 +635,19 @@ function loadDb(): DatabaseSchema {
     paymentSettings: parsed.paymentSettings ?? fallback.paymentSettings,
     supportSettings: parsed.supportSettings ?? fallback.supportSettings,
     referralSettings: parsed.referralSettings ?? fallback.referralSettings,
-    services: Array.isArray(parsed.services) ? parsed.services : fallback.services,
+    services,
     guests,
-    orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+    orders: rawOrders,
     payments: Array.isArray(parsed.payments) ? parsed.payments : [],
     transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
     tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
     referrals: Array.isArray(parsed.referrals) ? parsed.referrals : [],
   };
+
+  if (migrated) {
+    saveDb(loaded);
+  }
+  return loaded;
 }
 
 function saveDb(data: DatabaseSchema): void {
@@ -667,6 +901,10 @@ function isValidHttpUrl(raw: string): boolean {
 
 function isPlatform(value: unknown): value is PlatformCategory {
   return value === 'instagram' || value === 'facebook' || value === 'youtube';
+}
+
+function isServiceQuality(value: unknown): value is ServiceQuality {
+  return value === 'normal' || value === 'best' || value === 'premium';
 }
 
 function sanitizeText(value: unknown, maxLen: number): string {
@@ -1174,6 +1412,7 @@ app.post('/api/orders', requireGuest, (req, res) => {
     serviceId: service.id,
     serviceName: service.name,
     platform: service.platform,
+    serviceQuality: isServiceQuality(service.quality) ? service.quality : 'normal',
     targetLink,
     quantity: quantityNum,
     unitRatePer1000: service.ratePer1000,
@@ -1508,6 +1747,7 @@ app.put('/api/admin/payment-settings', requireAdmin, (req, res) => {
 // Create service
 app.post('/api/admin/services', requireAdmin, (req, res) => {
   const platform = req.body?.platform;
+  const qualityInput = req.body?.quality !== undefined ? req.body.quality : 'normal';
   const name = sanitizeText(req.body?.name, 80);
   const description = sanitizeText(req.body?.description, 220);
   const deliveryNote = sanitizeText(req.body?.deliveryNote, 120) || 'Manual queue · Admin processed';
@@ -1518,6 +1758,10 @@ app.post('/api/admin/services', requireAdmin, (req, res) => {
 
   if (!isPlatform(platform)) {
     res.status(400).json({ error: 'Choose Instagram, Facebook, or YouTube.' });
+    return;
+  }
+  if (!isServiceQuality(qualityInput)) {
+    res.status(400).json({ error: 'Choose Normal, Best, or Premium quality.' });
     return;
   }
   if (name.length < 3) {
@@ -1543,6 +1787,7 @@ app.post('/api/admin/services', requireAdmin, (req, res) => {
   const service: ServiceItem = {
     id: generateEntityId('SRV'),
     platform,
+    quality: qualityInput,
     name,
     description,
     ratePer1000,
@@ -1569,6 +1814,12 @@ app.put('/api/admin/services/:id', requireAdmin, (req, res) => {
   }
 
   const platform = req.body?.platform ?? service.platform;
+  const qualityInput =
+    req.body?.quality !== undefined
+      ? req.body.quality
+      : isServiceQuality(service.quality)
+        ? service.quality
+        : 'normal';
   const name = req.body?.name !== undefined ? sanitizeText(req.body.name, 80) : service.name;
   const description =
     req.body?.description !== undefined
@@ -1592,6 +1843,10 @@ app.put('/api/admin/services/:id', requireAdmin, (req, res) => {
     res.status(400).json({ error: 'Invalid platform category.' });
     return;
   }
+  if (!isServiceQuality(qualityInput)) {
+    res.status(400).json({ error: 'Choose Normal, Best, or Premium quality.' });
+    return;
+  }
   if (name.length < 3) {
     res.status(400).json({ error: 'Service name must be at least 3 characters.' });
     return;
@@ -1611,6 +1866,7 @@ app.put('/api/admin/services/:id', requireAdmin, (req, res) => {
   }
 
   service.platform = platform;
+  service.quality = qualityInput;
   service.name = name;
   service.description = description;
   service.deliveryNote = deliveryNote;

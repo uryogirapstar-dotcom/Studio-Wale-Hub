@@ -24,6 +24,7 @@ import type {
   OrderStatus,
   PlatformCategory,
   ServiceItem,
+  ServiceQuality,
   TicketStatus,
 } from '../types';
 import {
@@ -48,7 +49,13 @@ import {
   updateAdminService,
   updateAdminTicket,
 } from '../lib/api';
-import { PLATFORM_META, PlatformGlyph } from './BrandAssets';
+import {
+  PLATFORM_META,
+  PlatformGlyph,
+  QUALITY_META,
+  QualityTierIcon,
+  SERVICE_QUALITIES,
+} from './BrandAssets';
 
 interface AdminPanelProps {
   token: string | null;
@@ -87,6 +94,7 @@ export function AdminPanel({
   // Service Form
   const [editingServiceId, setEditingServiceId] = useState<string | null>(null);
   const [srvPlatform, setSrvPlatform] = useState<PlatformCategory>('instagram');
+  const [srvQuality, setSrvQuality] = useState<ServiceQuality>('normal');
   const [srvName, setSrvName] = useState('');
   const [srvDesc, setSrvDesc] = useState('');
   const [srvRate, setSrvRate] = useState('100');
@@ -95,6 +103,8 @@ export function AdminPanel({
   const [srvNote, setSrvNote] = useState('Manual queue · Admin processed');
   const [srvActive, setSrvActive] = useState(true);
   const [savingService, setSavingService] = useState(false);
+  const [servicePlatformFilter, setServicePlatformFilter] = useState<'all' | PlatformCategory>('all');
+  const [serviceQualityFilter, setServiceQualityFilter] = useState<'all' | ServiceQuality>('all');
 
   // Order note edits
   const [orderNotes, setOrderNotes] = useState<Record<string, string>>({});
@@ -274,6 +284,7 @@ export function AdminPanel({
   function startEditService(srv: ServiceItem) {
     setEditingServiceId(srv.id);
     setSrvPlatform(srv.platform);
+    setSrvQuality(srv.quality || 'normal');
     setSrvName(srv.name);
     setSrvDesc(srv.description);
     setSrvRate(String(srv.ratePer1000));
@@ -286,6 +297,7 @@ export function AdminPanel({
   function resetServiceForm() {
     setEditingServiceId(null);
     setSrvPlatform('instagram');
+    setSrvQuality('normal');
     setSrvName('');
     setSrvDesc('');
     setSrvRate('100');
@@ -302,6 +314,7 @@ export function AdminPanel({
     setBanner(null);
     const payload = {
       platform: srvPlatform,
+      quality: srvQuality,
       name: srvName.trim(),
       description: srvDesc.trim(),
       ratePer1000: Number(srvRate),
@@ -892,20 +905,37 @@ export function AdminPanel({
               )}
             </div>
 
-            <div>
-              <label htmlFor="srv-platform" className="block text-xs font-medium text-slate-300 mb-1">
-                Category
-              </label>
-              <select
-                id="srv-platform"
-                value={srvPlatform}
-                onChange={(e) => setSrvPlatform(e.target.value as PlatformCategory)}
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
-              >
-                <option value="instagram">Instagram</option>
-                <option value="facebook">Facebook</option>
-                <option value="youtube">YouTube</option>
-              </select>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label htmlFor="srv-platform" className="block text-xs font-medium text-slate-300 mb-1">
+                  Category
+                </label>
+                <select
+                  id="srv-platform"
+                  value={srvPlatform}
+                  onChange={(e) => setSrvPlatform(e.target.value as PlatformCategory)}
+                  className="input-dark w-full min-h-[46px] px-3 rounded-xl text-sm"
+                >
+                  <option value="instagram">Instagram</option>
+                  <option value="facebook">Facebook</option>
+                  <option value="youtube">YouTube</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="srv-quality" className="block text-xs font-medium text-slate-300 mb-1">
+                  Quality Tier
+                </label>
+                <select
+                  id="srv-quality"
+                  value={srvQuality}
+                  onChange={(e) => setSrvQuality(e.target.value as ServiceQuality)}
+                  className="input-dark w-full min-h-[46px] px-3 rounded-xl text-sm"
+                >
+                  <option value="normal">Basic / Silver</option>
+                  <option value="best">Pro / Gold</option>
+                  <option value="premium">Premium / VIP</option>
+                </select>
+              </div>
             </div>
 
             <div>
@@ -1017,45 +1047,103 @@ export function AdminPanel({
           </form>
 
           <div className="lg:col-span-7 space-y-3">
-            {overview.services.map((srv) => (
-              <div key={srv.id} className="glossy-card-soft rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-xs text-slate-400">
-                    <PlatformGlyph
-                      platform={srv.platform}
-                      className={`w-4 h-4 ${PLATFORM_META[srv.platform].accentClass}`}
-                    />
-                    <span>{PLATFORM_META[srv.platform].label}</span>
-                    <span>·</span>
-                    <span>{srv.active ? 'Active' : 'Paused'}</span>
-                  </div>
-                  <p className="font-display font-semibold text-base text-white mt-0.5 truncate">
-                    {srv.name}
-                  </p>
-                  <p className="text-xs text-slate-400 tabular-nums">
-                    {formatINR(srv.ratePer1000)} / 1,000 · Min {srv.minQuantity.toLocaleString('en-IN')} · Max{' '}
-                    {srv.maxQuantity.toLocaleString('en-IN')}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
+            {/* Platform & Quality filters */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {(['all', 'instagram', 'facebook', 'youtube'] as const).map((p) => (
                   <button
+                    key={p}
                     type="button"
-                    onClick={() => startEditService(srv)}
-                    className="min-h-[40px] px-3.5 rounded-xl border border-violet-300/22 bg-[#121633] text-xs font-semibold text-slate-200 hover:border-amber-400/50 cursor-pointer"
+                    onClick={() => setServicePlatformFilter(p)}
+                    className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
+                      servicePlatformFilter === p
+                        ? 'border-violet-400/65 bg-violet-500/20 text-white'
+                        : 'border-violet-300/15 bg-[#0e122b]/70 text-slate-300 hover:border-violet-300/35'
+                    }`}
                   >
-                    Edit
+                    {p === 'all' ? 'All Apps' : PLATFORM_META[p].label}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteService(srv.id)}
-                    aria-label={`Delete ${srv.name}`}
-                    className="min-h-[40px] min-w-[40px] rounded-xl border border-rose-400/25 bg-rose-500/10 flex items-center justify-center text-rose-300 hover:bg-rose-500/20 cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+                ))}
               </div>
-            ))}
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {(['all', ...SERVICE_QUALITIES] as const).map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    onClick={() => setServiceQualityFilter(q)}
+                    className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 ${
+                      serviceQualityFilter === q
+                        ? q === 'all'
+                          ? 'border-amber-400/60 bg-amber-500/18 text-amber-200'
+                          : QUALITY_META[q].activeClass
+                        : 'border-violet-300/15 bg-[#0e122b]/70 text-slate-300 hover:border-violet-300/35'
+                    }`}
+                  >
+                    {q !== 'all' && <QualityTierIcon quality={q} className="w-3.5 h-3.5" />}
+                    <span>{q === 'all' ? 'All Tiers' : QUALITY_META[q].label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {overview.services
+              .filter(
+                (srv) =>
+                  (servicePlatformFilter === 'all' || srv.platform === servicePlatformFilter) &&
+                  (serviceQualityFilter === 'all' || (srv.quality || 'normal') === serviceQualityFilter),
+              )
+              .map((srv) => {
+                const q = srv.quality || 'normal';
+                const qMeta = QUALITY_META[q];
+                return (
+                  <div
+                    key={srv.id}
+                    className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${qMeta.cardClass}`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                        <PlatformGlyph
+                          platform={srv.platform}
+                          className={`w-4 h-4 ${PLATFORM_META[srv.platform].accentClass}`}
+                        />
+                        <span>{PLATFORM_META[srv.platform].label}</span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-md border whitespace-nowrap ${qMeta.badgeClass}`}
+                        >
+                          <QualityTierIcon quality={q} className="w-3 h-3" />
+                          <span>{qMeta.label}</span>
+                        </span>
+                        <span>·</span>
+                        <span>{srv.active ? 'Active' : 'Paused'}</span>
+                      </div>
+                      <p className="font-display font-semibold text-base text-white mt-0.5 truncate">
+                        {srv.name}
+                      </p>
+                      <p className="text-xs text-slate-400 tabular-nums">
+                        {formatINR(srv.ratePer1000)} / 1,000 · Min {srv.minQuantity.toLocaleString('en-IN')} · Max{' '}
+                        {srv.maxQuantity.toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => startEditService(srv)}
+                        className="min-h-[40px] px-3.5 rounded-xl border border-violet-300/22 bg-[#121633] text-xs font-semibold text-slate-200 hover:border-amber-400/50 cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteService(srv.id)}
+                        aria-label={`Delete ${srv.name}`}
+                        className="min-h-[40px] min-w-[40px] rounded-xl border border-rose-400/25 bg-rose-500/10 flex items-center justify-center text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
           </div>
         </div>
       )}

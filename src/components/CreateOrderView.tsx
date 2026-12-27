@@ -1,8 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, Info, PlusCircle, RefreshCw } from 'lucide-react';
-import type { PlatformCategory, ServiceItem } from '../types';
+import type { PlatformCategory, ServiceItem, ServiceQuality } from '../types';
 import { formatINR } from '../lib/api';
-import { HERO_BACKDROP_SRC, PLATFORM_META, PlatformGlyph } from './BrandAssets';
+import {
+  HERO_BACKDROP_SRC,
+  PLATFORM_META,
+  PlatformGlyph,
+  QUALITY_META,
+  QualityTierIcon,
+  SERVICE_QUALITIES,
+} from './BrandAssets';
 
 interface CreateOrderViewProps {
   services: ServiceItem[];
@@ -34,6 +41,7 @@ export function CreateOrderView({
   refreshing,
 }: CreateOrderViewProps) {
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformCategory>('instagram');
+  const [selectedQuality, setSelectedQuality] = useState<ServiceQuality>('normal');
   const [selectedServiceId, setSelectedServiceId] = useState<string>('');
   const [targetLink, setTargetLink] = useState('');
   const [quantityInput, setQuantityInput] = useState('1000');
@@ -42,14 +50,21 @@ export function CreateOrderView({
   const [successOrder, setSuccessOrder] = useState<{
     id: string;
     serviceName: string;
+    quality: ServiceQuality;
     total: number;
   } | null>(null);
 
   const formRef = useRef<HTMLDivElement | null>(null);
 
-  const platformServices = useMemo(
+  const allPlatformServices = useMemo(
     () => services.filter((s) => s.platform === selectedPlatform && s.active),
     [services, selectedPlatform],
+  );
+
+  const platformServices = useMemo(
+    () =>
+      allPlatformServices.filter((s) => (s.quality || 'normal') === selectedQuality),
+    [allPlatformServices, selectedQuality],
   );
 
   useEffect(() => {
@@ -134,6 +149,7 @@ export function CreateOrderView({
       setSuccessOrder({
         id: `${selectedService.platform.toUpperCase()}`,
         serviceName: selectedService.name,
+        quality: selectedService.quality || 'normal',
         total: estimatedTotal,
       });
       setTargetLink('');
@@ -248,13 +264,81 @@ export function CreateOrderView({
         })}
       </section>
 
+      {/* Quality Tier Selector (Basic / Silver · Pro / Gold · Premium / VIP) */}
+      <section aria-label="Service quality tiers" className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2 px-1">
+          <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Select Quality Tier
+          </span>
+          <span className="text-xs text-slate-300 inline-flex items-center gap-1.5">
+            <QualityTierIcon quality={selectedQuality} className="w-3.5 h-3.5" />
+            <span>
+              {PLATFORM_META[selectedPlatform].label} · {QUALITY_META[selectedQuality].label}
+            </span>
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-2 sm:gap-3">
+          {SERVICE_QUALITIES.map((quality) => {
+            const qMeta = QUALITY_META[quality];
+            const isSelected = selectedQuality === quality;
+            const tierServices = allPlatformServices.filter((s) => (s.quality || 'normal') === quality);
+            const lowestRate =
+              tierServices.length > 0
+                ? Math.min(...tierServices.map((s) => s.ratePer1000))
+                : null;
+
+            return (
+              <button
+                key={quality}
+                type="button"
+                onClick={() => {
+                  setSelectedQuality(quality);
+                  setErrorMsg(null);
+                  setSuccessOrder(null);
+                }}
+                aria-pressed={isSelected}
+                className={`min-h-[74px] p-2.5 sm:p-3.5 rounded-2xl border text-left transition duration-150 cursor-pointer flex flex-col justify-between ${
+                  isSelected
+                    ? qMeta.activeClass
+                    : `${qMeta.cardClass} text-slate-200 hover:text-white`
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <QualityTierIcon quality={quality} className="w-4 h-4" />
+                    <span className="font-display font-semibold text-xs sm:text-sm leading-tight truncate">
+                      <span className="sm:hidden">{qMeta.shortLabel}</span>
+                      <span className="hidden sm:inline">{qMeta.label}</span>
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-300/80 hidden sm:inline">
+                    {tierServices.length}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-1 mt-1.5">
+                  <span className="text-[11px] text-slate-300/85 truncate hidden sm:inline">
+                    {qMeta.hint}
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums text-amber-300/95 whitespace-nowrap">
+                    {lowestRate !== null ? `From ${formatINR(lowestRate)}` : '0 active'}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
       {/* Main Split: Services Grid + Order Form */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Service Cards */}
-        <section className="lg:col-span-7 space-y-3" aria-label={`${PLATFORM_META[selectedPlatform].label} services`}>
+        <section
+          className="lg:col-span-7 space-y-3"
+          aria-label={`${PLATFORM_META[selectedPlatform].label} ${QUALITY_META[selectedQuality].label} services`}
+        >
           <div className="flex items-baseline justify-between gap-3 px-1">
             <h2 className="text-lg sm:text-xl font-semibold text-white">
-              {PLATFORM_META[selectedPlatform].label} services
+              {PLATFORM_META[selectedPlatform].label} · {QUALITY_META[selectedQuality].label}
             </h2>
             <span className="text-xs text-slate-400">
               Rates shown per 1,000 units
@@ -263,15 +347,19 @@ export function CreateOrderView({
 
           {platformServices.length === 0 ? (
             <div className="glossy-card rounded-3xl p-8 text-center">
-              <p className="text-base font-medium text-white">No active services in this category</p>
+              <p className="text-base font-medium text-white">
+                No active {QUALITY_META[selectedQuality].label} services in {PLATFORM_META[selectedPlatform].label}
+              </p>
               <p className="text-sm text-slate-400 mt-1">
-                An admin can add or enable {PLATFORM_META[selectedPlatform].label} services in the Admin Panel.
+                Try another quality tier above, or an admin can enable {QUALITY_META[selectedQuality].label} services in the Admin Panel.
               </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3">
               {platformServices.map((service) => {
                 const isSelected = service.id === selectedServiceId;
+                const q = service.quality || 'normal';
+                const qMeta = QUALITY_META[q];
                 return (
                   <button
                     key={service.id}
@@ -279,14 +367,20 @@ export function CreateOrderView({
                     onClick={() => handleSelectService(service)}
                     className={`w-full text-left p-4 sm:p-5 rounded-2xl border transition duration-150 cursor-pointer flex items-center justify-between gap-4 ${
                       isSelected
-                        ? 'bg-gradient-to-br from-[#2a1f58]/90 via-[#191b42]/92 to-[#201645]/92 border-amber-400/60 shadow-[0_16px_36px_-18px_rgba(234,179,8,0.4)]'
-                        : 'glossy-card-soft hover:border-violet-300/30'
+                        ? qMeta.activeClass
+                        : qMeta.cardClass
                     }`}
                   >
                     <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-display font-semibold text-base text-white truncate">
                           {service.name}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-md border whitespace-nowrap ${qMeta.badgeClass}`}
+                        >
+                          <QualityTierIcon quality={q} className="w-3 h-3" />
+                          <span>{qMeta.label}</span>
                         </span>
                       </div>
                       <p className="text-sm text-slate-300/90 line-clamp-2">
@@ -317,7 +411,7 @@ export function CreateOrderView({
               <h2 className="text-xl font-semibold text-white">Create Order</h2>
               <p className="text-sm text-slate-400 mt-0.5">
                 {selectedService
-                  ? `${selectedService.name} · ${formatINR(selectedService.ratePer1000)} per 1,000`
+                  ? `${selectedService.name} (${QUALITY_META[selectedService.quality || 'normal'].label}) · ${formatINR(selectedService.ratePer1000)} per 1,000`
                   : 'Choose a service to start your order.'}
               </p>
             </div>
@@ -331,7 +425,7 @@ export function CreateOrderView({
                 <div className="text-sm text-emerald-100">
                   <p className="font-semibold">Order submitted for review</p>
                   <p className="text-emerald-200/85 mt-0.5">
-                    {successOrder.serviceName} ({formatINR(successOrder.total)}) is now queued as Pending in My Orders.
+                    {successOrder.serviceName} ({QUALITY_META[successOrder.quality].label}) · {formatINR(successOrder.total)} is now queued as Pending in My Orders.
                   </p>
                 </div>
               </div>

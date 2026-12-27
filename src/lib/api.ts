@@ -14,6 +14,7 @@ import type {
   ReferralSettings,
   ReferralSummaryResponse,
   ServiceItem,
+  ServiceQuality,
   SupportSettings,
   SupportTicketRecord,
   TicketStatus,
@@ -312,6 +313,7 @@ export async function createAdminService(
   token: string,
   payload: {
     platform: PlatformCategory;
+    quality?: ServiceQuality;
     name: string;
     description: string;
     ratePer1000: number;
@@ -333,6 +335,7 @@ export async function updateAdminService(
   id: string,
   payload: Partial<{
     platform: PlatformCategory;
+    quality?: ServiceQuality;
     name: string;
     description: string;
     ratePer1000: number;
