@@ -6,7 +6,6 @@ import {
   Copy,
   Gift,
   Headphones,
-  LockKeyhole,
   PlusCircle,
   RefreshCw,
   RotateCcw,
@@ -31,7 +30,6 @@ interface MenuViewProps {
   onOpenProfile: () => void;
   onOpenRefer: () => void;
   onOpenSupport: () => void;
-  onOpenAdmin: () => void;
   updateAvailable: boolean;
   checkingUpdate: boolean;
   updateMessage: string | null;
@@ -52,7 +50,6 @@ export function MenuView({
   onOpenProfile,
   onOpenRefer,
   onOpenSupport,
-  onOpenAdmin,
   updateAvailable,
   checkingUpdate,
   updateMessage,
@@ -80,7 +77,7 @@ export function MenuView({
       <div>
         <h1 className="text-2xl sm:text-3xl font-bold text-white">Menu</h1>
         <p className="text-sm text-slate-400 mt-1">
-          Profile, referral bonus, support, wallet ledger, and protected admin access.
+          Profile, referral bonus, support, app updates, and wallet ledger.
         </p>
       </div>
 
@@ -295,28 +292,6 @@ export function MenuView({
             })}
           </div>
         )}
-      </section>
-
-      {/* Protected Admin Access */}
-      <section className="glossy-card-soft rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="h-11 w-11 rounded-2xl bg-[#161a3b] border border-violet-300/22 flex items-center justify-center text-amber-300 shrink-0">
-            <LockKeyhole className="w-5 h-5" />
-          </div>
-          <div>
-            <h2 className="text-base font-semibold text-white">Admin Panel</h2>
-            <p className="text-xs text-slate-400">
-              Password-protected controls for QR code, services, payments, orders, and refunds.
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onOpenAdmin}
-          className="min-h-[48px] px-5 rounded-2xl border border-amber-400/40 bg-amber-500/12 text-sm font-semibold text-amber-200 hover:bg-amber-500/22 transition whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          Open Admin Login
-        </button>
       </section>
     </div>
   );

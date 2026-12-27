@@ -3,6 +3,7 @@ import { Crown, Shield, Star } from 'lucide-react';
 import type { PlatformCategory, ServiceQuality } from '../types';
 
 export const SW_LOGO_SRC = '/src/assets/images/sw_logo_v2_1798227971152.jpg';
+export const SW_ADMIN_LOGO_SRC = '/src/assets/images/sw_admin_logo_1798384179652.jpg';
 export const HERO_BACKDROP_SRC = '/src/assets/images/hero_studio_backdrop_1798225704444.jpg';
 
 export function BrandLogo({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
@@ -32,6 +33,37 @@ export function BrandLogo({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
       referrerPolicy="no-referrer"
       onError={() => setImgFailed(true)}
       className={`${sizeClass} shrink-0 object-cover border border-amber-300/35 shadow-[0_10px_28px_-10px_rgba(234,179,8,0.5)]`}
+    />
+  );
+}
+
+export function AdminBrandLogo({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const sizeClass =
+    size === 'sm'
+      ? 'h-9 w-9 rounded-xl'
+      : size === 'lg'
+        ? 'h-16 w-16 rounded-2xl'
+        : 'h-11 w-11 rounded-2xl';
+
+  if (imgFailed) {
+    return (
+      <div
+        className={`${sizeClass} shrink-0 flex items-center justify-center bg-gradient-to-br from-purple-900 to-[#050614] border border-purple-400/50 shadow-lg shadow-purple-500/25`}
+        aria-label="SW Admin logo"
+      >
+        <Crown className="w-5 h-5 text-amber-300" aria-hidden="true" />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={SW_ADMIN_LOGO_SRC}
+      alt="SW Admin crown gold SW logo"
+      referrerPolicy="no-referrer"
+      onError={() => setImgFailed(true)}
+      className={`${sizeClass} shrink-0 object-cover border border-purple-300/45 shadow-[0_10px_28px_-10px_rgba(168,85,247,0.55)]`}
     />
   );
 }

@@ -2262,10 +2262,66 @@ async function startServer(): Promise<void> {
         next(err);
       }
     });
+    const isAdminHtmlPath = (reqPath: string) =>
+      reqPath === '/sw-admin' ||
+      reqPath.startsWith('/sw-admin/') ||
+      reqPath === '/admin' ||
+      reqPath.startsWith('/admin/');
+    const injectAdminManifest = (html: string) =>
+      html
+        .replace(/href="\/manifest\.webmanifest"/g, 'href="/admin-manifest.webmanifest"')
+        .replace(/href="\/apple-touch-icon\.png"/g, 'href="/admin-apple-touch-icon.png"')
+        .replace(/href="\/pwa-192x192\.png"/g, 'href="/admin-pwa-192x192.png"')
+        .replace(/href="\/pwa-512x512\.png"/g, 'href="/admin-pwa-512x512.png"')
+        .replace(/<title>[^<]*<\/title>/i, '<title>SW Admin</title>')
+        .replace(
+          /<meta\s+name="theme-color"\s+content="[^"]*"\s*\/?>/i,
+          '<meta name="theme-color" content="#030617" />',
+        )
+        .replace(
+          /<meta\s+name="apple-mobile-web-app-title"\s+content="[^"]*"\s*\/?>/i,
+          '<meta name="apple-mobile-web-app-title" content="SW Admin" />',
+        );
+
+    app.get(['/sw-admin', '/sw-admin/*', '/admin', '/admin/*'], async (req, res, next) => {
+      try {
+        const indexHtmlPath = path.resolve(__dirname, 'index.html');
+        const rawHtml = fs.readFileSync(indexHtmlPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        res
+          .status(200)
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .setHeader('Cache-Control', 'no-store')
+          .send(injectAdminManifest(transformed));
+      } catch (err) {
+        next(err);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     const distIndexPath = path.join(distDir, 'index.html');
+    const isAdminHtmlPath = (reqPath: string) =>
+      reqPath === '/sw-admin' ||
+      reqPath.startsWith('/sw-admin/') ||
+      reqPath === '/admin' ||
+      reqPath.startsWith('/admin/');
+    const injectAdminManifest = (html: string) =>
+      html
+        .replace(/href="\/manifest\.webmanifest"/g, 'href="/admin-manifest.webmanifest"')
+        .replace(/href="\/apple-touch-icon\.png"/g, 'href="/admin-apple-touch-icon.png"')
+        .replace(/href="\/pwa-192x192\.png"/g, 'href="/admin-pwa-192x192.png"')
+        .replace(/href="\/pwa-512x512\.png"/g, 'href="/admin-pwa-512x512.png"')
+        .replace(/<title>[^<]*<\/title>/i, '<title>SW Admin</title>')
+        .replace(
+          /<meta\s+name="theme-color"\s+content="[^"]*"\s*\/?>/i,
+          '<meta name="theme-color" content="#030617" />',
+        )
+        .replace(
+          /<meta\s+name="apple-mobile-web-app-title"\s+content="[^"]*"\s*\/?>/i,
+          '<meta name="apple-mobile-web-app-title" content="SW Admin" />',
+        );
     const computeBuildId = (): string => {
       try {
         const content = fs.readFileSync(distIndexPath);
@@ -2310,6 +2366,18 @@ async function startServer(): Promise<void> {
         return;
       }
       setNoStoreHeaders(res);
+      if (isAdminHtmlPath(req.path)) {
+        try {
+          const html = fs.readFileSync(distIndexPath, 'utf8');
+          res
+            .status(200)
+            .setHeader('Content-Type', 'text/html; charset=utf-8')
+            .send(injectAdminManifest(html));
+          return;
+        } catch {
+          // Fall back to raw sendFile below
+        }
+      }
       res.sendFile(distIndexPath);
     });
   }

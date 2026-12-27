@@ -32,7 +32,7 @@ import {
   updateGuestProfile,
   type StoredGuestCredentials,
 } from './lib/api';
-import { BrandLogo } from './components/BrandAssets';
+import { AdminBrandLogo, BrandLogo } from './components/BrandAssets';
 import { CreateOrderView } from './components/CreateOrderView';
 import { OrdersView } from './components/OrdersView';
 import { MenuView } from './components/MenuView';
@@ -100,6 +100,13 @@ function loadSavedAdminToken(): string | null {
 }
 
 export default function App() {
+  const isAdminAppMode =
+    typeof window !== 'undefined' &&
+    (window.location.pathname === '/sw-admin' ||
+      window.location.pathname.startsWith('/sw-admin/') ||
+      window.location.pathname === '/admin' ||
+      window.location.pathname.startsWith('/admin/'));
+
   const initialNav = useRef<SavedNavState | null>(null);
   if (initialNav.current === null) {
     initialNav.current = loadSavedNavState();
@@ -109,10 +116,16 @@ export default function App() {
     const t = initialNav.current?.activeTab;
     return t === 'orders' || t === 'create' || t === 'menu' ? t : 'create';
   });
-  const [showAdmin, setShowAdmin] = useState(() => Boolean(initialNav.current?.showAdmin));
-  const [showProfile, setShowProfile] = useState(() => Boolean(initialNav.current?.showProfile));
-  const [showSupport, setShowSupport] = useState(() => Boolean(initialNav.current?.showSupport));
-  const [showRefer, setShowRefer] = useState(() => Boolean(initialNav.current?.showRefer));
+  const [showAdmin, setShowAdmin] = useState(() => isAdminAppMode);
+  const [showProfile, setShowProfile] = useState(() =>
+    isAdminAppMode ? false : Boolean(initialNav.current?.showProfile),
+  );
+  const [showSupport, setShowSupport] = useState(() =>
+    isAdminAppMode ? false : Boolean(initialNav.current?.showSupport),
+  );
+  const [showRefer, setShowRefer] = useState(() =>
+    isAdminAppMode ? false : Boolean(initialNav.current?.showRefer),
+  );
   const appUpdate = useAppUpdate();
 
   // Revocable opaque admin session token (password is never stored on device)
@@ -132,10 +145,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (isAdminAppMode) return;
     try {
       const payload: SavedNavState = {
         activeTab,
-        showAdmin,
+        showAdmin: false,
         showProfile,
         showSupport,
         showRefer,
@@ -144,7 +158,7 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
-  }, [activeTab, showAdmin, showProfile, showSupport, showRefer]);
+  }, [isAdminAppMode, activeTab, showProfile, showSupport, showRefer]);
 
   const [creds, setCreds] = useState<StoredGuestCredentials | null>(null);
   const [guestSummary, setGuestSummary] = useState<GuestAccountSummary | null>(null);
@@ -414,6 +428,49 @@ export default function App() {
     (o) => o.status === 'pending' || o.status === 'in_progress',
   ).length;
 
+  // Dedicated standalone Admin App (/sw-admin or /admin)
+  if (isAdminAppMode) {
+    return (
+      <div className="min-h-dvh flex flex-col text-slate-100">
+        <header className="sticky top-0 z-30 h-16 border-b border-purple-400/20 bg-[#070a1b]/92 backdrop-blur-xl">
+          <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AdminBrandLogo size="sm" />
+              <div className="min-w-0">
+                <span className="font-display font-bold text-sm sm:text-base tracking-tight gold-text whitespace-nowrap block leading-tight">
+                  SW ADMIN
+                </span>
+                <span className="text-[11px] text-purple-300/90 block leading-tight">
+                  Owner Control App
+                </span>
+              </div>
+            </div>
+            <a
+              href="/"
+              className="min-h-[40px] px-3.5 rounded-xl border border-violet-300/22 bg-[#121633] text-xs font-semibold text-slate-200 hover:border-amber-400/50 inline-flex items-center whitespace-nowrap shrink-0"
+            >
+              Customer App
+            </a>
+          </div>
+        </header>
+
+        <OfflineIndicator />
+
+        <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-12">
+          <AdminPanel
+            token={adminToken}
+            onTokenChange={setAdminToken}
+            onBack={() => {
+              window.location.href = '/';
+            }}
+            onPublicDataChanged={handleRefresh}
+            standalone
+          />
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-dvh flex flex-col text-slate-100">
       {/* Compact Top Bar with Brand Logo, Wallet Balance & Add Money */}
@@ -533,7 +590,6 @@ export default function App() {
             onOpenProfile={() => setShowProfile(true)}
             onOpenRefer={() => setShowRefer(true)}
             onOpenSupport={() => setShowSupport(true)}
-            onOpenAdmin={() => setShowAdmin(true)}
             updateAvailable={appUpdate.needRefresh}
             checkingUpdate={appUpdate.checking}
             updateMessage={appUpdate.statusMessage}

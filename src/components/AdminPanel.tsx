@@ -56,12 +56,14 @@ import {
   QualityTierIcon,
   SERVICE_QUALITIES,
 } from './BrandAssets';
+import { PWAInstallCard } from './PWAInstallButton';
 
 interface AdminPanelProps {
   token: string | null;
   onTokenChange: (token: string | null) => void;
   onBack: () => void;
   onPublicDataChanged: () => void;
+  standalone?: boolean;
 }
 
 type AdminSection = 'payments' | 'orders' | 'services' | 'qr' | 'support' | 'referrals' | 'wallets';
@@ -92,6 +94,7 @@ export function AdminPanel({
   onTokenChange,
   onBack,
   onPublicDataChanged,
+  standalone = false,
 }: AdminPanelProps) {
   const [status, setStatus] = useState<AdminStatusResponse | null>(null);
   const [checking, setChecking] = useState(true);
@@ -546,14 +549,16 @@ export function AdminPanel({
     const needsSetup = status ? !status.configured : false;
     return (
       <div className="max-w-md mx-auto space-y-5">
-        <button
-          type="button"
-          onClick={onBack}
-          className="min-h-[44px] px-4 rounded-xl border border-violet-300/20 bg-[#101430] text-sm font-medium text-slate-200 hover:border-violet-300/40 inline-flex items-center gap-2 cursor-pointer"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          Back to App
-        </button>
+        {!standalone && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-h-[44px] px-4 rounded-xl border border-violet-300/20 bg-[#101430] text-sm font-medium text-slate-200 hover:border-violet-300/40 inline-flex items-center gap-2 cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Back to App
+          </button>
+        )}
 
         <div className="glossy-card rounded-3xl p-6 sm:p-8 space-y-5">
           <div className="flex items-center gap-3">
@@ -624,6 +629,8 @@ export function AdminPanel({
             </button>
           </form>
         </div>
+
+        {standalone && <PWAInstallCard variant="admin" />}
       </div>
     );
   }
@@ -633,16 +640,20 @@ export function AdminPanel({
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            aria-label="Back to customer app"
-            className="min-h-[44px] min-w-[44px] rounded-xl border border-violet-300/20 bg-[#111532] flex items-center justify-center text-slate-200 hover:border-violet-300/40 cursor-pointer shrink-0"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
+          {!standalone && (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Back to customer app"
+              className="min-h-[44px] min-w-[44px] rounded-xl border border-violet-300/20 bg-[#111532] flex items-center justify-center text-slate-200 hover:border-violet-300/40 cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+          )}
           <div>
-            <h1 className="text-2xl font-bold text-white">Admin Panel</h1>
+            <h1 className="text-2xl font-bold text-white">
+              {standalone ? 'SW Admin' : 'Admin Panel'}
+            </h1>
             <p className="text-xs text-slate-400">
               Manage payment QR, services, verifications, orders, and refunds.
             </p>
@@ -669,6 +680,8 @@ export function AdminPanel({
           </button>
         </div>
       </div>
+
+      {standalone && <PWAInstallCard variant="admin" />}
 
       {/* KPI Summary Strip */}
       {overview && (

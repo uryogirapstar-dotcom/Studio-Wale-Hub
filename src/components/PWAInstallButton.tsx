@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Check, Copy, Download, MoreVertical, Share, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
-export function PWAInstallCard() {
+export function PWAInstallCard({ variant = 'customer' }: { variant?: 'customer' | 'admin' } = {}) {
   const { canPrompt, isInstalled, isIOS, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -11,7 +11,13 @@ export function PWAInstallCard() {
     return null;
   }
 
-  const appUrl = typeof window !== 'undefined' ? window.location.origin : '';
+  const isAdmin = variant === 'admin';
+  const appUrl =
+    typeof window !== 'undefined'
+      ? isAdmin
+        ? `${window.location.origin}/sw-admin`
+        : window.location.origin
+      : '';
 
   async function handleClick() {
     if (canPrompt) {
@@ -43,9 +49,13 @@ export function PWAInstallCard() {
             <Smartphone className="w-5 h-5" />
           </div>
           <div className="min-w-0">
-            <h2 className="text-base font-semibold text-white">Install App</h2>
+            <h2 className="text-base font-semibold text-white">
+              {isAdmin ? 'Install Admin App' : 'Install App'}
+            </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Android &amp; iPhone home screen par install karein (direct .apk file nahi hoti).
+              {isAdmin
+                ? '1-click separate SW Admin app install karein ya PWABuilder se SW Admin APK banayein.'
+                : 'Android & iPhone home screen par install karein (direct .apk file nahi hoti).'}
             </p>
           </div>
         </div>
@@ -55,7 +65,7 @@ export function PWAInstallCard() {
           className="gold-button min-h-[46px] px-5 rounded-2xl text-sm font-bold transition inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Download className="w-4 h-4" />
-          Install App
+          {isAdmin ? 'Install Admin App' : 'Install App'}
         </button>
       </section>
 
@@ -73,7 +83,7 @@ export function PWAInstallCard() {
           >
             <div className="flex items-center justify-between gap-3">
               <h3 id="install-app-title" className="font-display text-lg font-bold text-white">
-                Install STUDIO WALE HUB
+                {isAdmin ? 'Install SW Admin' : 'Install STUDIO WALE HUB'}
               </h3>
               <button
                 type="button"
@@ -143,10 +153,13 @@ export function PWAInstallCard() {
             )}
 
             <div className="rounded-2xl bg-violet-500/10 border border-violet-300/20 p-3.5 text-xs text-slate-300 leading-relaxed">
-              <strong className="text-white">Real .apk file kaise download karein?</strong> Is web
-              app se direct `.apk` download nahi hota. Apna live published URL copy karke{' '}
-              <strong className="text-amber-200">PWABuilder.com</strong> par paste karein aur
-              Android package (`.apk` / `.aab`) download karein.
+              <strong className="text-white">
+                {isAdmin ? 'Alag Admin .apk file kaise download karein?' : 'Real .apk file kaise download karein?'}
+              </strong>{' '}
+              Is web app se direct `.apk` download nahi hota. Upar wala{' '}
+              <strong className="text-amber-200">{isAdmin ? '/sw-admin' : 'live'}</strong> URL copy
+              karke <strong className="text-amber-200">PWABuilder.com</strong> par paste karein aur
+              {isAdmin ? ' alag Admin' : ''} Android package (`.apk` / `.aab`) download karein.
             </div>
 
             <button
