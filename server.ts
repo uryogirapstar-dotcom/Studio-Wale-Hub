@@ -11,12 +11,14 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-const DATA_DIR = path.resolve(__dirname, 'data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(__dirname, 'data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 const DB_FILE = path.resolve(DATA_DIR, 'studio-wale-hub.json');
 
 const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const RATE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_AUTH_ATTEMPTS = 12;
 const MAX_QR_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -197,6 +199,7 @@ interface DatabaseSchema {
   transactions: WalletTransaction[];
   tickets: SupportTicketRecord[];
   referrals: ReferralRecord[];
+  adminSessions?: Array<{ tokenHash: string; expiresAt: number }>;
 }
 
 function nowIso(): string {
@@ -467,6 +470,11 @@ function createDefaultServices(): ServiceItem[] {
   return items;
 }
 
+function envText(name: string, maxLen: number): string {
+  const val = process.env[name];
+  return typeof val === 'string' ? val.trim().slice(0, maxLen) : '';
+}
+
 function createInitialDb(): DatabaseSchema {
   const ts = nowIso();
   return {
@@ -480,17 +488,18 @@ function createInitialDb(): DatabaseSchema {
       qrFileName: null,
       qrMimeType: null,
       qrVersion: 0,
-      upiId: '',
-      accountLabel: 'STUDIO WALE HUB',
+      upiId: envText('DEFAULT_UPI_ID', 100),
+      accountLabel: envText('DEFAULT_ACCOUNT_LABEL', 80) || 'STUDIO WALE HUB',
       instructions:
+        envText('DEFAULT_UPI_INSTRUCTIONS', 400) ||
         'Scan the QR code in any UPI app, pay the exact amount, and submit your 12-digit UTR / transaction reference below. Your wallet is credited only after manual admin verification.',
       updatedAt: ts,
     },
     supportSettings: {
-      whatsappNumber: '',
-      telegramHandle: '',
-      email: '',
-      hoursText: '10:00 AM – 10:00 PM IST',
+      whatsappNumber: envText('DEFAULT_WHATSAPP', 40),
+      telegramHandle: envText('DEFAULT_TELEGRAM', 60),
+      email: envText('DEFAULT_SUPPORT_EMAIL', 120),
+      hoursText: envText('DEFAULT_SUPPORT_HOURS', 80) || '10:00 AM – 10:00 PM IST',
       welcomeMessage:
         'Need help with a deposit, order, or refund? Message us using the ticket form below or reach out on our official support links.',
       updatedAt: ts,
@@ -508,6 +517,7 @@ function createInitialDb(): DatabaseSchema {
     transactions: [],
     tickets: [],
     referrals: [],
+    adminSessions: [],
   };
 }
 
@@ -625,6 +635,45 @@ function loadDb(): DatabaseSchema {
     migrated = true;
   }
 
+  const paymentSettings = parsed.paymentSettings ?? fallback.paymentSettings;
+  if (!paymentSettings.upiId && envText('DEFAULT_UPI_ID', 100)) {
+    paymentSettings.upiId = envText('DEFAULT_UPI_ID', 100);
+    migrated = true;
+  }
+  if (
+    (!paymentSettings.accountLabel || paymentSettings.accountLabel === 'STUDIO WALE HUB') &&
+    envText('DEFAULT_ACCOUNT_LABEL', 80)
+  ) {
+    paymentSettings.accountLabel = envText('DEFAULT_ACCOUNT_LABEL', 80);
+    migrated = true;
+  }
+
+  const supportSettings = parsed.supportSettings ?? fallback.supportSettings;
+  if (!supportSettings.whatsappNumber && envText('DEFAULT_WHATSAPP', 40)) {
+    supportSettings.whatsappNumber = envText('DEFAULT_WHATSAPP', 40);
+    migrated = true;
+  }
+  if (!supportSettings.telegramHandle && envText('DEFAULT_TELEGRAM', 60)) {
+    supportSettings.telegramHandle = envText('DEFAULT_TELEGRAM', 60);
+    migrated = true;
+  }
+  if (!supportSettings.email && envText('DEFAULT_SUPPORT_EMAIL', 120)) {
+    supportSettings.email = envText('DEFAULT_SUPPORT_EMAIL', 120);
+    migrated = true;
+  }
+
+  const nowMs = Date.now();
+  const validAdminSessions = Array.isArray(parsed.adminSessions)
+    ? parsed.adminSessions.filter(
+        (s) =>
+          s &&
+          typeof s.tokenHash === 'string' &&
+          s.tokenHash.length === 64 &&
+          typeof s.expiresAt === 'number' &&
+          s.expiresAt > nowMs,
+      )
+    : [];
+
   const loaded: DatabaseSchema = {
     version: 4,
     recoveryPepper:
@@ -632,8 +681,8 @@ function loadDb(): DatabaseSchema {
         ? parsed.recoveryPepper
         : fallback.recoveryPepper,
     admin: parsed.admin ?? fallback.admin,
-    paymentSettings: parsed.paymentSettings ?? fallback.paymentSettings,
-    supportSettings: parsed.supportSettings ?? fallback.supportSettings,
+    paymentSettings,
+    supportSettings,
     referralSettings: parsed.referralSettings ?? fallback.referralSettings,
     services,
     guests,
@@ -642,6 +691,7 @@ function loadDb(): DatabaseSchema {
     transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
     tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
     referrals: Array.isArray(parsed.referrals) ? parsed.referrals : [],
+    adminSessions: validAdminSessions,
   };
 
   if (migrated) {
@@ -659,8 +709,24 @@ function saveDb(data: DatabaseSchema): void {
 
 const db = loadDb();
 
-// In-memory admin session tokens (never persisted in browser storage)
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+// Persistent hashed admin session tokens (stored as SHA-256 hashes in db.adminSessions)
 const adminSessions = new Map<string, number>();
+for (const entry of db.adminSessions || []) {
+  if (entry.expiresAt > Date.now()) {
+    adminSessions.set(entry.tokenHash, entry.expiresAt);
+  }
+}
+
+function persistAdminSessions(): void {
+  db.adminSessions = Array.from(adminSessions.entries())
+    .filter(([, expiresAt]) => expiresAt > Date.now())
+    .map(([tokenHash, expiresAt]) => ({ tokenHash, expiresAt }));
+  saveDb(db);
+}
 
 // Simple per-IP rate limiter for sensitive auth/recovery endpoints
 const attemptBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -681,10 +747,15 @@ function checkRateLimit(bucketKey: string): boolean {
 
 function clearExpiredSessions(): void {
   const now = Date.now();
-  for (const [token, expiresAt] of adminSessions.entries()) {
+  let removed = false;
+  for (const [tokenHash, expiresAt] of adminSessions.entries()) {
     if (expiresAt <= now) {
-      adminSessions.delete(token);
+      adminSessions.delete(tokenHash);
+      removed = true;
     }
+  }
+  if (removed) {
+    persistAdminSessions();
   }
 }
 
@@ -800,7 +871,7 @@ function getBearerToken(req: Request): string | null {
 function isValidAdminToken(token: string | null): boolean {
   if (!token) return false;
   clearExpiredSessions();
-  const expiresAt = adminSessions.get(token);
+  const expiresAt = adminSessions.get(hashSessionToken(token));
   return typeof expiresAt === 'number' && expiresAt > Date.now();
 }
 
@@ -1485,7 +1556,8 @@ app.post('/api/admin/setup', (req, res) => {
 
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = Date.now() + SESSION_TTL_MS;
-  adminSessions.set(token, expiresAt);
+  adminSessions.set(hashSessionToken(token), expiresAt);
+  persistAdminSessions();
 
   res.status(201).json({ token, expiresAt });
 });
@@ -1511,7 +1583,8 @@ app.post('/api/admin/login', (req, res) => {
   clearExpiredSessions();
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = Date.now() + SESSION_TTL_MS;
-  adminSessions.set(token, expiresAt);
+  adminSessions.set(hashSessionToken(token), expiresAt);
+  persistAdminSessions();
 
   res.json({ token, expiresAt });
 });
@@ -1519,7 +1592,8 @@ app.post('/api/admin/login', (req, res) => {
 app.post('/api/admin/logout', (req, res) => {
   const token = getBearerToken(req);
   if (token) {
-    adminSessions.delete(token);
+    adminSessions.delete(hashSessionToken(token));
+    persistAdminSessions();
   }
   res.json({ ok: true });
 });
@@ -2191,15 +2265,41 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    const distIndexPath = path.join(distDir, 'index.html');
+    const computeBuildId = (): string => {
+      try {
+        const content = fs.readFileSync(distIndexPath);
+        return crypto.createHash('sha1').update(content).digest('hex').slice(0, 12);
+      } catch {
+        return 'dev';
+      }
+    };
+    const serverBuildId = computeBuildId();
+    const setNoStoreHeaders = (res: express.Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    };
+
+    app.get('/api/version', (_req, res) => {
+      setNoStoreHeaders(res);
+      res.json({ buildId: serverBuildId });
+    });
+
     app.use(
       express.static(distDir, {
         setHeaders(res, filePath) {
+          const baseName = path.basename(filePath);
           if (filePath.endsWith('.webmanifest')) {
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-cache');
-          } else if (filePath.endsWith(`${path.sep}sw.js`)) {
+            setNoStoreHeaders(res);
+          } else if (baseName === 'sw.js' || baseName === 'registerSW.js') {
             res.setHeader('Service-Worker-Allowed', '/');
-            res.setHeader('Cache-Control', 'no-cache');
+            setNoStoreHeaders(res);
+          } else if (baseName === 'index.html' || baseName === 'offline.html') {
+            setNoStoreHeaders(res);
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },
       }),
@@ -2209,7 +2309,8 @@ async function startServer(): Promise<void> {
         res.status(404).json({ error: 'API route not found.' });
         return;
       }
-      res.sendFile(path.join(distDir, 'index.html'));
+      setNoStoreHeaders(res);
+      res.sendFile(distIndexPath);
     });
   }
 

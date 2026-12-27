@@ -1,10 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 
-const CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const CHECK_INTERVAL_MS = 5 * 60 * 1000;
+
+async function fetchServerBuildId(): Promise<string | null> {
+  try {
+    const res = await fetch(`/api/version?t=${Date.now()}`, {
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache' },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { buildId?: unknown };
+    return typeof data.buildId === 'string' && data.buildId.length > 0 ? data.buildId : null;
+  } catch {
+    return null;
+  }
+}
 
 export function useAppUpdate() {
   const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
+  const initialBuildIdRef = useRef<string | null>(null);
+  const reloadingRef = useRef(false);
   const [checking, setChecking] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -14,31 +30,100 @@ export function useAppUpdate() {
   } = useRegisterSW({
     onRegisteredSW(_swUrl, registration) {
       registrationRef.current = registration ?? null;
+      if (import.meta.env.PROD && registration) {
+        registration.update().catch(() => undefined);
+      }
     },
   });
 
+  const triggerCleanReload = useCallback(async () => {
+    if (reloadingRef.current) return;
+    reloadingRef.current = true;
+    setStatusMessage('Naya update install ho raha hai...');
+    try {
+      const reg = registrationRef.current;
+      if (reg?.waiting) {
+        await updateServiceWorker(true);
+        return;
+      }
+    } catch {
+      // Fallback to direct reload below
+    }
+    window.location.reload();
+  }, [updateServiceWorker]);
+
+  // Capture initial production build fingerprint once on boot
   useEffect(() => {
-    const checkSilently = () => {
-      if (navigator.onLine && registrationRef.current) {
-        registrationRef.current.update().catch(() => undefined);
+    if (!import.meta.env.PROD) return;
+    fetchServerBuildId().then((id) => {
+      if (id && !initialBuildIdRef.current) {
+        initialBuildIdRef.current = id;
+      }
+    });
+  }, []);
+
+  // Automatically reload once when a new service worker takes control in production
+  useEffect(() => {
+    if (!import.meta.env.PROD || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      return;
+    }
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    const onControllerChange = () => {
+      if (!hadController || reloadingRef.current) return;
+      reloadingRef.current = true;
+      window.location.reload();
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    return () => {
+      navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+    };
+  }, []);
+
+  // Silent background update check on app open, resume, reconnect, and every 5 minutes
+  useEffect(() => {
+    if (!import.meta.env.PROD) return;
+
+    const checkSilently = async () => {
+      if (!navigator.onLine || reloadingRef.current) return;
+      const reg = registrationRef.current;
+      if (reg) {
+        reg.update().catch(() => undefined);
+      }
+      if (initialBuildIdRef.current) {
+        const latestBuildId = await fetchServerBuildId();
+        if (latestBuildId && latestBuildId !== initialBuildIdRef.current) {
+          if (reg) {
+            await reg.update().catch(() => undefined);
+          }
+          setStatusMessage('New update ready — tap Update Now (reinstall ki zarurat nahi).');
+        }
       }
     };
 
-    const intervalId = window.setInterval(checkSilently, CHECK_INTERVAL_MS);
+    const intervalId = window.setInterval(() => {
+      void checkSilently();
+    }, CHECK_INTERVAL_MS);
+
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        checkSilently();
+        void checkSilently();
       }
     };
+    const onFocus = () => {
+      void checkSilently();
+    };
+    const onOnline = () => {
+      void checkSilently();
+    };
 
-    window.addEventListener('focus', checkSilently);
-    window.addEventListener('online', checkSilently);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       window.clearInterval(intervalId);
-      window.removeEventListener('focus', checkSilently);
-      window.removeEventListener('online', checkSilently);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, []);
@@ -62,30 +147,57 @@ export function useAppUpdate() {
         (typeof navigator !== 'undefined' && 'serviceWorker' in navigator
           ? await navigator.serviceWorker.getRegistration()
           : undefined);
-      if (!reg) {
-        setStatusMessage('You are already on the latest version.');
+
+      if (reg) {
+        registrationRef.current = reg;
+        await reg.update().catch(() => undefined);
+      }
+
+      const latestBuildId = import.meta.env.PROD ? await fetchServerBuildId() : null;
+      const buildChanged =
+        Boolean(latestBuildId) &&
+        Boolean(initialBuildIdRef.current) &&
+        latestBuildId !== initialBuildIdRef.current;
+
+      // Give an installing service worker a moment to finish downloading
+      if (reg?.installing) {
+        await new Promise<void>((resolve) => {
+          const worker = reg.installing;
+          if (!worker) {
+            resolve();
+            return;
+          }
+          const timer = window.setTimeout(resolve, 2500);
+          const onStateChange = () => {
+            if (worker.state === 'installed' || worker.state === 'activated' || worker.state === 'redundant') {
+              window.clearTimeout(timer);
+              worker.removeEventListener('statechange', onStateChange);
+              resolve();
+            }
+          };
+          worker.addEventListener('statechange', onStateChange);
+        });
+      }
+
+      if (reg?.waiting || buildChanged) {
+        await triggerCleanReload();
         return;
       }
-      registrationRef.current = reg;
-      await reg.update();
-      // Give the browser a moment to detect an installing/waiting worker
-      await new Promise((resolve) => window.setTimeout(resolve, 600));
-      if (reg.waiting || reg.installing) {
-        setStatusMessage('New update downloaded — tap Update Now.');
-      } else {
-        setStatusMessage('App is up to date.');
+
+      if (latestBuildId && !initialBuildIdRef.current) {
+        initialBuildIdRef.current = latestBuildId;
       }
+      setStatusMessage('App is already on the latest version.');
     } catch {
       setStatusMessage('Unable to check for updates right now. Please try again.');
     } finally {
       setChecking(false);
     }
-  }, []);
+  }, [triggerCleanReload]);
 
   const applyUpdate = useCallback(async () => {
-    setStatusMessage('Updating app...');
-    await updateServiceWorker(true);
-  }, [updateServiceWorker]);
+    await triggerCleanReload();
+  }, [triggerCleanReload]);
 
   return {
     needRefresh,

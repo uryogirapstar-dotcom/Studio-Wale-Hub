@@ -66,6 +66,27 @@ interface AdminPanelProps {
 
 type AdminSection = 'payments' | 'orders' | 'services' | 'qr' | 'support' | 'referrals' | 'wallets';
 
+const ADMIN_SECTION_KEY = 'swh_admin_section_v1';
+const VALID_ADMIN_SECTIONS: AdminSection[] = [
+  'payments',
+  'orders',
+  'services',
+  'qr',
+  'support',
+  'referrals',
+  'wallets',
+];
+
+function loadSavedAdminSection(): AdminSection {
+  try {
+    const raw = window.localStorage.getItem(ADMIN_SECTION_KEY) as AdminSection | null;
+    if (raw && VALID_ADMIN_SECTIONS.includes(raw)) return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'payments';
+}
+
 export function AdminPanel({
   token,
   onTokenChange,
@@ -79,7 +100,15 @@ export function AdminPanel({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
-  const [section, setSection] = useState<AdminSection>('payments');
+  const [section, setSectionState] = useState<AdminSection>(() => loadSavedAdminSection());
+  const setSection = useCallback((next: AdminSection) => {
+    setSectionState(next);
+    try {
+      window.localStorage.setItem(ADMIN_SECTION_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);

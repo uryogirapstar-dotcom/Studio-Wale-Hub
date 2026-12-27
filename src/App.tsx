@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ClipboardList, Menu, PlusCircle, ShoppingBag, Wallet } from 'lucide-react';
 import type {
   AppTab,
@@ -68,16 +68,83 @@ const EMPTY_SUPPORT_SETTINGS: SupportSettings = {
   updatedAt: '',
 };
 
+const NAV_STATE_KEY = 'swh_last_view_v1';
+const ADMIN_TOKEN_KEY = 'swh_admin_token_v1';
+
+interface SavedNavState {
+  activeTab?: AppTab;
+  showAdmin?: boolean;
+  showProfile?: boolean;
+  showSupport?: boolean;
+  showRefer?: boolean;
+}
+
+function loadSavedNavState(): SavedNavState {
+  try {
+    const raw = window.localStorage.getItem(NAV_STATE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as SavedNavState;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadSavedAdminToken(): string | null {
+  try {
+    const tok = window.localStorage.getItem(ADMIN_TOKEN_KEY);
+    return tok && tok.length > 0 ? tok : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>('create');
-  const [showAdmin, setShowAdmin] = useState(false);
-  const [showProfile, setShowProfile] = useState(false);
-  const [showSupport, setShowSupport] = useState(false);
-  const [showRefer, setShowRefer] = useState(false);
+  const initialNav = useRef<SavedNavState | null>(null);
+  if (initialNav.current === null) {
+    initialNav.current = loadSavedNavState();
+  }
+
+  const [activeTab, setActiveTab] = useState<AppTab>(() => {
+    const t = initialNav.current?.activeTab;
+    return t === 'orders' || t === 'create' || t === 'menu' ? t : 'create';
+  });
+  const [showAdmin, setShowAdmin] = useState(() => Boolean(initialNav.current?.showAdmin));
+  const [showProfile, setShowProfile] = useState(() => Boolean(initialNav.current?.showProfile));
+  const [showSupport, setShowSupport] = useState(() => Boolean(initialNav.current?.showSupport));
+  const [showRefer, setShowRefer] = useState(() => Boolean(initialNav.current?.showRefer));
   const appUpdate = useAppUpdate();
 
-  // Admin session token lives strictly in React memory (never persisted in browser storage)
-  const [adminToken, setAdminToken] = useState<string | null>(null);
+  // Revocable opaque admin session token (password is never stored on device)
+  const [adminToken, setAdminTokenState] = useState<string | null>(() => loadSavedAdminToken());
+
+  const setAdminToken = useCallback((nextToken: string | null) => {
+    setAdminTokenState(nextToken);
+    try {
+      if (nextToken) {
+        window.localStorage.setItem(ADMIN_TOKEN_KEY, nextToken);
+      } else {
+        window.localStorage.removeItem(ADMIN_TOKEN_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const payload: SavedNavState = {
+        activeTab,
+        showAdmin,
+        showProfile,
+        showSupport,
+        showRefer,
+      };
+      window.localStorage.setItem(NAV_STATE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [activeTab, showAdmin, showProfile, showSupport, showRefer]);
 
   const [creds, setCreds] = useState<StoredGuestCredentials | null>(null);
   const [guestSummary, setGuestSummary] = useState<GuestAccountSummary | null>(null);
