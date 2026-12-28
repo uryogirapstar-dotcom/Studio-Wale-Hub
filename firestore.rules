@@ -291,33 +291,11 @@ service cloud.firestore {
 
       allow create: if isSignedIn()
         && isValidId(docId) && docId == 'main'
-        && incoming().keys().hasAll([
-          'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
-          'bankDetails', 'offers', 'serviceRates', 'updatedAt', 'updatedBy'
-        ])
-        && incoming().keys().hasOnly([
-          'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
-          'bankDetails', 'offers', 'serviceRates',
-          'adSettings', 'paymentRules', 'appControl',
-          'supportSettings', 'referralSettings',
-          'updatedAt', 'updatedBy'
-        ])
         && isValidAppSettings(incoming())
         && isAdmin();
 
       allow update: if isSignedIn()
         && isValidId(docId) && docId == 'main'
-        && incoming().keys().hasAll([
-          'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
-          'bankDetails', 'offers', 'serviceRates', 'updatedAt', 'updatedBy'
-        ])
-        && incoming().keys().hasOnly([
-          'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
-          'bankDetails', 'offers', 'serviceRates',
-          'adSettings', 'paymentRules', 'appControl',
-          'supportSettings', 'referralSettings',
-          'updatedAt', 'updatedBy'
-        ])
         && isValidAppSettings(incoming())
         && isAdmin();
 
