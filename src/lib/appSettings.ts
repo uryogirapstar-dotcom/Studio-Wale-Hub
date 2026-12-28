@@ -450,7 +450,22 @@ export async function saveAppSettingsToFirestore(
       // Retry once after force-refreshing the owner ID token (handles stale JWTs in APK/WebView)
       const refreshedUser = await ensureFreshOwnerToken(true);
       payload.updatedBy = refreshedUser.uid;
-      await setDoc(ref, payload, { merge: false });
+      try {
+        await setDoc(ref, payload, { merge: false });
+      } catch (secondError) {
+        if (isPermissionDeniedError(secondError)) {
+          const tokenResult = await refreshedUser.getIdTokenResult(false).catch(() => null);
+          const tokenEmail = typeof tokenResult?.claims?.email === 'string' ? tokenResult.claims.email : 'missing';
+          const tokenVerified = tokenResult?.claims?.email_verified === true;
+          console.error('app_settings/main permission denied after token refresh:', {
+            uid: refreshedUser.uid,
+            tokenEmail,
+            tokenVerified,
+            keys: Object.keys(payload),
+          });
+        }
+        throw secondError;
+      }
     }
     return {
       upiId: payload.upiId as string,

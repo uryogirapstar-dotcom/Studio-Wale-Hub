@@ -673,24 +673,36 @@ export default function App() {
                 </span>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={appUpdate.needRefresh ? appUpdate.applyUpdate : appUpdate.checkForUpdate}
-              disabled={appUpdate.checking}
-              className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                appUpdate.needRefresh
-                  ? 'border-amber-400/70 bg-amber-500/25 text-amber-200'
-                  : 'border-violet-300/22 bg-[#121633] text-slate-200 hover:border-amber-400/50'
-              }`}
-            >
-              <span>
-                {appUpdate.needRefresh
-                  ? 'Update Now'
-                  : appUpdate.checking
-                    ? 'Checking...'
-                    : 'Update App'}
-              </span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  window.location.href = '/';
+                }}
+                className="min-h-[36px] px-3 rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Client App</span>
+              </button>
+              <button
+                type="button"
+                onClick={appUpdate.needRefresh ? appUpdate.applyUpdate : appUpdate.checkForUpdate}
+                disabled={appUpdate.checking}
+                className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                  appUpdate.needRefresh
+                    ? 'border-amber-400/70 bg-amber-500/25 text-amber-200'
+                    : 'border-violet-300/22 bg-[#121633] text-slate-200 hover:border-amber-400/50'
+                }`}
+              >
+                <span>
+                  {appUpdate.needRefresh
+                    ? 'Update Now'
+                    : appUpdate.checking
+                      ? 'Checking...'
+                      : 'Update App'}
+                </span>
+              </button>
+            </div>
           </div>
         </header>
 

@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Cloud,
   CreditCard,
+  ExternalLink,
   Gift,
   Headphones,
   LogOut,
@@ -1358,16 +1359,14 @@ export function AdminPanel({
     const needsSetup = status ? !status.configured : false;
     return (
       <div className="max-w-md mx-auto space-y-5">
-        {!standalone && (
-          <button
-            type="button"
-            onClick={onBack}
-            className="min-h-[44px] px-4 rounded-xl border border-violet-300/20 bg-[#101430] text-sm font-medium text-slate-200 hover:border-violet-300/40 inline-flex items-center gap-2 cursor-pointer"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            Back to App
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={onBack}
+          className="min-h-[44px] px-4 rounded-xl border border-emerald-400/35 bg-emerald-500/12 text-sm font-medium text-emerald-200 hover:bg-emerald-500/22 inline-flex items-center gap-2 cursor-pointer"
+        >
+          <ExternalLink className="w-4 h-4" />
+          {standalone ? 'Open Client App' : 'Back to App'}
+        </button>
 
         <div className="glossy-card rounded-3xl p-6 sm:p-8 space-y-5">
           <div className="flex items-center gap-3">
@@ -1589,7 +1588,15 @@ export function AdminPanel({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-h-[44px] px-4 rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-sm font-medium text-emerald-200 hover:bg-emerald-500/25 inline-flex items-center gap-2 cursor-pointer"
+          >
+            <ExternalLink className="w-4 h-4" />
+            Client App
+          </button>
           <button
             type="button"
             onClick={loadOverview}

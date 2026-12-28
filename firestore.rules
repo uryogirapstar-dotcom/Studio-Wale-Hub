@@ -87,7 +87,7 @@ service cloud.firestore {
         && ad.interstitialUnitId is string && ad.interstitialUnitId.size() <= 160
         && ad.rewardedUnitId is string && ad.rewardedUnitId.size() <= 160
         && ad.adsterraScriptUrl is string && ad.adsterraScriptUrl.size() <= 500
-        && (ad.adsterraScriptUrl == '' || ad.adsterraScriptUrl.matches('^https://[^ \\t\\n\\r]+$'));
+        && (ad.adsterraScriptUrl == '' || ad.adsterraScriptUrl.matches('^https://[^\\s]+$'));
     }
 
     function isValidPaymentRules(pr) {
@@ -125,11 +125,11 @@ service cloud.firestore {
         && ctrl.minVersionCode is number && ctrl.minVersionCode >= 1 && ctrl.minVersionCode <= 1000000
         && ctrl.latestVersionName is string && ctrl.latestVersionName.size() <= 40
         && ctrl.updateUrl is string && ctrl.updateUrl.size() <= 500
-        && (ctrl.updateUrl == '' || ctrl.updateUrl.matches('^https://[^ \\t\\n\\r]+$'))
+        && (ctrl.updateUrl == '' || ctrl.updateUrl.matches('^https://[^\\s]+$'))
         && ctrl.privacyPolicyUrl is string && ctrl.privacyPolicyUrl.size() <= 500
-        && (ctrl.privacyPolicyUrl == '' || ctrl.privacyPolicyUrl.matches('^https://[^ \\t\\n\\r]+$'))
+        && (ctrl.privacyPolicyUrl == '' || ctrl.privacyPolicyUrl.matches('^https://[^\\s]+$'))
         && ctrl.supportLink is string && ctrl.supportLink.size() <= 500
-        && (ctrl.supportLink == '' || ctrl.supportLink.matches('^https://[^ \\t\\n\\r]+$'));
+        && (ctrl.supportLink == '' || ctrl.supportLink.matches('^https://[^\\s]+$'));
     }
 
     function isValidSupportSettings(sup) {
@@ -159,7 +159,7 @@ service cloud.firestore {
         && data.qrImageUrl is string && data.qrImageUrl.size() <= 2000
         && (
           data.qrImageUrl == ''
-          || data.qrImageUrl.matches('^https://[^ \\t\\n\\r]+$')
+          || data.qrImageUrl.matches('^https://[^\\s]+$')
           || data.qrImageUrl.matches('^/api/[a-zA-Z0-9/_\\-\\.\\?=&%+:]+$')
         )
         && data.instructions is string && data.instructions.size() <= 500
@@ -307,14 +307,18 @@ service cloud.firestore {
 
       allow update: if isSignedIn()
         && isValidId(docId) && docId == 'main'
-        && isValidAppSettings(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly([
+        && incoming().keys().hasAll([
+          'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
+          'bankDetails', 'offers', 'serviceRates', 'updatedAt', 'updatedBy'
+        ])
+        && incoming().keys().hasOnly([
           'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
           'bankDetails', 'offers', 'serviceRates',
           'adSettings', 'paymentRules', 'appControl',
           'supportSettings', 'referralSettings',
           'updatedAt', 'updatedBy'
         ])
+        && isValidAppSettings(incoming())
         && isAdmin();
 
       allow delete: if false;
