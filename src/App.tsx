@@ -620,9 +620,9 @@ export default function App() {
   // Dedicated full-screen standalone Admin App (/sw-admin or /admin)
   if (isAdminAppMode) {
     return (
-      <div className="min-h-dvh w-full flex flex-col bg-[#070a1b] text-slate-100">
-        <header className="sticky top-0 z-30 h-14 border-b border-purple-400/20 bg-[#070a1b]/95 backdrop-blur-xl">
-          <div className="w-full max-w-6xl mx-auto h-full px-3.5 sm:px-6 flex items-center justify-between gap-3">
+      <div className="min-h-dvh w-full max-w-full overflow-x-clip overscroll-none flex flex-col bg-[#070a1b] text-slate-100">
+        <header className="sticky top-0 z-30 border-b border-purple-400/20 bg-[#070a1b]/95 backdrop-blur-xl pt-[env(safe-area-inset-top)]">
+          <div className="w-full max-w-6xl mx-auto h-14 px-3.5 sm:px-6 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <AdminBrandLogo size="sm" />
               <div className="min-w-0">

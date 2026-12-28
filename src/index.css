@@ -12,10 +12,19 @@
     color: #f1f5f9;
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    max-width: 100%;
+    overflow-x: clip;
+    overscroll-behavior: none;
+    touch-action: pan-x pan-y;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
   }
 
   body {
     min-height: 100dvh;
+    width: 100%;
+    max-width: 100%;
     background-color: #070917;
     background-image:
       radial-gradient(ellipse 80% 50% at 15% -10%, rgba(109, 40, 217, 0.34), transparent 62%),
@@ -23,7 +32,10 @@
       radial-gradient(ellipse 70% 45% at 50% 105%, rgba(126, 34, 206, 0.22), transparent 60%),
       linear-gradient(180deg, #070917 0%, #0b0e24 48%, #09071a 100%);
     background-attachment: fixed;
-    overflow-x: hidden;
+    overflow-x: clip;
+    overscroll-behavior: none;
+    touch-action: pan-x pan-y;
+    -webkit-tap-highlight-color: transparent;
   }
 
   h1, h2, h3, h4 {
@@ -31,8 +43,28 @@
     text-wrap: balance;
   }
 
+  button, a, nav, header, label {
+    touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
   button, a, input, select, textarea {
     outline-color: #eab308;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  input, textarea, select {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  @media (max-width: 768px) {
+    input:not([type='checkbox']):not([type='radio']):not([type='range']),
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
   }
 }
 
