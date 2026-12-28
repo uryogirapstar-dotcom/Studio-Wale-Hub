@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "com.onrender.studio_wale_hub.twa",
+        "sha256_cert_fingerprints": ["5B:E3:30:F5:FA:DE:70:DD:FC:73:10:E9:52:BE:DF:4A:9E:34:FE:88:26:89:C5:72:57:24:BA:FB:95:4A:08:AF"]
+      }
+    }]

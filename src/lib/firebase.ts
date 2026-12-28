@@ -147,7 +147,9 @@ export function formatFirebaseErrorMessage(error: unknown): string {
     if (!isVerified) {
       return `Your Google account (${activeEmail}) email is not marked verified. Please sign out and sign in again with Google.`;
     }
-    return `Firestore denied ${parsedInfo.operationType} on ${targetPath} for ${activeEmail}. Tap Sign Out, then sign in again with ${ADMIN_OWNER_EMAIL}.`;
+    const uid = parsedInfo.authInfo?.userId || 'none';
+    const shortErr = parsedInfo.error ? ` (${parsedInfo.error})` : '';
+    return `Firestore denied ${parsedInfo.operationType} on ${targetPath} for ${activeEmail} [uid:${uid}]${shortErr}. Tap Sign Out, then sign in again with ${ADMIN_OWNER_EMAIL}.`;
   }
 
   if (code === 'auth/unauthorized-domain' || rawMessage.includes('auth/unauthorized-domain')) {

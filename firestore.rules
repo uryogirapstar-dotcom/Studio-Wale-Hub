@@ -25,17 +25,16 @@ service cloud.firestore {
     }
 
     function isVerifiedEmail() {
-      return isSignedIn() && request.auth.token.get('email_verified', false) == true;
+      return isSignedIn()
+        && ('email_verified' in request.auth.token)
+        && request.auth.token.email_verified == true;
     }
 
     function isAdmin() {
-      return isVerifiedEmail() && (
-        (
-          request.auth.token.get('email', '') is string &&
-          request.auth.token.get('email', '').lower() == 'uryogirapstar@gmail.com'
-        ) ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isVerifiedEmail()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'uryogirapstar@gmail.com';
     }
 
     function isValidBankDetails(bank) {
@@ -89,7 +88,7 @@ service cloud.firestore {
         && ad.interstitialUnitId is string && ad.interstitialUnitId.size() <= 160
         && ad.rewardedUnitId is string && ad.rewardedUnitId.size() <= 160
         && ad.adsterraScriptUrl is string && ad.adsterraScriptUrl.size() <= 500
-        && ad.adsterraScriptUrl.matches('^(|https://[^\\s]+)$');
+        && ad.adsterraScriptUrl.matches('^(|https://[^ \\t\\n\\r]+)$');
     }
 
     function isValidPaymentRules(pr) {
@@ -127,11 +126,11 @@ service cloud.firestore {
         && ctrl.minVersionCode is number && ctrl.minVersionCode >= 1 && ctrl.minVersionCode <= 1000000
         && ctrl.latestVersionName is string && ctrl.latestVersionName.size() <= 40
         && ctrl.updateUrl is string && ctrl.updateUrl.size() <= 500
-        && ctrl.updateUrl.matches('^(|https://[^\\s]+)$')
+        && ctrl.updateUrl.matches('^(|https://[^ \\t\\n\\r]+)$')
         && ctrl.privacyPolicyUrl is string && ctrl.privacyPolicyUrl.size() <= 500
-        && ctrl.privacyPolicyUrl.matches('^(|https://[^\\s]+)$')
+        && ctrl.privacyPolicyUrl.matches('^(|https://[^ \\t\\n\\r]+)$')
         && ctrl.supportLink is string && ctrl.supportLink.size() <= 500
-        && ctrl.supportLink.matches('^(|https://[^\\s]+)$');
+        && ctrl.supportLink.matches('^(|https://[^ \\t\\n\\r]+)$');
     }
 
     function isValidSupportSettings(sup) {
@@ -159,7 +158,7 @@ service cloud.firestore {
         && data.upiId.matches('^(|[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z0-9]{2,64})$')
         && data.accountLabel is string && data.accountLabel.size() >= 1 && data.accountLabel.size() <= 80
         && data.qrImageUrl is string && data.qrImageUrl.size() <= 2000
-        && data.qrImageUrl.matches('^(|https://[^\\s]+|/api/[a-zA-Z0-9/_\\-\\.\\?=&%+:]+)$')
+        && data.qrImageUrl.matches('^(|https://[^ \\t\\n\\r]+|/api/[a-zA-Z0-9/_\\-\\.\\?=&%+:]+)$')
         && data.instructions is string && data.instructions.size() <= 500
         && isValidBankDetails(data.bankDetails)
         && data.offers is list && data.offers.size() <= 20
@@ -173,7 +172,6 @@ service cloud.firestore {
         && (!('referralSettings' in data) || isValidReferralSettings(data.referralSettings))
         && data.updatedAt == request.time
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
-        && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$')
         && data.updatedBy == request.auth.uid;
     }
 
@@ -189,7 +187,8 @@ service cloud.firestore {
         && data.pendingPayments is number && data.pendingPayments >= 0 && data.pendingPayments <= 1000000
         && data.createdAt is string && data.createdAt.size() <= 40
         && data.syncedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedBy == request.auth.uid;
     }
 
     function isValidAdminOrder(data) {
@@ -209,7 +208,8 @@ service cloud.firestore {
         && data.createdAt is string && data.createdAt.size() <= 40
         && data.updatedAt is string && data.updatedAt.size() <= 40
         && data.syncedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedBy == request.auth.uid;
     }
 
     function isValidAdminPayment(data) {
@@ -223,7 +223,8 @@ service cloud.firestore {
         && data.createdAt is string && data.createdAt.size() <= 40
         && data.reviewedAt is string && data.reviewedAt.size() <= 40
         && data.syncedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedBy == request.auth.uid;
     }
 
     function isValidAdminTicket(data) {
@@ -237,7 +238,8 @@ service cloud.firestore {
         && data.createdAt is string && data.createdAt.size() <= 40
         && data.updatedAt is string && data.updatedAt.size() <= 40
         && data.syncedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedBy == request.auth.uid;
     }
 
     function isValidAdminReferral(data) {
@@ -249,7 +251,8 @@ service cloud.firestore {
         && data.createdAt is string && data.createdAt.size() <= 40
         && data.lastRewardAt is string && data.lastRewardAt.size() <= 40
         && data.syncedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedBy == request.auth.uid;
     }
 
     function isValidAdminMeta(data) {
@@ -260,7 +263,8 @@ service cloud.firestore {
         && data.totalTickets is number && data.totalTickets >= 0 && data.totalTickets <= 10000000
         && data.totalReferrals is number && data.totalReferrals >= 0 && data.totalReferrals <= 10000000
         && data.lastSyncedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedBy == request.auth.uid;
     }
 
     // ---- Connectivity probe (read-only single document) ----
