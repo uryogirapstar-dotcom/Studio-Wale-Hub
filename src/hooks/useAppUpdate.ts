@@ -1,17 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRegisterSW } from 'virtual:pwa-register/react';
+import { APP_VERSION_CODE } from '../lib/appSettings';
 
 const CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
-async function fetchServerBuildId(): Promise<string | null> {
+interface ServerVersionInfo {
+  buildId: string;
+  version: string;
+  versionCode: number;
+}
+
+async function fetchServerVersion(): Promise<ServerVersionInfo | null> {
   try {
     const res = await fetch(`/api/version?t=${Date.now()}`, {
       cache: 'no-store',
       headers: { 'Cache-Control': 'no-cache' },
     });
     if (!res.ok) return null;
-    const data = (await res.json()) as { buildId?: unknown };
-    return typeof data.buildId === 'string' && data.buildId.length > 0 ? data.buildId : null;
+    const data = (await res.json()) as {
+      buildId?: unknown;
+      version?: unknown;
+      versionCode?: unknown;
+    };
+    const buildId = typeof data.buildId === 'string' && data.buildId.length > 0 ? data.buildId : '';
+    const version = typeof data.version === 'string' ? data.version : '';
+    const versionCode = Number(data.versionCode) || 0;
+    if (!buildId && !versionCode) return null;
+    return { buildId, version, versionCode };
   } catch {
     return null;
   }
@@ -22,6 +37,7 @@ export function useAppUpdate() {
   const initialBuildIdRef = useRef<string | null>(null);
   const reloadingRef = useRef(false);
   const [checking, setChecking] = useState(false);
+  const [remoteUpdateReady, setRemoteUpdateReady] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const {
@@ -41,10 +57,21 @@ export function useAppUpdate() {
     reloadingRef.current = true;
     setStatusMessage('Naya update install ho raha hai...');
     try {
-      const reg = registrationRef.current;
+      const reg =
+        registrationRef.current ??
+        (typeof navigator !== 'undefined' && 'serviceWorker' in navigator
+          ? await navigator.serviceWorker.getRegistration()
+          : undefined);
+      if (reg) {
+        await reg.update().catch(() => undefined);
+      }
       if (reg?.waiting) {
         await updateServiceWorker(true);
         return;
+      }
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
       }
     } catch {
       // Fallback to direct reload below
@@ -52,12 +79,19 @@ export function useAppUpdate() {
     window.location.reload();
   }, [updateServiceWorker]);
 
-  // Capture initial production build fingerprint once on boot
+  // Capture initial production build fingerprint and check if newer versionCode is already live
   useEffect(() => {
     if (!import.meta.env.PROD) return;
-    fetchServerBuildId().then((id) => {
-      if (id && !initialBuildIdRef.current) {
-        initialBuildIdRef.current = id;
+    fetchServerVersion().then((info) => {
+      if (!info) return;
+      if (!initialBuildIdRef.current && info.buildId) {
+        initialBuildIdRef.current = info.buildId;
+      }
+      if (info.versionCode > APP_VERSION_CODE) {
+        setRemoteUpdateReady(true);
+        setStatusMessage(
+          `New update v${info.version || info.versionCode} ready — tap Update Now.`,
+        );
       }
     });
   }, []);
@@ -89,14 +123,21 @@ export function useAppUpdate() {
       if (reg) {
         reg.update().catch(() => undefined);
       }
-      if (initialBuildIdRef.current) {
-        const latestBuildId = await fetchServerBuildId();
-        if (latestBuildId && latestBuildId !== initialBuildIdRef.current) {
-          if (reg) {
-            await reg.update().catch(() => undefined);
-          }
-          setStatusMessage('New update ready — tap Update Now (reinstall ki zarurat nahi).');
+      const info = await fetchServerVersion();
+      if (!info) return;
+      const buildChanged =
+        Boolean(info.buildId) &&
+        Boolean(initialBuildIdRef.current) &&
+        info.buildId !== initialBuildIdRef.current;
+      const versionBumped = info.versionCode > APP_VERSION_CODE;
+      if (buildChanged || versionBumped) {
+        if (reg) {
+          await reg.update().catch(() => undefined);
         }
+        setRemoteUpdateReady(true);
+        setStatusMessage(
+          `New update v${info.version || info.versionCode} ready — tap Update Now (reinstall ki zarurat nahi).`,
+        );
       }
     };
 
@@ -153,11 +194,12 @@ export function useAppUpdate() {
         await reg.update().catch(() => undefined);
       }
 
-      const latestBuildId = import.meta.env.PROD ? await fetchServerBuildId() : null;
+      const info = import.meta.env.PROD ? await fetchServerVersion() : null;
       const buildChanged =
-        Boolean(latestBuildId) &&
+        Boolean(info?.buildId) &&
         Boolean(initialBuildIdRef.current) &&
-        latestBuildId !== initialBuildIdRef.current;
+        info?.buildId !== initialBuildIdRef.current;
+      const versionBumped = Boolean(info && info.versionCode > APP_VERSION_CODE);
 
       // Give an installing service worker a moment to finish downloading
       if (reg?.installing) {
@@ -179,15 +221,15 @@ export function useAppUpdate() {
         });
       }
 
-      if (reg?.waiting || buildChanged) {
+      if (reg?.waiting || buildChanged || versionBumped) {
         await triggerCleanReload();
         return;
       }
 
-      if (latestBuildId && !initialBuildIdRef.current) {
-        initialBuildIdRef.current = latestBuildId;
+      if (info?.buildId && !initialBuildIdRef.current) {
+        initialBuildIdRef.current = info.buildId;
       }
-      setStatusMessage('App is already on the latest version.');
+      setStatusMessage(`App is already on the latest version (v${APP_VERSION_CODE}).`);
     } catch {
       setStatusMessage('Unable to check for updates right now. Please try again.');
     } finally {
@@ -200,7 +242,7 @@ export function useAppUpdate() {
   }, [triggerCleanReload]);
 
   return {
-    needRefresh,
+    needRefresh: needRefresh || remoteUpdateReady,
     checking,
     statusMessage,
     checkForUpdate,

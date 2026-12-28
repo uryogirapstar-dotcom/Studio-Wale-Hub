@@ -669,7 +669,7 @@ export default function App() {
                   SW ADMIN
                 </span>
                 <span className="text-[10px] text-purple-300/90 block leading-tight">
-                  Owner Console
+                  Owner Console · v1.3.0
                 </span>
               </div>
             </div>
@@ -958,7 +958,7 @@ export default function App() {
             onApplyUpdate={appUpdate.applyUpdate}
             privacyPolicyUrl={appControl.privacyPolicyUrl}
             supportLink={appControl.supportLink}
-            appVersionLabel={`${appControl.latestVersionName || '1.2.0'} (v${APP_VERSION_CODE})`}
+            appVersionLabel={`${appControl.latestVersionName || '1.3.0'} (v${APP_VERSION_CODE})`}
             coinBalance={rewardState.coins}
             totalAdsWatched={rewardState.totalAdsWatched}
             totalAdCoinsEarned={rewardState.totalAdCoinsEarned}

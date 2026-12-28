@@ -1667,7 +1667,9 @@ export function AdminPanel({
                 <RefreshCw className={`w-5 h-5 ${checkingUpdate ? 'animate-spin' : ''}`} />
               </span>
               <div className="min-w-0">
-                <p className="text-sm font-semibold text-white">SW Admin Update</p>
+                <p className="text-sm font-semibold text-white">
+                  SW Admin Update · v1.3.0 (v{APP_VERSION_CODE})
+                </p>
                 <p className="text-xs text-slate-300 truncate">
                   {updateMessage ||
                     (updateAvailable ? 'New update ready — tap Update Now' : 'Pull latest updates without reinstall')}
@@ -3053,7 +3055,7 @@ export function AdminPanel({
                   onChange={(e) =>
                     setAppControl((prev) => ({ ...prev, latestVersionName: e.target.value }))
                   }
-                  placeholder="1.1.0"
+                  placeholder="1.3.0"
                   className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
                 />
               </div>

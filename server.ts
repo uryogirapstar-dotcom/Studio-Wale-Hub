@@ -2661,7 +2661,7 @@ async function startServer(): Promise<void> {
 
     app.get('/api/version', (_req, res) => {
       setNoStoreHeaders(res);
-      res.json({ buildId: serverBuildId, version: '1.2.0', versionCode: 3 });
+      res.json({ buildId: serverBuildId, version: '1.3.0', versionCode: 4 });
     });
 
     app.use(
