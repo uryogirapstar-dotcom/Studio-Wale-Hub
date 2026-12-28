@@ -25,12 +25,15 @@ service cloud.firestore {
     }
 
     function isVerifiedEmail() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() && request.auth.token.get('email_verified', false) == true;
     }
 
     function isAdmin() {
       return isVerifiedEmail() && (
-        (request.auth.token.email is string && request.auth.token.email.lower() == 'uryogirapstar@gmail.com') ||
+        (
+          request.auth.token.get('email', '') is string &&
+          request.auth.token.get('email', '').lower() == 'uryogirapstar@gmail.com'
+        ) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -153,10 +156,10 @@ service cloud.firestore {
 
     function isValidAppSettings(data) {
       return data.upiId is string && data.upiId.size() <= 120
-        && data.upiId.matches('^(|[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z]{2,64})$')
+        && data.upiId.matches('^(|[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z0-9]{2,64})$')
         && data.accountLabel is string && data.accountLabel.size() >= 1 && data.accountLabel.size() <= 80
         && data.qrImageUrl is string && data.qrImageUrl.size() <= 2000
-        && data.qrImageUrl.matches('^(|https://[^\\s]+|/api/[a-zA-Z0-9/_\\-\\.\\?=&]+)$')
+        && data.qrImageUrl.matches('^(|https://[^\\s]+|/api/[a-zA-Z0-9/_\\-\\.\\?=&%+:]+)$')
         && data.instructions is string && data.instructions.size() <= 500
         && isValidBankDetails(data.bankDetails)
         && data.offers is list && data.offers.size() <= 20

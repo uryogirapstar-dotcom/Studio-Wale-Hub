@@ -83,6 +83,7 @@ import {
   FIREBASE_AUTH_HANDLER_URL,
   auth,
   consumeGoogleRedirectResult,
+  formatFirebaseErrorMessage,
   isVerifiedOwner,
   signInAdminWithGoogle,
   signOutFirebase,
@@ -528,6 +529,9 @@ export function AdminPanel({
         return;
       }
 
+      // Force-refresh ID token immediately so Firestore rules see the verified owner email claim
+      await user.getIdToken(true);
+
       hasRestoredFromCloudRef.current = false;
       const existing = await fetchAppSettingsOnce().catch(() => null);
       if (existing) {
@@ -620,7 +624,7 @@ export function AdminPanel({
     } catch (err) {
       setBanner({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Google Sign-In failed.',
+        text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Google Sign-In failed.',
       });
     } finally {
       setCloudAuthBusy(false);
@@ -822,7 +826,7 @@ export function AdminPanel({
       await loadOverview();
       onPublicDataChanged();
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save QR settings.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save QR settings.' });
     } finally {
       setSavingQr(false);
     }
@@ -875,7 +879,7 @@ export function AdminPanel({
       resetOfferForm();
       setBanner({ type: 'ok', text: 'Offer saved permanently to Firestore (app_settings/main).' });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save offer.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save offer.' });
     } finally {
       setSavingOffer(false);
     }
@@ -896,7 +900,7 @@ export function AdminPanel({
       setOffers(nextOffers);
       setBanner({ type: 'ok', text: 'Offer removed from Firestore.' });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Delete failed.' });
     }
   }
 
@@ -919,7 +923,7 @@ export function AdminPanel({
         text: 'Rewards & Ad Settings saved permanently to Firestore (app_settings/main).',
       });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save Ad Settings.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save Ad Settings.' });
     } finally {
       setSavingAds(false);
     }
@@ -946,7 +950,7 @@ export function AdminPanel({
     } catch (err) {
       setBanner({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Could not save App Control settings.',
+        text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save App Control settings.',
       });
     } finally {
       setSavingControl(false);
@@ -981,7 +985,7 @@ export function AdminPanel({
         text: `All settings, ${targetServices.length} services, ${meta.totalUsers} users, ${meta.totalOrders} orders & ${meta.totalPayments} payments synced permanently to Firestore.`,
       });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Cloud sync failed.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Cloud sync failed.' });
     } finally {
       setSyncingCloud(false);
     }
@@ -1074,7 +1078,7 @@ export function AdminPanel({
       await loadOverview();
       onPublicDataChanged();
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save service.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save service.' });
     } finally {
       setSavingService(false);
     }
@@ -1100,7 +1104,7 @@ export function AdminPanel({
       await loadOverview();
       onPublicDataChanged();
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Delete failed.' });
     }
   }
 
@@ -1223,7 +1227,7 @@ export function AdminPanel({
           : 'Support settings saved.',
       });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save support settings.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save support settings.' });
     } finally {
       setSavingSupport(false);
     }
@@ -1267,7 +1271,7 @@ export function AdminPanel({
           : 'Referral settings saved.',
       });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save referral settings.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save referral settings.' });
     } finally {
       setSavingRef(false);
     }
@@ -1297,7 +1301,7 @@ export function AdminPanel({
       });
     } catch (err) {
       setAdSettings(adSettings);
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not toggle ads.' });
+      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not toggle ads.' });
     } finally {
       setSavingAds(false);
     }
@@ -1704,12 +1708,16 @@ export function AdminPanel({
             <p className="text-sm font-semibold text-white">
               {cloudIsOwner
                 ? 'Permanent Firestore Sync Active'
-                : 'Connect Owner Google Account for Permanent Save'}
+                : cloudUser?.email
+                  ? `Wrong Google Account (${cloudUser.email})`
+                  : 'Connect Owner Google Account for Permanent Save'}
             </p>
             <p className="text-xs text-slate-300 leading-relaxed">
               {cloudIsOwner
                 ? `Signed in as ${cloudUser?.email}. ${cloudLoaded ? cloudSyncInfo || 'UPI, QR URL, Bank, Offers, Rates, Ads, Users & Orders synced with Firestore.' : 'Tap Sync Now to initialize Firestore storage.'}`
-                : `Sign in with ${ADMIN_OWNER_EMAIL} so all settings, services, ads, users, orders & payments persist permanently in Firestore.`}
+                : cloudUser?.email
+                  ? `Currently signed in as ${cloudUser.email}. Only ${ADMIN_OWNER_EMAIL} has Admin Firestore access — tap below to switch.`
+                  : `Sign in with ${ADMIN_OWNER_EMAIL} so all settings, services, ads, users, orders & payments persist permanently in Firestore.`}
             </p>
           </div>
         </div>

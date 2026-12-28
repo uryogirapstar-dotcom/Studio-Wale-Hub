@@ -630,7 +630,7 @@ export default function App() {
                   SW ADMIN
                 </span>
                 <span className="text-[10px] text-purple-300/90 block leading-tight">
-                  Full-Screen Control App
+                  Owner Console
                 </span>
               </div>
             </div>

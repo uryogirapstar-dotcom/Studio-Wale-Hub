@@ -24,7 +24,13 @@ import type {
   SupportTicketRecord,
   TicketStatus,
 } from '../types';
-import { OperationType, auth, db, handleFirestoreError, isVerifiedOwner } from './firebase';
+import {
+  OperationType,
+  db,
+  ensureFreshOwnerToken,
+  handleFirestoreError,
+  isPermissionDeniedError,
+} from './firebase';
 
 const ADMIN_USERS_COL = 'admin_users';
 const ADMIN_ORDERS_COL = 'admin_orders';
@@ -52,11 +58,8 @@ function clampNum(val: unknown, min: number, max: number, fallback = min): numbe
   return Math.max(min, Math.min(max, Math.round((n + Number.EPSILON) * 100) / 100));
 }
 
-function requireVerifiedOwnerUid(): string {
-  const user = auth.currentUser;
-  if (!user || !isVerifiedOwner(user)) {
-    throw new Error('Sign in with the verified Owner Google account to sync Firestore records.');
-  }
+async function requireVerifiedOwnerUid(forceRefresh = false): Promise<string> {
+  const user = await ensureFreshOwnerToken(forceRefresh);
   return user.uid;
 }
 
@@ -107,7 +110,7 @@ export async function syncAdminOverviewToFirestore(
   overview: AdminOverviewResponse,
   serviceCount?: number,
 ): Promise<CloudAdminMeta> {
-  const uid = requireVerifiedOwnerUid();
+  const uid = await requireVerifiedOwnerUid(false);
   const ops: Array<{ ref: DocumentReference; data: Record<string, unknown> }> = [];
 
   for (const c of overview.customers) {
@@ -254,7 +257,20 @@ export async function syncAdminOverviewToFirestore(
   });
 
   try {
-    await commitInChunks(ops);
+    try {
+      await commitInChunks(ops);
+    } catch (firstError) {
+      if (!isPermissionDeniedError(firstError)) {
+        throw firstError;
+      }
+      const refreshedUid = await requireVerifiedOwnerUid(true);
+      const retryOps = ops.map((op) => ({
+        ref: op.ref,
+        data: { ...op.data, updatedBy: refreshedUid },
+      }));
+      meta.updatedBy = refreshedUid;
+      await commitInChunks(retryOps);
+    }
     return meta;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, ADMIN_META_COL);
@@ -262,10 +278,10 @@ export async function syncAdminOverviewToFirestore(
 }
 
 export async function loadAdminSnapshotFromFirestore(): Promise<CloudAdminSnapshotData> {
-  requireVerifiedOwnerUid();
+  await requireVerifiedOwnerUid(false);
   try {
-    const [usersSnap, ordersSnap, paymentsSnap, ticketsSnap, referralsSnap, metaSnap] =
-      await Promise.all([
+    const runReads = () =>
+      Promise.all([
         getDocs(query(collection(db, ADMIN_USERS_COL), limit(READ_LIMIT))),
         getDocs(query(collection(db, ADMIN_ORDERS_COL), limit(READ_LIMIT))),
         getDocs(query(collection(db, ADMIN_PAYMENTS_COL), limit(READ_LIMIT))),
@@ -273,6 +289,19 @@ export async function loadAdminSnapshotFromFirestore(): Promise<CloudAdminSnapsh
         getDocs(query(collection(db, ADMIN_REFERRALS_COL), limit(READ_LIMIT))),
         getDoc(doc(db, ADMIN_META_COL, ADMIN_META_DOC)),
       ]);
+
+    let snaps;
+    try {
+      snaps = await runReads();
+    } catch (firstError) {
+      if (!isPermissionDeniedError(firstError)) {
+        throw firstError;
+      }
+      await requireVerifiedOwnerUid(true);
+      snaps = await runReads();
+    }
+
+    const [usersSnap, ordersSnap, paymentsSnap, ticketsSnap, referralsSnap, metaSnap] = snaps;
 
     const users: AdminCustomerRow[] = usersSnap.docs.map((d) => {
       const data = d.data();

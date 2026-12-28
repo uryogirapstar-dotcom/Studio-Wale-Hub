@@ -93,6 +93,34 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function isPermissionDeniedError(error: unknown): boolean {
+  if (!error) return false;
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    code === 'permission-denied' ||
+    msg.includes('permission-denied') ||
+    msg.includes('Missing or insufficient permissions')
+  );
+}
+
+function tryParseFirestoreErrorInfo(rawMessage: string): FirestoreErrorInfo | null {
+  const trimmed = rawMessage.trim();
+  if (!trimmed.startsWith('{') || !trimmed.includes('"authInfo"')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as Partial<FirestoreErrorInfo>;
+    if (parsed && typeof parsed === 'object' && 'authInfo' in parsed) {
+      return parsed as FirestoreErrorInfo;
+    }
+  } catch {
+    // Not structured JSON
+  }
+  return null;
+}
+
 export function formatFirebaseErrorMessage(error: unknown): string {
   if (!error) return 'Authentication failed. Please try again.';
   const code =
@@ -104,6 +132,23 @@ export function formatFirebaseErrorMessage(error: unknown): string {
     typeof window !== 'undefined' && window.location?.hostname
       ? window.location.hostname
       : 'studio-wale-hub.onrender.com';
+
+  const parsedInfo = tryParseFirestoreErrorInfo(rawMessage);
+  if (parsedInfo) {
+    const activeEmail = parsedInfo.authInfo?.email || '';
+    const isVerified = parsedInfo.authInfo?.emailVerified === true;
+    const targetPath = parsedInfo.path || 'Firestore';
+    if (!activeEmail) {
+      return `Please sign in with your Owner Google Account (${ADMIN_OWNER_EMAIL}) to access ${targetPath}.`;
+    }
+    if (activeEmail.toLowerCase() !== ADMIN_OWNER_EMAIL.toLowerCase()) {
+      return `Access denied: you are signed in as ${activeEmail}, but only ${ADMIN_OWNER_EMAIL} has Admin access. Sign out and choose ${ADMIN_OWNER_EMAIL}.`;
+    }
+    if (!isVerified) {
+      return `Your Google account (${activeEmail}) email is not marked verified. Please sign out and sign in again with Google.`;
+    }
+    return `Firestore denied ${parsedInfo.operationType} on ${targetPath} for ${activeEmail}. Tap Sign Out, then sign in again with ${ADMIN_OWNER_EMAIL}.`;
+  }
 
   if (code === 'auth/unauthorized-domain' || rawMessage.includes('auth/unauthorized-domain')) {
     return `Domain "${currentHost}" is not authorized in Firebase Authentication. Add "${currentHost}" in Firebase Console → Authentication → Settings → Authorized domains, then tap Sign In with Google again.`;
@@ -132,7 +177,11 @@ export function formatFirebaseErrorMessage(error: unknown): string {
     return 'Network error while connecting to Google Sign-In. Check your internet connection and retry.';
   }
   if (rawMessage.includes('permission-denied') || rawMessage.includes('Missing or insufficient permissions')) {
-    return `Permission denied by Firestore rules. Sign in with the verified owner account (${ADMIN_OWNER_EMAIL}).`;
+    const email = auth.currentUser?.email;
+    if (email && email.toLowerCase() !== ADMIN_OWNER_EMAIL.toLowerCase()) {
+      return `Access denied: signed in as ${email}. Only ${ADMIN_OWNER_EMAIL} can save Admin data.`;
+    }
+    return `Permission denied by Firestore rules. Sign out and sign in again with the verified owner account (${ADMIN_OWNER_EMAIL}).`;
   }
   return rawMessage || 'Google Sign-In failed. Please try again.';
 }
@@ -155,6 +204,26 @@ void testConnection();
 export function isVerifiedOwner(user: User | null): boolean {
   if (!user || !user.emailVerified || !user.email) return false;
   return user.email.toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase();
+}
+
+export async function ensureFreshOwnerToken(forceRefresh = false): Promise<User> {
+  if (typeof auth.authStateReady === 'function') {
+    await auth.authStateReady();
+  }
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error(`Sign in with your verified Owner Google Account (${ADMIN_OWNER_EMAIL}) to sync Firestore.`);
+  }
+  if (!user.emailVerified) {
+    throw new Error(`Your Google Account (${user.email || 'unknown'}) email is not verified. Sign in again with Google.`);
+  }
+  if (!isVerifiedOwner(user)) {
+    throw new Error(
+      `Access denied: signed in as ${user.email || 'another account'}. Sign out and sign in with ${ADMIN_OWNER_EMAIL}.`,
+    );
+  }
+  await user.getIdToken(forceRefresh);
+  return user;
 }
 
 function isInsideIframe(): boolean {

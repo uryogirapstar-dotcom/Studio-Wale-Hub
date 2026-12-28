@@ -20,7 +20,14 @@ import type {
   ServiceItem,
   ServiceQuality,
 } from '../types';
-import { OperationType, auth, db, handleFirestoreError } from './firebase';
+import {
+  OperationType,
+  auth,
+  db,
+  ensureFreshOwnerToken,
+  handleFirestoreError,
+  isPermissionDeniedError,
+} from './firebase';
 
 export const APP_VERSION_CODE = 2;
 export const APP_SETTINGS_COLLECTION = 'app_settings';
@@ -67,8 +74,8 @@ export const DEFAULT_APP_CONTROL: AppControlSettings = {
 const VALID_PLATFORMS: PlatformCategory[] = ['instagram', 'facebook', 'youtube'];
 const VALID_QUALITIES: ServiceQuality[] = ['normal', 'best', 'premium'];
 const VALID_AD_PROVIDERS: AdProvider[] = ['admob', 'startio', 'adsterra'];
-const UPI_REGEX = /^(|[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64})$/;
-const QR_URL_REGEX = /^(|https:\/\/[^\s]+|\/api\/[a-zA-Z0-9/_\-.?=&]+)$/;
+const UPI_REGEX = /^(|[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9]{2,64})$/;
+const QR_URL_REGEX = /^(|https:\/\/[^\s]+|\/api\/[a-zA-Z0-9/_\-.?=&%+:]+)$/;
 const HTTPS_URL_REGEX = /^(|https:\/\/[^\s]+)$/;
 const ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const ACCOUNT_NUM_REGEX = /^[0-9A-Za-z\- ]*$/;
@@ -360,13 +367,7 @@ export async function fetchAppSettingsOnce(): Promise<AppSettingsDoc | null> {
 export async function saveAppSettingsToFirestore(
   input: Omit<AppSettingsDoc, 'updatedAt' | 'updatedBy'>,
 ): Promise<AppSettingsDoc> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('Sign in with your verified Admin Google Account to save settings permanently to Firestore.');
-  }
-  if (!user.emailVerified) {
-    throw new Error('Your Google Account email must be verified to update app_settings/main.');
-  }
+  const user = await ensureFreshOwnerToken(false);
 
   const upiId = clampStr(input.upiId, 120);
   if (!UPI_REGEX.test(upiId)) {
@@ -426,7 +427,17 @@ export async function saveAppSettingsToFirestore(
 
   try {
     const ref = doc(db, APP_SETTINGS_COLLECTION, APP_SETTINGS_DOC_ID);
-    await setDoc(ref, payload, { merge: false });
+    try {
+      await setDoc(ref, payload, { merge: false });
+    } catch (firstError) {
+      if (!isPermissionDeniedError(firstError)) {
+        throw firstError;
+      }
+      // Retry once after force-refreshing the owner ID token (handles stale JWTs in APK/WebView)
+      const refreshedUser = await ensureFreshOwnerToken(true);
+      payload.updatedBy = refreshedUser.uid;
+      await setDoc(ref, payload, { merge: false });
+    }
     return {
       upiId: payload.upiId as string,
       accountLabel: payload.accountLabel as string,
@@ -441,7 +452,7 @@ export async function saveAppSettingsToFirestore(
       ...(supportSettings ? { supportSettings } : {}),
       ...(referralSettings ? { referralSettings } : {}),
       updatedAt: new Date().toISOString(),
-      updatedBy: user.uid,
+      updatedBy: (payload.updatedBy as string) || auth.currentUser?.uid || user.uid,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, APP_SETTINGS_PATH);
