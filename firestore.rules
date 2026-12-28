@@ -26,15 +26,12 @@ service cloud.firestore {
 
     function isVerifiedEmail() {
       return isSignedIn()
-        && ('email_verified' in request.auth.token)
-        && request.auth.token.email_verified == true;
+        && request.auth.token.get('email_verified', false) == true;
     }
 
     function isAdmin() {
       return isVerifiedEmail()
-        && ('email' in request.auth.token)
-        && request.auth.token.email is string
-        && request.auth.token.email.lower() == 'uryogirapstar@gmail.com';
+        && request.auth.token.get('email', '').lower() == 'uryogirapstar@gmail.com';
     }
 
     function isValidBankDetails(bank) {
@@ -43,8 +40,10 @@ service cloud.firestore {
         && bank.keys().hasOnly(['accountHolderName', 'bankName', 'accountNumber', 'ifscCode', 'branchName'])
         && bank.accountHolderName is string && bank.accountHolderName.size() <= 100
         && bank.bankName is string && bank.bankName.size() <= 100
-        && bank.accountNumber is string && bank.accountNumber.size() <= 40 && bank.accountNumber.matches('^[0-9A-Za-z\\- ]*$')
-        && bank.ifscCode is string && bank.ifscCode.size() <= 20 && bank.ifscCode.matches('^[0-9A-Za-z]*$')
+        && bank.accountNumber is string && bank.accountNumber.size() <= 40
+        && (bank.accountNumber == '' || bank.accountNumber.matches('^[0-9A-Za-z\\- ]+$'))
+        && bank.ifscCode is string && bank.ifscCode.size() <= 20
+        && (bank.ifscCode == '' || bank.ifscCode.matches('^[0-9A-Za-z]+$'))
         && bank.branchName is string && bank.branchName.size() <= 100;
     }
 
@@ -88,7 +87,7 @@ service cloud.firestore {
         && ad.interstitialUnitId is string && ad.interstitialUnitId.size() <= 160
         && ad.rewardedUnitId is string && ad.rewardedUnitId.size() <= 160
         && ad.adsterraScriptUrl is string && ad.adsterraScriptUrl.size() <= 500
-        && ad.adsterraScriptUrl.matches('^(|https://[^ \\t\\n\\r]+)$');
+        && (ad.adsterraScriptUrl == '' || ad.adsterraScriptUrl.matches('^https://[^ \\t\\n\\r]+$'));
     }
 
     function isValidPaymentRules(pr) {
@@ -126,11 +125,11 @@ service cloud.firestore {
         && ctrl.minVersionCode is number && ctrl.minVersionCode >= 1 && ctrl.minVersionCode <= 1000000
         && ctrl.latestVersionName is string && ctrl.latestVersionName.size() <= 40
         && ctrl.updateUrl is string && ctrl.updateUrl.size() <= 500
-        && ctrl.updateUrl.matches('^(|https://[^ \\t\\n\\r]+)$')
+        && (ctrl.updateUrl == '' || ctrl.updateUrl.matches('^https://[^ \\t\\n\\r]+$'))
         && ctrl.privacyPolicyUrl is string && ctrl.privacyPolicyUrl.size() <= 500
-        && ctrl.privacyPolicyUrl.matches('^(|https://[^ \\t\\n\\r]+)$')
+        && (ctrl.privacyPolicyUrl == '' || ctrl.privacyPolicyUrl.matches('^https://[^ \\t\\n\\r]+$'))
         && ctrl.supportLink is string && ctrl.supportLink.size() <= 500
-        && ctrl.supportLink.matches('^(|https://[^ \\t\\n\\r]+)$');
+        && (ctrl.supportLink == '' || ctrl.supportLink.matches('^https://[^ \\t\\n\\r]+$'));
     }
 
     function isValidSupportSettings(sup) {
@@ -155,10 +154,14 @@ service cloud.firestore {
 
     function isValidAppSettings(data) {
       return data.upiId is string && data.upiId.size() <= 120
-        && data.upiId.matches('^(|[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z0-9]{2,64})$')
+        && (data.upiId == '' || data.upiId.matches('^[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z0-9]{2,64}$'))
         && data.accountLabel is string && data.accountLabel.size() >= 1 && data.accountLabel.size() <= 80
         && data.qrImageUrl is string && data.qrImageUrl.size() <= 2000
-        && data.qrImageUrl.matches('^(|https://[^ \\t\\n\\r]+|/api/[a-zA-Z0-9/_\\-\\.\\?=&%+:]+)$')
+        && (
+          data.qrImageUrl == ''
+          || data.qrImageUrl.matches('^https://[^ \\t\\n\\r]+$')
+          || data.qrImageUrl.matches('^/api/[a-zA-Z0-9/_\\-\\.\\?=&%+:]+$')
+        )
         && data.instructions is string && data.instructions.size() <= 500
         && isValidBankDetails(data.bankDetails)
         && data.offers is list && data.offers.size() <= 20

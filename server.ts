@@ -2671,6 +2671,9 @@ async function startServer(): Promise<void> {
           if (filePath.endsWith('.webmanifest')) {
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
             setNoStoreHeaders(res);
+          } else if (baseName === 'assetlinks.json') {
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            setNoStoreHeaders(res);
           } else if (baseName === 'sw.js' || baseName === 'registerSW.js') {
             res.setHeader('Service-Worker-Allowed', '/');
             setNoStoreHeaders(res);
