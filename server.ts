@@ -1027,8 +1027,16 @@ app.post('/api/guest/recover', (req, res) => {
 app.put('/api/guest/profile', requireGuest, (req, res) => {
   const guest = (req as Request & { guest: GuestRecord }).guest;
   const displayName = sanitizeText(req.body?.displayName, 60);
-  const rawEmail = sanitizeText(req.body?.email, 120);
-  const rawPhone = sanitizeText(req.body?.phone, 24);
+  const unifiedContact = sanitizeText(req.body?.contact, 120);
+  let rawEmail = sanitizeText(req.body?.email, 120);
+  let rawPhone = sanitizeText(req.body?.phone, 24);
+  if (unifiedContact && !rawEmail && !rawPhone) {
+    if (unifiedContact.includes('@')) {
+      rawEmail = unifiedContact;
+    } else {
+      rawPhone = unifiedContact;
+    }
+  }
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
   const email = rawEmail ? normalizeEmail(rawEmail) : '';
@@ -2653,7 +2661,7 @@ async function startServer(): Promise<void> {
 
     app.get('/api/version', (_req, res) => {
       setNoStoreHeaders(res);
-      res.json({ buildId: serverBuildId, version: '1.1.0', versionCode: 2 });
+      res.json({ buildId: serverBuildId, version: '1.2.0', versionCode: 3 });
     });
 
     app.use(

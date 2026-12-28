@@ -1634,7 +1634,11 @@ export function AdminPanel({
                 Ads Status: {adSettings.enabled ? 'ON' : 'OFF'}
               </p>
               <p className="text-xs text-slate-300 truncate">
-                {adSettings.provider === 'adsterra' ? 'Adsterra Direct Link' : adSettings.provider}
+                {adSettings.provider === 'startio'
+                  ? `Start.io In-App (${adSettings.appId || '211427072'})`
+                  : adSettings.provider === 'adsterra'
+                    ? 'In-App Banner Script'
+                    : 'Google AdMob'}
               </p>
             </div>
           </div>
@@ -2738,13 +2742,13 @@ export function AdminPanel({
           </div>
 
           <div className="rounded-2xl border border-sky-400/25 bg-sky-500/10 p-3.5 text-xs text-sky-100 leading-relaxed space-y-1">
-            <p className="font-semibold text-white">How to link ads live:</p>
+            <p className="font-semibold text-white">Safe In-App Ads (Family-Friendly):</p>
             <p>
-              <strong>Web / TWA APK (Instant — no rebuild):</strong> Select <strong>Adsterra</strong> and paste your{' '}
-              <code>https://</code> <strong>Direct Link / Smartlink</strong> or <strong>.js Banner Script URL</strong> below.
+              <strong>Recommended (Default):</strong> Select <strong>Start.io</strong> with App ID{' '}
+              <code>211427072</code>. Both Banner Ads and Rewarded Ads stay 100% inside the APK with zero adult popups.
             </p>
             <p>
-              <strong>Native Android APK:</strong> Select <strong>Google AdMob</strong> or <strong>Start.io</strong> and save your App ID &amp; Unit IDs here.
+              <strong>Notice:</strong> External third-party direct links (like popunder/adult pages) are automatically blocked in Client APK so users never leave the app.
             </p>
           </div>
 
@@ -2761,9 +2765,9 @@ export function AdminPanel({
                 }
                 className="input-dark w-full min-h-[46px] px-3 rounded-xl text-sm"
               >
+                <option value="startio">Start.io (In-App Safe)</option>
                 <option value="admob">Google AdMob</option>
-                <option value="startio">Start.io</option>
-                <option value="adsterra">Adsterra</option>
+                <option value="adsterra">Adsterra (.js Banner Only)</option>
               </select>
             </div>
             <div>

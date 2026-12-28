@@ -29,7 +29,7 @@ import {
   isPermissionDeniedError,
 } from './firebase';
 
-export const APP_VERSION_CODE = 2;
+export const APP_VERSION_CODE = 3;
 export const APP_SETTINGS_COLLECTION = 'app_settings';
 export const APP_SETTINGS_DOC_ID = 'main';
 export const APP_SETTINGS_PATH = `${APP_SETTINGS_COLLECTION}/${APP_SETTINGS_DOC_ID}`;
@@ -44,12 +44,12 @@ export const EMPTY_BANK_DETAILS: BankDetails = {
 
 export const DEFAULT_AD_SETTINGS: AdSettings = {
   enabled: true,
-  provider: 'adsterra',
+  provider: 'startio',
   appId: '211427072',
-  bannerUnitId: '',
-  interstitialUnitId: '',
-  rewardedUnitId: '',
-  adsterraScriptUrl: 'https://full-measure.org/4/877a8d8735f64e6721be12571712d8db',
+  bannerUnitId: 'swh_banner_main',
+  interstitialUnitId: 'swh_interstitial_main',
+  rewardedUnitId: 'swh_rewarded_main',
+  adsterraScriptUrl: '',
 };
 
 export const DEFAULT_PAYMENT_RULES: PaymentRules = {
@@ -65,7 +65,7 @@ export const DEFAULT_APP_CONTROL: AppControlSettings = {
   maintenanceMessage: 'App is temporarily under maintenance. We will be back shortly.',
   forceUpdateEnabled: false,
   minVersionCode: 1,
-  latestVersionName: '1.1.0',
+  latestVersionName: '1.2.0',
   updateUrl: '',
   privacyPolicyUrl: '',
   supportLink: '',
@@ -90,18 +90,32 @@ function safeHttpsOrEmpty(raw: unknown, maxLen = 500): string {
   return HTTPS_URL_REGEX.test(s) ? s : '';
 }
 
+export function isBlockedExternalAdUrl(raw?: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return false;
+  return lower.includes('full-measure.org') || !lower.endsWith('.js');
+}
+
 export function sanitizeAdSettings(raw: Partial<AdSettings> | undefined | null): AdSettings {
-  const provider = VALID_AD_PROVIDERS.includes(raw?.provider as AdProvider)
+  const rawUrl = safeHttpsOrEmpty(raw?.adsterraScriptUrl, 500);
+  const blockedUrl = isBlockedExternalAdUrl(rawUrl);
+  const cleanUrl = blockedUrl ? '' : rawUrl;
+  let provider = VALID_AD_PROVIDERS.includes(raw?.provider as AdProvider)
     ? (raw?.provider as AdProvider)
-    : 'admob';
+    : 'startio';
+  // Prevent serving legacy external direct-link adult redirects inside Client APK
+  if (provider === 'adsterra' && !cleanUrl) {
+    provider = 'startio';
+  }
   return {
-    enabled: Boolean(raw?.enabled),
+    enabled: raw?.enabled !== false,
     provider,
-    appId: clampStr(raw?.appId, 160),
+    appId: clampStr(raw?.appId, 160) || '211427072',
     bannerUnitId: clampStr(raw?.bannerUnitId, 160),
     interstitialUnitId: clampStr(raw?.interstitialUnitId, 160),
     rewardedUnitId: clampStr(raw?.rewardedUnitId, 160),
-    adsterraScriptUrl: safeHttpsOrEmpty(raw?.adsterraScriptUrl, 500),
+    adsterraScriptUrl: cleanUrl,
   };
 }
 

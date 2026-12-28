@@ -22,6 +22,15 @@ interface ProfileViewProps {
   onStartNewGuest: () => Promise<void>;
 }
 
+function detectContactType(value: string): 'email' | 'phone' | 'unknown' {
+  const trimmed = value.trim();
+  if (!trimmed) return 'unknown';
+  if (trimmed.includes('@')) return 'email';
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length >= 6) return 'phone';
+  return 'unknown';
+}
+
 export function ProfileView({
   guest,
   onBack,
@@ -30,8 +39,9 @@ export function ProfileView({
   onStartNewGuest,
 }: ProfileViewProps) {
   const [displayName, setDisplayName] = useState(guest.displayName || '');
-  const [email, setEmail] = useState(guest.contactEmail || '');
-  const [phone, setPhone] = useState(guest.contactPhone || '');
+  const [contactInput, setContactInput] = useState(
+    guest.contactPhone || guest.contactEmail || '',
+  );
   const [password, setPassword] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -47,13 +57,13 @@ export function ProfileView({
 
   useEffect(() => {
     setDisplayName(guest.displayName || '');
-    setEmail(guest.contactEmail || '');
-    setPhone(guest.contactPhone || '');
+    setContactInput(guest.contactPhone || guest.contactEmail || '');
   }, [guest.guestId, guest.displayName, guest.contactEmail, guest.contactPhone]);
 
   const isRegistered = Boolean(
     guest.hasProfilePassword && (guest.contactEmail || guest.contactPhone),
   );
+  const contactKind = detectContactType(contactInput);
 
   async function handleCopyId() {
     try {
@@ -69,12 +79,33 @@ export function ProfileView({
     e.preventDefault();
     setProfileMsg(null);
 
-    if (!email.trim() && !phone.trim()) {
+    const trimmedContact = contactInput.trim();
+    if (!trimmedContact) {
       setProfileMsg({
         type: 'err',
         text: 'Enter your Mobile Number or Gmail / Email ID.',
       });
       return;
+    }
+
+    const isEmail = trimmedContact.includes('@');
+    if (isEmail) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmedContact)) {
+        setProfileMsg({
+          type: 'err',
+          text: 'Enter a valid Gmail or email address (e.g. yourname@gmail.com).',
+        });
+        return;
+      }
+    } else {
+      const digits = trimmedContact.replace(/\D/g, '');
+      if (digits.length < 10 || digits.length > 15) {
+        setProfileMsg({
+          type: 'err',
+          text: 'Enter a valid 10-digit Mobile Number or Gmail ID.',
+        });
+        return;
+      }
     }
 
     if (!guest.hasProfilePassword && password.length < 6) {
@@ -97,8 +128,8 @@ export function ProfileView({
     try {
       await onSaveProfile({
         displayName: displayName.trim(),
-        email: email.trim(),
-        phone: phone.trim(),
+        email: isEmail ? trimmedContact : '',
+        phone: isEmail ? '' : trimmedContact,
         password: password.length >= 6 ? password : undefined,
       });
       setPassword('');
@@ -106,7 +137,7 @@ export function ProfileView({
         type: 'ok',
         text: isRegistered
           ? 'Profile updated successfully.'
-          : 'Account linked! You can now log back in anytime with your Mobile Number or Gmail ID and password.',
+          : 'Account linked! You can now log back in anytime using this Mobile No. or Gmail ID and password.',
       });
     } catch (err) {
       setProfileMsg({
@@ -174,7 +205,7 @@ export function ProfileView({
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold text-white">Profile</h1>
           <p className="text-xs sm:text-sm text-slate-400">
-            Save your Mobile Number or Gmail ID to log back in anytime — login is optional.
+            Ek hi box me Mobile No. ya Gmail ID save karein — kabhi bhi wallet recover karne ke liye.
           </p>
         </div>
       </div>
@@ -232,16 +263,16 @@ export function ProfileView({
       </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-        {/* Card 1: Link Mobile or Gmail (Optional Signup) */}
+        {/* Card 1: Unified Mobile Number OR Gmail Signup */}
         <section className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
           <div>
             <h2 className="text-lg font-semibold text-white">
-              {isRegistered ? 'Update Your Profile' : 'Sign Up with Mobile or Gmail'}
+              {isRegistered ? 'Update Mobile No. / Gmail' : 'Save Mobile No. or Gmail'}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
               {isRegistered
-                ? 'Your current wallet and orders stay linked to this Mobile Number / Gmail ID.'
-                : 'Optional: link your Mobile Number or Gmail ID and set a password so you never lose your wallet or orders.'}
+                ? 'Your wallet and orders stay linked to this Mobile Number or Gmail ID.'
+                : 'Optional: enter either your Mobile Number or Gmail ID in one box and set a password.'}
             </p>
           </div>
 
@@ -271,38 +302,41 @@ export function ProfileView({
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="Your name"
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-base sm:text-sm"
               />
             </div>
 
             <div>
-              <label htmlFor="profile-phone" className="block text-xs font-medium text-slate-300 mb-1">
-                Mobile Number
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label htmlFor="profile-contact" className="block text-xs font-medium text-slate-300">
+                  Mobile Number or Gmail ID
+                </label>
+                {contactKind !== 'unknown' && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-300">
+                    {contactKind === 'email' ? (
+                      <>
+                        <Mail className="w-3 h-3" />
+                        Gmail / Email
+                      </>
+                    ) : (
+                      <>
+                        <Phone className="w-3 h-3" />
+                        Mobile Number
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
               <input
-                id="profile-phone"
-                type="tel"
-                inputMode="tel"
-                maxLength={20}
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                placeholder="e.g., 9876543210"
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="profile-email" className="block text-xs font-medium text-slate-300 mb-1">
-                Gmail / Email ID
-              </label>
-              <input
-                id="profile-email"
-                type="email"
+                id="profile-contact"
+                type="text"
+                inputMode="email"
+                autoComplete="username"
                 maxLength={120}
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="yourname@gmail.com"
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                value={contactInput}
+                onChange={(e) => setContactInput(e.target.value)}
+                placeholder="9876543210 or yourname@gmail.com"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-base sm:text-sm"
               />
             </div>
 
@@ -321,7 +355,7 @@ export function ProfileView({
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={guest.hasProfilePassword ? '••••••••' : 'Create a password'}
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-base sm:text-sm"
               />
             </div>
 
@@ -376,11 +410,12 @@ export function ProfileView({
               <input
                 id="login-identifier"
                 type="text"
+                autoComplete="username"
                 required
                 value={loginIdentifier}
                 onChange={(e) => setLoginIdentifier(e.target.value)}
                 placeholder="9876543210 or yourname@gmail.com"
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-base sm:text-sm"
               />
             </div>
 
@@ -396,7 +431,7 @@ export function ProfileView({
                 value={loginPassword}
                 onChange={(e) => setLoginPassword(e.target.value)}
                 placeholder="Enter your password"
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-base sm:text-sm"
               />
             </div>
 

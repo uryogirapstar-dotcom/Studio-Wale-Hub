@@ -33,6 +33,7 @@ interface CreateOrderViewProps {
   adsRemainingToday?: number;
   adCooldownSeconds?: number;
   onWatchAd?: () => void;
+  onOpenCoinWallet?: () => void;
 }
 
 const PLATFORMS: PlatformCategory[] = ['instagram', 'facebook', 'youtube'];
@@ -54,6 +55,7 @@ export function CreateOrderView({
   adsRemainingToday = 10,
   adCooldownSeconds = 0,
   onWatchAd,
+  onOpenCoinWallet,
 }: CreateOrderViewProps) {
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformCategory>('instagram');
   const [selectedQuality, setSelectedQuality] = useState<ServiceQuality>('normal');
@@ -198,10 +200,10 @@ export function CreateOrderView({
 
   return (
     <div className="space-y-6">
-      {/* Top Earn Coins Banner */}
+      {/* Top Coin Wallet Banner */}
       {onWatchAd && (
         <section
-          aria-label="Earn free coins"
+          aria-label="Coin Wallet & Earn Free Coins"
           className="rounded-3xl border border-amber-400/45 bg-gradient-to-r from-[#1f1640] via-[#17183c] to-[#2b1a3d] p-4 sm:p-5 shadow-[0_18px_42px_-20px_rgba(234,179,8,0.35)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4"
         >
           <div className="flex items-center gap-3.5 min-w-0">
@@ -209,9 +211,20 @@ export function CreateOrderView({
               <Coins className="w-6 h-6" />
             </div>
             <div className="min-w-0">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-300">
-                Your Coin Balance
-              </p>
+              <div className="flex items-center gap-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                  Coin Wallet
+                </p>
+                {onOpenCoinWallet && (
+                  <button
+                    type="button"
+                    onClick={onOpenCoinWallet}
+                    className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                  >
+                    View Ledger
+                  </button>
+                )}
+              </div>
               <p className="font-display text-2xl sm:text-3xl font-bold text-amber-300 tabular-nums leading-tight">
                 {coinBalance.toLocaleString('en-IN')} Coins
               </p>
@@ -220,7 +233,7 @@ export function CreateOrderView({
                   ? 'Ads paused by admin right now.'
                   : adsRemainingToday <= 0
                     ? 'Daily ad limit reached. Come back tomorrow!'
-                    : `${adsRemainingToday} rewarded ads left today · +${coinsPerAd} coins each`}
+                    : `${adsRemainingToday} in-app ads left today · +${coinsPerAd} coins each`}
               </p>
             </div>
           </div>
@@ -238,7 +251,7 @@ export function CreateOrderView({
                   ? 'Ads Paused'
                   : adsRemainingToday <= 0
                     ? 'Limit Reached'
-                    : `Watch Ad & Earn Free Coins`}
+                    : `Watch In-App Ad (+${coinsPerAd} Coins)`}
             </span>
           </button>
         </section>

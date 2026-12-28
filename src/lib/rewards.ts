@@ -1,3 +1,13 @@
+export type CoinSource = 'ad' | 'daily' | 'milestone';
+
+export interface CoinLedgerEntry {
+  id: string;
+  source: CoinSource;
+  label: string;
+  coins: number;
+  createdAt: string;
+}
+
 export interface RewardState {
   coins: number;
   lastLoginDate: number;
@@ -5,6 +15,9 @@ export interface RewardState {
   dailyAdCount: number;
   lastAdWatchTime: number;
   milestonesClaimed: number;
+  totalAdsWatched: number;
+  totalAdCoinsEarned: number;
+  coinHistory: CoinLedgerEntry[];
 }
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -17,6 +30,9 @@ export const DEFAULT_REWARD_STATE: RewardState = {
   dailyAdCount: 0,
   lastAdWatchTime: 0,
   milestonesClaimed: 0,
+  totalAdsWatched: 0,
+  totalAdCoinsEarned: 0,
+  coinHistory: [],
 };
 
 function storageKey(guestId: string): string {
@@ -27,19 +43,51 @@ export function getUtcDateKey(nowMs: number = Date.now()): string {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
+function sanitizeCoinHistory(raw: unknown): CoinLedgerEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: CoinLedgerEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<CoinLedgerEntry>;
+    const source: CoinSource =
+      obj.source === 'ad' || obj.source === 'daily' || obj.source === 'milestone'
+        ? obj.source
+        : 'ad';
+    const coins = Math.max(0, Math.round(Number(obj.coins) || 0));
+    const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim().slice(0, 80) : 'Reward Coins';
+    const id = typeof obj.id === 'string' && obj.id ? obj.id : `${source}_${entries.length}`;
+    const createdAt = typeof obj.createdAt === 'string' && obj.createdAt ? obj.createdAt : new Date().toISOString();
+    if (coins > 0) {
+      entries.push({ id, source, label, coins, createdAt });
+    }
+    if (entries.length >= 30) break;
+  }
+  return entries;
+}
+
 export function loadRewardState(guestId: string): RewardState {
   try {
     const raw = window.localStorage.getItem(storageKey(guestId));
     if (!raw) return { ...DEFAULT_REWARD_STATE };
     const parsed = JSON.parse(raw) as Partial<RewardState>;
     if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_REWARD_STATE };
+    const coins = Math.max(0, Math.round(Number(parsed.coins) || 0));
+    const dailyAdCount = Math.max(0, Math.round(Number(parsed.dailyAdCount) || 0));
+    const totalAdsWatched = Math.max(
+      dailyAdCount,
+      Math.round(Number(parsed.totalAdsWatched) || 0),
+    );
+    const totalAdCoinsEarned = Math.max(0, Math.round(Number(parsed.totalAdCoinsEarned) || 0));
     return {
-      coins: Math.max(0, Math.round(Number(parsed.coins) || 0)),
+      coins,
       lastLoginDate: Math.max(0, Number(parsed.lastLoginDate) || 0),
       adWatchDate: typeof parsed.adWatchDate === 'string' ? parsed.adWatchDate : '',
-      dailyAdCount: Math.max(0, Math.round(Number(parsed.dailyAdCount) || 0)),
+      dailyAdCount,
       lastAdWatchTime: Math.max(0, Number(parsed.lastAdWatchTime) || 0),
       milestonesClaimed: Math.max(0, Math.round(Number(parsed.milestonesClaimed) || 0)),
+      totalAdsWatched,
+      totalAdCoinsEarned,
+      coinHistory: sanitizeCoinHistory(parsed.coinHistory),
     };
   } catch {
     return { ...DEFAULT_REWARD_STATE };
@@ -52,6 +100,23 @@ export function saveRewardState(guestId: string, state: RewardState): void {
   } catch {
     // Ignore storage quota errors
   }
+}
+
+export function appendCoinLedgerEntry(
+  history: CoinLedgerEntry[],
+  source: CoinSource,
+  label: string,
+  coins: number,
+  nowMs: number = Date.now(),
+): CoinLedgerEntry[] {
+  const entry: CoinLedgerEntry = {
+    id: `${source}_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+    source,
+    label,
+    coins,
+    createdAt: new Date(nowMs).toISOString(),
+  };
+  return [entry, ...history].slice(0, 30);
 }
 
 export function getAdsWatchedToday(state: RewardState, nowMs: number = Date.now()): number {

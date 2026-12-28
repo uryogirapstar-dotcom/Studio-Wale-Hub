@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { WalletTransaction } from '../types';
 import { formatDateTime, formatINR } from '../lib/api';
+import type { CoinLedgerEntry } from '../lib/rewards';
 import { PWAInstallCard } from './PWAInstallButton';
 
 interface MenuViewProps {
@@ -46,6 +47,9 @@ interface MenuViewProps {
   supportLink?: string;
   appVersionLabel?: string;
   coinBalance?: number;
+  totalAdsWatched?: number;
+  totalAdCoinsEarned?: number;
+  coinHistory?: CoinLedgerEntry[];
   dailyLoginCoins?: number;
   canClaimDaily?: boolean;
   dailyHoursLeft?: number;
@@ -87,8 +91,11 @@ export function MenuView({
   onApplyUpdate,
   privacyPolicyUrl,
   supportLink,
-  appVersionLabel = 'v1.0.0',
+  appVersionLabel = 'v1.2.0',
   coinBalance = 0,
+  totalAdsWatched = 0,
+  totalAdCoinsEarned = 0,
+  coinHistory = [],
   dailyLoginCoins = 20,
   canClaimDaily = true,
   dailyHoursLeft = 0,
@@ -154,11 +161,84 @@ export function MenuView({
         </button>
       </section>
 
+      {/* Dedicated Coin Wallet (Ad Coins & Earnings Ledger) */}
+      <section
+        id="coin-wallet-section"
+        aria-label="Coin Wallet"
+        className="rounded-3xl border border-amber-400/40 bg-gradient-to-br from-[#231942] via-[#15183b] to-[#1a1333] p-5 sm:p-6 space-y-4 shadow-[0_18px_40px_-20px_rgba(245,158,11,0.45)]"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-amber-200/90">
+              Coin Wallet (Ad Coins)
+            </p>
+            <p className="font-display text-3xl sm:text-4xl font-bold text-amber-300 tabular-nums mt-1">
+              {coinBalance.toLocaleString('en-IN')} <span className="text-lg font-semibold">Coins</span>
+            </p>
+            <p className="text-xs text-slate-300 mt-1">
+              All coins earned from In-App Ads, Daily Login &amp; Order Milestones are stored here.
+            </p>
+          </div>
+          <div className="h-12 w-12 rounded-2xl bg-amber-500/20 border border-amber-400/45 flex items-center justify-center text-amber-300 shrink-0">
+            <Coins className="w-6 h-6" />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2.5">
+          <div className="rounded-2xl border border-violet-300/18 bg-[#0c1028]/85 p-3">
+            <p className="text-[10px] uppercase tracking-wider text-slate-400">Today Ads</p>
+            <p className="font-mono text-sm sm:text-base font-bold text-white tabular-nums mt-0.5">
+              {adsWatchedToday}/{dailyAdLimit}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-violet-300/18 bg-[#0c1028]/85 p-3">
+            <p className="text-[10px] uppercase tracking-wider text-slate-400">Total Ads</p>
+            <p className="font-mono text-sm sm:text-base font-bold text-white tabular-nums mt-0.5">
+              {totalAdsWatched.toLocaleString('en-IN')}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-violet-300/18 bg-[#0c1028]/85 p-3">
+            <p className="text-[10px] uppercase tracking-wider text-slate-400">From Ads</p>
+            <p className="font-mono text-sm sm:text-base font-bold text-amber-300 tabular-nums mt-0.5">
+              +{totalAdCoinsEarned.toLocaleString('en-IN')}
+            </p>
+          </div>
+        </div>
+
+        {coinHistory.length > 0 ? (
+          <div className="rounded-2xl border border-violet-300/14 bg-[#0a0e24]/80 p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-slate-200">Recent Coin Wallet Activity</p>
+              <span className="text-[11px] text-slate-400 tabular-nums">{coinHistory.length} credits</span>
+            </div>
+            <div className="divide-y divide-violet-300/10 max-h-48 overflow-y-auto pr-1">
+              {coinHistory.slice(0, 8).map((entry) => (
+                <div key={entry.id} className="py-2 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-white truncate">{entry.label}</p>
+                    <p className="text-[10px] text-slate-400 tabular-nums">
+                      {formatDateTime(entry.createdAt)}
+                    </p>
+                  </div>
+                  <span className="font-mono text-xs font-bold text-amber-300 tabular-nums shrink-0">
+                    +{entry.coins} Coins
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-violet-300/14 bg-[#0a0e24]/70 p-3 text-xs text-slate-300 text-center">
+            Watch an in-app ad or claim your daily bonus below to credit coins to your Coin Wallet!
+          </div>
+        )}
+      </section>
+
       {/* Rewards Center Section */}
       {(onClaimDaily || onWatchAd || onClaimMilestone) && (
         <section aria-label="Rewards Center" className="space-y-3">
           <div className="flex items-center justify-between gap-3 px-1">
-            <h2 className="text-lg font-semibold text-white">Rewards Center</h2>
+            <h2 className="text-lg font-semibold text-white">Earn More Coins</h2>
             <span className="inline-flex items-center gap-1.5 text-sm font-bold text-amber-300 tabular-nums">
               <Coins className="w-4 h-4" />
               {coinBalance.toLocaleString('en-IN')} Coins

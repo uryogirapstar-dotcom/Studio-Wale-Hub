@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
   ClipboardList,
+  Coins,
   ExternalLink,
   Menu,
   PlusCircle,
@@ -71,10 +72,12 @@ import {
   DEFAULT_APP_CONTROL,
   DEFAULT_PAYMENT_RULES,
   EMPTY_BANK_DETAILS,
+  sanitizeAdSettings,
   subscribeAppSettings,
 } from './lib/appSettings';
 import {
   DEFAULT_REWARD_STATE,
+  appendCoinLedgerEntry,
   canClaimDailyReward,
   getAdCooldownSecondsLeft,
   getAdsWatchedToday,
@@ -301,7 +304,7 @@ export default function App() {
       if (cached.paymentSettings) setPaymentSettings(cached.paymentSettings);
       if (cached.bankDetails) setBankDetails(cached.bankDetails);
       if (Array.isArray(cached.offers)) setOffers(cached.offers);
-      if (cached.adSettings) setAdSettings(cached.adSettings);
+      if (cached.adSettings) setAdSettings(sanitizeAdSettings(cached.adSettings));
       if (cached.paymentRules) setPaymentRules(cached.paymentRules);
       if (cached.appControl) setAppControl(cached.appControl);
       if (cached.supportSettings) setSupportSettings(cached.supportSettings);
@@ -565,6 +568,17 @@ export default function App() {
     [creds?.guestId],
   );
 
+  function openCoinWallet() {
+    resetOverlays();
+    setActiveTab('menu');
+    window.setTimeout(() => {
+      document.getElementById('coin-wallet-section')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    }, 80);
+  }
+
   function handleClaimDailyReward() {
     const now = Date.now();
     if (!canClaimDailyReward(rewardState, now)) return;
@@ -572,6 +586,13 @@ export default function App() {
       ...rewardState,
       coins: rewardState.coins + dailyLoginCoins,
       lastLoginDate: now,
+      coinHistory: appendCoinLedgerEntry(
+        rewardState.coinHistory,
+        'daily',
+        'Daily Login Bonus',
+        dailyLoginCoins,
+        now,
+      ),
     });
     setNowTick(now);
   }
@@ -602,6 +623,15 @@ export default function App() {
           adWatchDate: today,
           dailyAdCount: count + 1,
           lastAdWatchTime: now,
+          totalAdsWatched: rewardState.totalAdsWatched + 1,
+          totalAdCoinsEarned: rewardState.totalAdCoinsEarned + coinsPerAd,
+          coinHistory: appendCoinLedgerEntry(
+            rewardState.coinHistory,
+            'ad',
+            'In-App Video Ad Reward',
+            coinsPerAd,
+            now,
+          ),
         });
       }
     } else if (adModalMode === 'milestone') {
@@ -610,6 +640,15 @@ export default function App() {
           ...rewardState,
           coins: rewardState.coins + milestoneBonusCoins,
           milestonesClaimed: rewardState.milestonesClaimed + 1,
+          totalAdsWatched: rewardState.totalAdsWatched + 1,
+          totalAdCoinsEarned: rewardState.totalAdCoinsEarned + milestoneBonusCoins,
+          coinHistory: appendCoinLedgerEntry(
+            rewardState.coinHistory,
+            'milestone',
+            '10-Order Milestone Bonus',
+            milestoneBonusCoins,
+            now,
+          ),
         });
       }
     }
@@ -791,7 +830,18 @@ export default function App() {
             </span>
           </button>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={openCoinWallet}
+              aria-label="Open Coin Wallet"
+              className="flex items-center gap-1.5 px-2.5 h-10 rounded-xl bg-amber-500/12 border border-amber-400/35 hover:border-amber-400/60 transition cursor-pointer"
+            >
+              <Coins className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span className="font-mono text-xs font-bold text-amber-200 tabular-nums whitespace-nowrap">
+                {rewardState.coins.toLocaleString('en-IN')}
+              </span>
+            </button>
             <div className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 h-10 rounded-xl bg-[#121636]/90 border border-violet-300/18">
               <Wallet className="w-4 h-4 text-amber-300 shrink-0 hidden sm:block" />
               <span className="font-mono text-xs sm:text-sm font-semibold text-white tabular-nums whitespace-nowrap">
@@ -801,10 +851,12 @@ export default function App() {
             <button
               type="button"
               onClick={() => openAddMoney()}
-              className="gold-button h-10 px-3 sm:px-4 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+              className="gold-button h-10 px-2.5 sm:px-4 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
             >
               <PlusCircle className="w-4 h-4 shrink-0" />
-              <span>Add Money</span>
+              <span>
+                Add<span className="hidden sm:inline"> Money</span>
+              </span>
             </button>
           </div>
         </div>
@@ -813,7 +865,15 @@ export default function App() {
       <OfflineIndicator />
 
       {/* Main Content */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-28">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-4 pb-28">
+        {!booting && !bootError && !showAdmin && (
+          <AdBanner
+            adSettings={adSettings}
+            coinsPerAd={coinsPerAd}
+            canWatchAd={adSettings.enabled && adsRemainingToday > 0 && adCooldownSeconds <= 0}
+            onWatchAd={handleOpenRegularAd}
+          />
+        )}
         {booting ? (
           <div className="glossy-card rounded-3xl p-10 text-center space-y-3 mt-6">
             <div className="flex justify-center">
@@ -898,8 +958,11 @@ export default function App() {
             onApplyUpdate={appUpdate.applyUpdate}
             privacyPolicyUrl={appControl.privacyPolicyUrl}
             supportLink={appControl.supportLink}
-            appVersionLabel={`${appControl.latestVersionName || '1.0.0'} (v${APP_VERSION_CODE})`}
+            appVersionLabel={`${appControl.latestVersionName || '1.2.0'} (v${APP_VERSION_CODE})`}
             coinBalance={rewardState.coins}
+            totalAdsWatched={rewardState.totalAdsWatched}
+            totalAdCoinsEarned={rewardState.totalAdCoinsEarned}
+            coinHistory={rewardState.coinHistory}
             dailyLoginCoins={dailyLoginCoins}
             canClaimDaily={dailyReady}
             dailyHoursLeft={dailyHoursLeft}
@@ -934,11 +997,8 @@ export default function App() {
             adsRemainingToday={adsRemainingToday}
             adCooldownSeconds={adCooldownSeconds}
             onWatchAd={handleOpenRegularAd}
+            onOpenCoinWallet={openCoinWallet}
           />
-        )}
-
-        {!booting && !bootError && !showAdmin && (
-          <AdBanner adSettings={adSettings} />
         )}
       </main>
 
