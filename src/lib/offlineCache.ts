@@ -1,7 +1,12 @@
 import type {
+  AdSettings,
+  AppControlSettings,
+  BankDetails,
   GuestAccountSummary,
+  OfferItem,
   OrderRecord,
   PaymentRequestRecord,
+  PaymentRules,
   PaymentSettings,
   ReferralSettings,
   ReferralSummaryResponse,
@@ -17,8 +22,13 @@ export interface OfflineSnapshot {
   updatedAt: string;
   services?: ServiceItem[];
   paymentSettings?: PaymentSettings;
+  bankDetails?: BankDetails;
+  offers?: OfferItem[];
   supportSettings?: SupportSettings;
   referralSettings?: ReferralSettings | null;
+  adSettings?: AdSettings;
+  paymentRules?: PaymentRules;
+  appControl?: AppControlSettings;
   guestSummary?: GuestAccountSummary | null;
   walletBalance?: number;
   orders?: OrderRecord[];
@@ -62,8 +72,13 @@ export function clearOfflineGuestSnapshot(): void {
       updatedAt: new Date().toISOString(),
       services: current.services,
       paymentSettings: current.paymentSettings,
+      bankDetails: current.bankDetails,
+      offers: current.offers,
       supportSettings: current.supportSettings,
       referralSettings: current.referralSettings,
+      adSettings: current.adSettings,
+      paymentRules: current.paymentRules,
+      appControl: current.appControl,
     };
     window.localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(next));
   } catch {

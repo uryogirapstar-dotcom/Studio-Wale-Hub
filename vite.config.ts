@@ -55,6 +55,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff,woff2}'],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [
@@ -68,6 +69,26 @@ export default defineConfig(() => {
           skipWaiting: true,
           clientsClaim: true,
           runtimeCaching: [
+            {
+              urlPattern: ({ url, request }) =>
+                request.mode === 'navigate' &&
+                (url.pathname === '/sw-admin' ||
+                  url.pathname.startsWith('/sw-admin/') ||
+                  url.pathname === '/admin' ||
+                  url.pathname.startsWith('/admin/')),
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'admin-shell-cache',
+                networkTimeoutSeconds: 4,
+                expiration: {
+                  maxEntries: 5,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
             {
               urlPattern: ({ url, request }) =>
                 request.method === 'GET' &&

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, CheckCircle2, Info, PlusCircle, RefreshCw } from 'lucide-react';
-import type { PlatformCategory, ServiceItem, ServiceQuality } from '../types';
+import { ArrowRight, CheckCircle2, Coins, Info, PlayCircle, PlusCircle, RefreshCw, Sparkles } from 'lucide-react';
+import type { OfferItem, PlatformCategory, ServiceItem, ServiceQuality } from '../types';
 import { formatINR } from '../lib/api';
+import { subscribeAppSettings } from '../lib/appSettings';
 import {
   HERO_BACKDROP_SRC,
   PLATFORM_META,
@@ -13,6 +14,7 @@ import {
 
 interface CreateOrderViewProps {
   services: ServiceItem[];
+  offers?: OfferItem[];
   walletBalance: number;
   guestId: string;
   displayName?: string;
@@ -25,12 +27,19 @@ interface CreateOrderViewProps {
   onOpenProfile: () => void;
   onRefresh: () => void;
   refreshing: boolean;
+  coinBalance?: number;
+  coinsPerAd?: number;
+  adsEnabled?: boolean;
+  adsRemainingToday?: number;
+  adCooldownSeconds?: number;
+  onWatchAd?: () => void;
 }
 
 const PLATFORMS: PlatformCategory[] = ['instagram', 'facebook', 'youtube'];
 
 export function CreateOrderView({
   services,
+  offers = [],
   walletBalance,
   guestId,
   displayName,
@@ -39,6 +48,12 @@ export function CreateOrderView({
   onOpenProfile,
   onRefresh,
   refreshing,
+  coinBalance = 0,
+  coinsPerAd = 15,
+  adsEnabled = true,
+  adsRemainingToday = 10,
+  adCooldownSeconds = 0,
+  onWatchAd,
 }: CreateOrderViewProps) {
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformCategory>('instagram');
   const [selectedQuality, setSelectedQuality] = useState<ServiceQuality>('normal');
@@ -47,6 +62,8 @@ export function CreateOrderView({
   const [quantityInput, setQuantityInput] = useState('1000');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [cloudServices, setCloudServices] = useState<ServiceItem[] | null>(null);
+  const [cloudOffers, setCloudOffers] = useState<OfferItem[] | null>(null);
   const [successOrder, setSuccessOrder] = useState<{
     id: string;
     serviceName: string;
@@ -56,9 +73,28 @@ export function CreateOrderView({
 
   const formRef = useRef<HTMLDivElement | null>(null);
 
+  // Direct live Firestore sync from app_settings/main for offers and service rates
+  useEffect(() => {
+    const unsubscribe = subscribeAppSettings((cloud) => {
+      if (!cloud) return;
+      if (cloud.serviceRates.length > 0) {
+        setCloudServices(cloud.serviceRates);
+      }
+      setCloudOffers(cloud.offers);
+    });
+    return unsubscribe;
+  }, []);
+
+  const effectiveServices =
+    cloudServices && cloudServices.length > 0 ? cloudServices : services;
+  const activeOffers = useMemo(
+    () => (cloudOffers ?? offers).filter((o) => o.active),
+    [cloudOffers, offers],
+  );
+
   const allPlatformServices = useMemo(
-    () => services.filter((s) => s.platform === selectedPlatform && s.active),
-    [services, selectedPlatform],
+    () => effectiveServices.filter((s) => s.platform === selectedPlatform && s.active),
+    [effectiveServices, selectedPlatform],
   );
 
   const platformServices = useMemo(
@@ -162,6 +198,52 @@ export function CreateOrderView({
 
   return (
     <div className="space-y-6">
+      {/* Top Earn Coins Banner */}
+      {onWatchAd && (
+        <section
+          aria-label="Earn free coins"
+          className="rounded-3xl border border-amber-400/45 bg-gradient-to-r from-[#1f1640] via-[#17183c] to-[#2b1a3d] p-4 sm:p-5 shadow-[0_18px_42px_-20px_rgba(234,179,8,0.35)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="h-12 w-12 rounded-2xl bg-amber-500/20 border border-amber-400/45 flex items-center justify-center text-amber-300 shrink-0">
+              <Coins className="w-6 h-6" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                Your Coin Balance
+              </p>
+              <p className="font-display text-2xl sm:text-3xl font-bold text-amber-300 tabular-nums leading-tight">
+                {coinBalance.toLocaleString('en-IN')} Coins
+              </p>
+              <p className="text-xs text-slate-300/85 mt-0.5">
+                {!adsEnabled
+                  ? 'Ads paused by admin right now.'
+                  : adsRemainingToday <= 0
+                    ? 'Daily ad limit reached. Come back tomorrow!'
+                    : `${adsRemainingToday} rewarded ads left today · +${coinsPerAd} coins each`}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onWatchAd}
+            disabled={!adsEnabled || adsRemainingToday <= 0 || adCooldownSeconds > 0}
+            className="gold-button min-h-[48px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
+          >
+            <PlayCircle className="w-4 h-4 shrink-0" />
+            <span>
+              {adCooldownSeconds > 0
+                ? `Wait ${adCooldownSeconds}s...`
+                : !adsEnabled
+                  ? 'Ads Paused'
+                  : adsRemainingToday <= 0
+                    ? 'Limit Reached'
+                    : `Watch Ad & Earn Free Coins`}
+            </span>
+          </button>
+        </section>
+      )}
+
       {/* Hero Banner */}
       <section className="relative overflow-hidden rounded-3xl border border-violet-300/20 shadow-[0_24px_56px_-22px_rgba(3,5,18,0.92)]">
         <img
@@ -220,12 +302,43 @@ export function CreateOrderView({
         </div>
       </section>
 
+      {/* Live Offers Banner (managed permanently in Admin Panel -> Firestore app_settings/main) */}
+      {activeOffers.length > 0 && (
+        <section aria-label="Special offers" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {activeOffers.map((offer) => (
+            <div
+              key={offer.id}
+              className="rounded-2xl border border-amber-400/35 bg-gradient-to-r from-amber-500/12 via-purple-600/14 to-[#121636]/90 p-4 flex items-start gap-3"
+            >
+              <span className="h-9 w-9 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4" />
+              </span>
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="font-display font-semibold text-sm text-white">
+                    {offer.title}
+                  </p>
+                  {offer.badge && (
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-amber-300">
+                      · {offer.badge}
+                    </span>
+                  )}
+                </div>
+                {offer.description && (
+                  <p className="text-xs text-slate-300 leading-relaxed">{offer.description}</p>
+                )}
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+
       {/* Platform Category Selector */}
       <section aria-label="Service categories" className="grid grid-cols-3 gap-3 sm:gap-4">
         {PLATFORMS.map((platform) => {
           const meta = PLATFORM_META[platform];
           const isActive = selectedPlatform === platform;
-          const count = services.filter((s) => s.platform === platform && s.active).length;
+          const count = effectiveServices.filter((s) => s.platform === platform && s.active).length;
 
           return (
             <button

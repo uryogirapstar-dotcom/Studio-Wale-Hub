@@ -75,6 +75,68 @@ export interface PaymentSettings {
   updatedAt: string;
 }
 
+export interface BankDetails {
+  accountHolderName: string;
+  bankName: string;
+  accountNumber: string;
+  ifscCode: string;
+  branchName: string;
+}
+
+export interface OfferItem {
+  id: string;
+  title: string;
+  description: string;
+  badge: string;
+  active: boolean;
+}
+
+export type AdProvider = 'admob' | 'startio' | 'adsterra';
+
+export interface AdSettings {
+  enabled: boolean;
+  provider: AdProvider;
+  appId: string;
+  bannerUnitId: string;
+  interstitialUnitId: string;
+  rewardedUnitId: string;
+  adsterraScriptUrl: string;
+}
+
+export interface PaymentRules {
+  minWithdrawal: number;
+  rewardCoinsPerAd: number;
+  dailyLoginCoins?: number;
+  dailyAdLimit?: number;
+  milestoneBonusCoins?: number;
+}
+
+export interface AppControlSettings {
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  forceUpdateEnabled: boolean;
+  minVersionCode: number;
+  latestVersionName: string;
+  updateUrl: string;
+  privacyPolicyUrl: string;
+  supportLink: string;
+}
+
+export interface AppSettingsDoc {
+  upiId: string;
+  accountLabel: string;
+  qrImageUrl: string;
+  instructions: string;
+  bankDetails: BankDetails;
+  offers: OfferItem[];
+  serviceRates: ServiceItem[];
+  adSettings?: AdSettings;
+  paymentRules?: PaymentRules;
+  appControl?: AppControlSettings;
+  updatedAt?: unknown;
+  updatedBy?: string;
+}
+
 export interface GuestAccountSummary {
   guestId: string;
   walletBalance: number;

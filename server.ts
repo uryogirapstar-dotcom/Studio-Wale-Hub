@@ -176,6 +176,7 @@ interface StoredPaymentSettings {
   qrFileName: string | null;
   qrMimeType: string | null;
   qrVersion: number;
+  qrImageUrl?: string;
   upiId: string;
   accountLabel: string;
   instructions: string;
@@ -528,139 +529,45 @@ function loadDb(): DatabaseSchema {
     saveDb(initial);
     return initial;
   }
+
   const raw = fs.readFileSync(DB_FILE, 'utf8');
   const parsed = JSON.parse(raw) as Partial<DatabaseSchema>;
   const fallback = createInitialDb();
   const guests = Array.isArray(parsed.guests) ? parsed.guests : [];
-  // Ensure any pre-existing guest records receive a unique referral code
+  let changed = false;
+
+  // Preserve all existing records untouched; only assign a missing referral code if empty
   for (const g of guests) {
     if (!g.referralCode) {
       g.referralCode = `REF-${randomCodeChars(6)}`;
+      changed = true;
     }
     if (g.referredByGuestId === undefined) {
       g.referredByGuestId = null;
-    }
-  }
-  const prevVersion = typeof parsed.version === 'number' ? parsed.version : 1;
-  const rawServices: ServiceItem[] = Array.isArray(parsed.services) ? [...parsed.services] : [...fallback.services];
-  const rawOrders: OrderRecord[] = Array.isArray(parsed.orders) ? [...parsed.orders] : [];
-  let migrated = false;
-
-  const fallbackById = new Map(fallback.services.map((s) => [s.id, s]));
-  const services: ServiceItem[] = [];
-
-  // Old v2/v3 default middle rates — used only to detect unedited normal entries during v3 -> v4 upgrade
-  const oldV2DefaultRates: Record<string, number> = {
-    'srv-ig-followers': 180,
-    'srv-ig-likes': 55,
-    'srv-ig-views': 25,
-    'srv-fb-page-likes': 220,
-    'srv-fb-post-likes': 95,
-    'srv-fb-video-views': 45,
-    'srv-yt-subscribers': 950,
-    'srv-yt-views': 140,
-    'srv-yt-likes': 165,
-  };
-
-  // Upgrade v3 auto-seeded '-lower' -> '-premium', refresh '-best', and align unedited normal tiers
-  for (const s of rawServices) {
-    if (prevVersion < 4 && s.id.endsWith('-lower')) {
-      const premiumId = s.id.replace(/-lower$/, '-premium');
-      const premiumDef = fallbackById.get(premiumId);
-      if (premiumDef) {
-        services.push({
-          ...premiumDef,
-          active: s.active,
-        });
-        migrated = true;
-        continue;
-      }
-    }
-
-    if (prevVersion < 4 && s.id.endsWith('-best')) {
-      const bestDef = fallbackById.get(s.id);
-      if (bestDef) {
-        services.push({
-          ...bestDef,
-          active: s.active,
-        });
-        migrated = true;
-        continue;
-      }
-    }
-
-    if (
-      prevVersion < 4 &&
-      oldV2DefaultRates[s.id] !== undefined &&
-      s.ratePer1000 === oldV2DefaultRates[s.id]
-    ) {
-      const normalDef = fallbackById.get(s.id);
-      if (normalDef) {
-        services.push({
-          ...normalDef,
-          active: s.active,
-        });
-        migrated = true;
-        continue;
-      }
-    }
-
-    const nextQuality = s.quality as string | undefined;
-    if (nextQuality === 'lower') {
-      s.quality = 'premium';
-      migrated = true;
-    } else if (nextQuality !== 'normal' && nextQuality !== 'best' && nextQuality !== 'premium') {
-      s.quality = 'normal';
-      migrated = true;
-    }
-    services.push(s);
-  }
-
-  for (const o of rawOrders) {
-    if ((o.serviceQuality as string | undefined) === 'lower') {
-      o.serviceQuality = 'premium';
-      migrated = true;
+      changed = true;
     }
   }
 
-  // One-time v3 -> v4 upgrade: append any missing Normal/Best/Premium default services non-destructively
-  if (prevVersion < 4) {
-    const existingIds = new Set(services.map((s) => s.id));
-    for (const def of fallback.services) {
-      if (!existingIds.has(def.id)) {
-        services.push(def);
-        existingIds.add(def.id);
-      }
-    }
-    migrated = true;
-  }
+  // Never reset or overwrite existing services, paymentSettings, supportSettings, or admin on startup.
+  const services: ServiceItem[] = Array.isArray(parsed.services)
+    ? parsed.services
+    : fallback.services;
+  const rawOrders: OrderRecord[] = Array.isArray(parsed.orders) ? parsed.orders : [];
 
-  const paymentSettings = parsed.paymentSettings ?? fallback.paymentSettings;
-  if (!paymentSettings.upiId && envText('DEFAULT_UPI_ID', 100)) {
-    paymentSettings.upiId = envText('DEFAULT_UPI_ID', 100);
-    migrated = true;
-  }
-  if (
-    (!paymentSettings.accountLabel || paymentSettings.accountLabel === 'STUDIO WALE HUB') &&
-    envText('DEFAULT_ACCOUNT_LABEL', 80)
-  ) {
-    paymentSettings.accountLabel = envText('DEFAULT_ACCOUNT_LABEL', 80);
-    migrated = true;
-  }
+  const paymentSettings: StoredPaymentSettings =
+    parsed.paymentSettings && typeof parsed.paymentSettings === 'object'
+      ? parsed.paymentSettings
+      : fallback.paymentSettings;
 
-  const supportSettings = parsed.supportSettings ?? fallback.supportSettings;
-  if (!supportSettings.whatsappNumber && envText('DEFAULT_WHATSAPP', 40)) {
-    supportSettings.whatsappNumber = envText('DEFAULT_WHATSAPP', 40);
-    migrated = true;
-  }
-  if (!supportSettings.telegramHandle && envText('DEFAULT_TELEGRAM', 60)) {
-    supportSettings.telegramHandle = envText('DEFAULT_TELEGRAM', 60);
-    migrated = true;
-  }
-  if (!supportSettings.email && envText('DEFAULT_SUPPORT_EMAIL', 120)) {
-    supportSettings.email = envText('DEFAULT_SUPPORT_EMAIL', 120);
-    migrated = true;
-  }
+  const supportSettings: SupportSettings =
+    parsed.supportSettings && typeof parsed.supportSettings === 'object'
+      ? parsed.supportSettings
+      : fallback.supportSettings;
+
+  const referralSettings: ReferralSettings =
+    parsed.referralSettings && typeof parsed.referralSettings === 'object'
+      ? parsed.referralSettings
+      : fallback.referralSettings;
 
   const nowMs = Date.now();
   const validAdminSessions = Array.isArray(parsed.adminSessions)
@@ -675,15 +582,15 @@ function loadDb(): DatabaseSchema {
     : [];
 
   const loaded: DatabaseSchema = {
-    version: 4,
+    version: typeof parsed.version === 'number' ? parsed.version : 4,
     recoveryPepper:
       typeof parsed.recoveryPepper === 'string' && parsed.recoveryPepper.length >= 32
         ? parsed.recoveryPepper
         : fallback.recoveryPepper,
-    admin: parsed.admin ?? fallback.admin,
+    admin: parsed.admin && typeof parsed.admin === 'object' ? parsed.admin : fallback.admin,
     paymentSettings,
     supportSettings,
-    referralSettings: parsed.referralSettings ?? fallback.referralSettings,
+    referralSettings,
     services,
     guests,
     orders: rawOrders,
@@ -694,7 +601,7 @@ function loadDb(): DatabaseSchema {
     adminSessions: validAdminSessions,
   };
 
-  if (migrated) {
+  if (changed) {
     saveDb(loaded);
   }
   return loaded;
@@ -908,15 +815,21 @@ function requireGuest(req: Request, res: Response, next: NextFunction): void {
 }
 
 function publicPaymentSettings() {
-  const hasQr = Boolean(
+  const hasUploadedQr = Boolean(
     db.paymentSettings.qrFileName &&
       fs.existsSync(resolveQrPath(db.paymentSettings.qrFileName)),
   );
+  const externalQrUrl =
+    typeof db.paymentSettings.qrImageUrl === 'string' &&
+    db.paymentSettings.qrImageUrl.startsWith('https://')
+      ? db.paymentSettings.qrImageUrl
+      : null;
+  const resolvedQrUrl = hasUploadedQr
+    ? `/api/payment-qr/image?v=${db.paymentSettings.qrVersion}`
+    : externalQrUrl;
   return {
-    qrImageAvailable: hasQr,
-    qrImageUrl: hasQr
-      ? `/api/payment-qr/image?v=${db.paymentSettings.qrVersion}`
-      : null,
+    qrImageAvailable: Boolean(resolvedQrUrl),
+    qrImageUrl: resolvedQrUrl,
     upiId: db.paymentSettings.upiId,
     accountLabel: db.paymentSettings.accountLabel,
     instructions: db.paymentSettings.instructions,
@@ -1545,8 +1458,11 @@ app.post('/api/admin/setup', (req, res) => {
   }
 
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  if (password.length < 8 || password.length > 128) {
-    res.status(400).json({ error: 'Choose an admin password between 8 and 128 characters.' });
+  const hasStrongMix = /[A-Z]/.test(password) && /[a-z]/.test(password) && /[0-9]/.test(password);
+  if (password.length < 10 || password.length > 128 || !hasStrongMix) {
+    res.status(400).json({
+      error: 'Choose a strong password (min 10 chars with uppercase, lowercase, and a number).',
+    });
     return;
   }
 
@@ -1618,6 +1534,81 @@ app.post('/api/admin/change-password', requireAdmin, (req, res) => {
   db.admin.updatedAt = nowIso();
   saveDb(db);
   res.json({ ok: true });
+});
+
+// Secure Forgot Password reset: verifies owner Google Firebase ID token server-side
+app.post('/api/admin/reset-password', async (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`admin-reset:${ip}`)) {
+    res.status(429).json({ error: 'Too many reset attempts. Please wait a few minutes.' });
+    return;
+  }
+  if (getEnvAdminPassword().length > 0) {
+    res.status(409).json({ error: 'Password is managed by the server ADMIN_PASSWORD environment variable.' });
+    return;
+  }
+
+  const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!idToken) {
+    res.status(400).json({ error: 'Google owner verification token is required.' });
+    return;
+  }
+  const hasStrongMix = /[A-Z]/.test(newPassword) && /[a-z]/.test(newPassword) && /[0-9]/.test(newPassword);
+  if (newPassword.length < 10 || newPassword.length > 128 || !hasStrongMix) {
+    res.status(400).json({
+      error: 'Choose a strong password (min 10 chars with uppercase, lowercase, and a number).',
+    });
+    return;
+  }
+
+  try {
+    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    const configRaw = fs.readFileSync(configPath, 'utf8');
+    const firebaseCfg = JSON.parse(configRaw) as { apiKey?: string };
+    if (!firebaseCfg.apiKey) {
+      res.status(500).json({ error: 'Firebase configuration is unavailable on the server.' });
+      return;
+    }
+
+    const verifyRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseCfg.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      },
+    );
+    if (!verifyRes.ok) {
+      res.status(401).json({ error: 'Could not verify your Google account. Please sign in again.' });
+      return;
+    }
+
+    const verifyData = (await verifyRes.json()) as {
+      users?: Array<{ email?: string; emailVerified?: boolean }>;
+    };
+    const account = verifyData.users?.[0];
+    const ownerEmail = (process.env.ADMIN_OWNER_EMAIL || 'uryogirapstar@gmail.com').toLowerCase();
+    if (!account || !account.emailVerified || (account.email || '').toLowerCase() !== ownerEmail) {
+      res.status(403).json({ error: `Only the verified owner account (${ownerEmail}) can reset the password.` });
+      return;
+    }
+
+    db.admin.passwordHash = hashSecretScrypt(newPassword);
+    db.admin.updatedAt = nowIso();
+    saveDb(db);
+
+    // Revoke previous sessions and issue a fresh one
+    adminSessions.clear();
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = Date.now() + SESSION_TTL_MS;
+    adminSessions.set(hashSessionToken(token), expiresAt);
+    persistAdminSessions();
+
+    res.json({ token, expiresAt });
+  } catch {
+    res.status(500).json({ error: 'Unable to reset password right now. Please try again.' });
+  }
 });
 
 // ========================
@@ -1809,6 +1800,16 @@ app.put('/api/admin/payment-settings', requireAdmin, (req, res) => {
     db.paymentSettings.qrVersion += 1;
   }
 
+  const externalQrUrl =
+    typeof req.body?.qrImageUrl === 'string' ? req.body.qrImageUrl.trim().slice(0, 2000) : undefined;
+  if (externalQrUrl !== undefined) {
+    if (externalQrUrl && !externalQrUrl.startsWith('https://') && !externalQrUrl.startsWith('/api/')) {
+      res.status(400).json({ error: 'QR Code URL must start with https://' });
+      return;
+    }
+    db.paymentSettings.qrImageUrl = externalQrUrl.startsWith('https://') ? externalQrUrl : '';
+  }
+
   db.paymentSettings.upiId = upiId;
   db.paymentSettings.accountLabel = accountLabel;
   db.paymentSettings.instructions = instructions;
@@ -1816,6 +1817,74 @@ app.put('/api/admin/payment-settings', requireAdmin, (req, res) => {
   saveDb(db);
 
   res.json({ paymentSettings: publicPaymentSettings() });
+});
+
+// Sync live Firestore service rates into server.ts so server-calculated order totals always match
+app.post('/api/admin/services/sync', requireAdmin, (req, res) => {
+  const incomingServices = req.body?.services;
+  if (!Array.isArray(incomingServices) || incomingServices.length > 100) {
+    res.status(400).json({ error: 'Provide up to 100 valid services to sync.' });
+    return;
+  }
+
+  const ts = nowIso();
+  const sanitized: ServiceItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const raw of incomingServices) {
+    if (!raw || typeof raw !== 'object') continue;
+    const id = sanitizeText(raw.id, 80);
+    const platform = raw.platform;
+    const quality = isServiceQuality(raw.quality) ? raw.quality : 'normal';
+    const name = sanitizeText(raw.name, 100);
+    const description = sanitizeText(raw.description, 300);
+    const deliveryNote = sanitizeText(raw.deliveryNote, 160) || 'Manual queue · Admin processed';
+    const ratePer1000 = roundMoney(Number(raw.ratePer1000));
+    const minQuantity = Math.round(Number(raw.minQuantity));
+    const maxQuantity = Math.round(Number(raw.maxQuantity));
+    const active = Boolean(raw.active);
+
+    if (
+      !id ||
+      !/^[a-zA-Z0-9_-]+$/.test(id) ||
+      seenIds.has(id) ||
+      !isPlatform(platform) ||
+      name.length < 1 ||
+      !Number.isFinite(ratePer1000) ||
+      ratePer1000 <= 0 ||
+      ratePer1000 > 100000 ||
+      !Number.isInteger(minQuantity) ||
+      !Number.isInteger(maxQuantity) ||
+      minQuantity < 1 ||
+      maxQuantity < minQuantity ||
+      maxQuantity > 10000000
+    ) {
+      res.status(400).json({ error: `Invalid service entry during sync: ${name || id || 'unknown'}` });
+      return;
+    }
+
+    seenIds.add(id);
+    sanitized.push({
+      id,
+      platform,
+      quality,
+      name,
+      description,
+      ratePer1000,
+      minQuantity,
+      maxQuantity,
+      active,
+      deliveryNote,
+      createdAt: sanitizeText(raw.createdAt, 40) || ts,
+      updatedAt: sanitizeText(raw.updatedAt, 40) || ts,
+    });
+  }
+
+  if (sanitized.length > 0) {
+    db.services = sanitized;
+    saveDb(db);
+  }
+  res.json({ ok: true, count: db.services.length, services: db.services });
 });
 
 // Create service
@@ -2275,6 +2344,18 @@ async function startServer(): Promise<void> {
         .replace(/href="\/pwa-512x512\.png"/g, 'href="/admin-pwa-512x512.png"')
         .replace(/<title>[^<]*<\/title>/i, '<title>SW Admin</title>')
         .replace(
+          /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
+          '<meta name="description" content="SW Admin Control Panel" />',
+        )
+        .replace(
+          /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+          '<meta property="og:title" content="SW Admin" />',
+        )
+        .replace(
+          /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+          '<meta property="og:description" content="SW Admin Control Panel" />',
+        )
+        .replace(
           /<meta\s+name="theme-color"\s+content="[^"]*"\s*\/?>/i,
           '<meta name="theme-color" content="#030617" />',
         )
@@ -2314,6 +2395,18 @@ async function startServer(): Promise<void> {
         .replace(/href="\/pwa-192x192\.png"/g, 'href="/admin-pwa-192x192.png"')
         .replace(/href="\/pwa-512x512\.png"/g, 'href="/admin-pwa-512x512.png"')
         .replace(/<title>[^<]*<\/title>/i, '<title>SW Admin</title>')
+        .replace(
+          /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
+          '<meta name="description" content="SW Admin Control Panel" />',
+        )
+        .replace(
+          /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+          '<meta property="og:title" content="SW Admin" />',
+        )
+        .replace(
+          /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+          '<meta property="og:description" content="SW Admin Control Panel" />',
+        )
         .replace(
           /<meta\s+name="theme-color"\s+content="[^"]*"\s*\/?>/i,
           '<meta name="theme-color" content="#030617" />',

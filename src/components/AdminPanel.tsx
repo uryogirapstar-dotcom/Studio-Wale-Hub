@@ -1,27 +1,39 @@
 import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   ArrowLeft,
+  Building2,
   CheckCircle2,
+  Cloud,
   CreditCard,
   Gift,
   Headphones,
   LogOut,
+  Megaphone,
   Plus,
   QrCode,
   RefreshCw,
   RotateCcw,
   Save,
   ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
   Trash2,
   Upload,
   Users,
   XCircle,
 } from 'lucide-react';
 import type {
+  AdProvider,
+  AdSettings,
   AdminOverviewResponse,
   AdminStatusResponse,
+  AppControlSettings,
+  BankDetails,
+  OfferItem,
   OrderRecord,
   OrderStatus,
+  PaymentRules,
   PlatformCategory,
   ServiceItem,
   ServiceQuality,
@@ -41,14 +53,32 @@ import {
   logoutAdmin,
   refundAdminOrder,
   rejectAdminPayment,
+  resetAdminPasswordWithGoogle,
   saveAdminPaymentSettings,
   saveAdminReferralSettings,
   saveAdminSupportSettings,
   setupAdminPassword,
+  syncAdminServicesFromCloud,
   updateAdminOrder,
   updateAdminService,
   updateAdminTicket,
 } from '../lib/api';
+import {
+  APP_VERSION_CODE,
+  DEFAULT_AD_SETTINGS,
+  DEFAULT_APP_CONTROL,
+  DEFAULT_PAYMENT_RULES,
+  EMPTY_BANK_DETAILS,
+  fetchAppSettingsOnce,
+  saveAppSettingsToFirestore,
+} from '../lib/appSettings';
+import {
+  ADMIN_OWNER_EMAIL,
+  auth,
+  isVerifiedOwner,
+  signInAdminWithGoogle,
+  signOutFirebase,
+} from '../lib/firebase';
 import {
   PLATFORM_META,
   PlatformGlyph,
@@ -64,9 +94,24 @@ interface AdminPanelProps {
   onBack: () => void;
   onPublicDataChanged: () => void;
   standalone?: boolean;
+  updateAvailable?: boolean;
+  checkingUpdate?: boolean;
+  updateMessage?: string | null;
+  onCheckUpdate?: () => void;
+  onApplyUpdate?: () => void;
 }
 
-type AdminSection = 'payments' | 'orders' | 'services' | 'qr' | 'support' | 'referrals' | 'wallets';
+type AdminSection =
+  | 'payments'
+  | 'orders'
+  | 'services'
+  | 'qr'
+  | 'offers'
+  | 'ads'
+  | 'control'
+  | 'support'
+  | 'referrals'
+  | 'wallets';
 
 const ADMIN_SECTION_KEY = 'swh_admin_section_v1';
 const VALID_ADMIN_SECTIONS: AdminSection[] = [
@@ -74,6 +119,9 @@ const VALID_ADMIN_SECTIONS: AdminSection[] = [
   'orders',
   'services',
   'qr',
+  'offers',
+  'ads',
+  'control',
   'support',
   'referrals',
   'wallets',
@@ -95,6 +143,11 @@ export function AdminPanel({
   onBack,
   onPublicDataChanged,
   standalone = false,
+  updateAvailable = false,
+  checkingUpdate = false,
+  updateMessage = null,
+  onCheckUpdate,
+  onApplyUpdate,
 }: AdminPanelProps) {
   const [status, setStatus] = useState<AdminStatusResponse | null>(null);
   const [checking, setChecking] = useState(true);
@@ -102,6 +155,13 @@ export function AdminPanel({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
+
+  // Forgot Password recovery (verified via Owner Google Account)
+  const [forgotMode, setForgotMode] = useState(false);
+  const [resetNewPass, setResetNewPass] = useState('');
+  const [resetConfirmPass, setResetConfirmPass] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetMessage, setResetMessage] = useState<string | null>(null);
 
   const [section, setSectionState] = useState<AdminSection>(() => loadSavedAdminSection());
   const setSection = useCallback((next: AdminSection) => {
@@ -116,12 +176,37 @@ export function AdminPanel({
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Payment Settings form
+  // Payment Settings & Bank Details (persisted permanently in Firestore app_settings/main)
   const [upiId, setUpiId] = useState('');
   const [accountLabel, setAccountLabel] = useState('STUDIO WALE HUB');
   const [instructions, setInstructions] = useState('');
+  const [qrImageUrl, setQrImageUrl] = useState('');
+  const [bankDetails, setBankDetails] = useState<BankDetails>(EMPTY_BANK_DETAILS);
   const [pendingQrDataUrl, setPendingQrDataUrl] = useState<string | null>(null);
   const [savingQr, setSavingQr] = useState(false);
+
+  // Firebase Auth Owner session (required for permanent Firestore writes)
+  const [cloudUser, setCloudUser] = useState<User | null>(() => auth.currentUser);
+  const [cloudAuthBusy, setCloudAuthBusy] = useState(false);
+  const [cloudLoaded, setCloudLoaded] = useState(false);
+  const [cloudServices, setCloudServices] = useState<ServiceItem[]>([]);
+  const [syncingCloud, setSyncingCloud] = useState(false);
+
+  // Promotional Offers (persisted permanently in Firestore app_settings/main)
+  const [offers, setOffers] = useState<OfferItem[]>([]);
+  const [editingOfferId, setEditingOfferId] = useState<string | null>(null);
+  const [offerTitle, setOfferTitle] = useState('');
+  const [offerDesc, setOfferDesc] = useState('');
+  const [offerBadge, setOfferBadge] = useState('');
+  const [offerActive, setOfferActive] = useState(true);
+  const [savingOffer, setSavingOffer] = useState(false);
+
+  // Dynamic Ad Settings, Payment Rules & App Control (persisted permanently in Firestore app_settings/main)
+  const [adSettings, setAdSettings] = useState<AdSettings>(DEFAULT_AD_SETTINGS);
+  const [savingAds, setSavingAds] = useState(false);
+  const [paymentRules, setPaymentRules] = useState<PaymentRules>(DEFAULT_PAYMENT_RULES);
+  const [appControl, setAppControl] = useState<AppControlSettings>(DEFAULT_APP_CONTROL);
+  const [savingControl, setSavingControl] = useState(false);
 
   // Service Form
   const [editingServiceId, setEditingServiceId] = useState<string | null>(null);
@@ -166,6 +251,15 @@ export function AdminPanel({
   const [refMinDeposit, setRefMinDeposit] = useState('50');
   const [savingRef, setSavingRef] = useState(false);
 
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setCloudUser(user);
+    });
+    return unsubscribe;
+  }, []);
+
+  const cloudIsOwner = isVerifiedOwner(cloudUser);
+
   const loadStatus = useCallback(async () => {
     setChecking(true);
     try {
@@ -185,11 +279,42 @@ export function AdminPanel({
     if (!token) return;
     setLoadingOverview(true);
     try {
-      const data = await fetchAdminOverview(token);
+      const [data, cloud] = await Promise.all([
+        fetchAdminOverview(token),
+        fetchAppSettingsOnce().catch(() => null),
+      ]);
       setOverview(data);
-      setUpiId(data.paymentSettings.upiId);
-      setAccountLabel(data.paymentSettings.accountLabel);
-      setInstructions(data.paymentSettings.instructions);
+
+      // Prefer permanent Firestore app_settings/main values over ephemeral server defaults
+      if (cloud) {
+        setCloudLoaded(true);
+        setUpiId(cloud.upiId);
+        setAccountLabel(cloud.accountLabel || 'STUDIO WALE HUB');
+        setInstructions(cloud.instructions);
+        setQrImageUrl(cloud.qrImageUrl || '');
+        setBankDetails(cloud.bankDetails);
+        setOffers(cloud.offers);
+        setAdSettings(cloud.adSettings ?? DEFAULT_AD_SETTINGS);
+        setPaymentRules(cloud.paymentRules ?? DEFAULT_PAYMENT_RULES);
+        setAppControl(cloud.appControl ?? DEFAULT_APP_CONTROL);
+        setCloudServices(cloud.serviceRates.length > 0 ? cloud.serviceRates : data.services);
+        // Quietly keep server.ts order pricing synced with Firestore rates after restarts
+        if (cloud.serviceRates.length > 0) {
+          syncAdminServicesFromCloud(token, cloud.serviceRates).catch(() => undefined);
+        }
+      } else {
+        setCloudLoaded(false);
+        setUpiId(data.paymentSettings.upiId);
+        setAccountLabel(data.paymentSettings.accountLabel);
+        setInstructions(data.paymentSettings.instructions);
+        setQrImageUrl(
+          data.paymentSettings.qrImageUrl?.startsWith('https://')
+            ? data.paymentSettings.qrImageUrl
+            : '',
+        );
+        setCloudServices(data.services);
+      }
+
       setSupWhatsapp(data.supportSettings.whatsappNumber);
       setSupTelegram(data.supportSettings.telegramHandle);
       setSupEmail(data.supportSettings.email);
@@ -221,11 +346,87 @@ export function AdminPanel({
     }
   }, [token, status?.authenticated, loadOverview]);
 
+  async function handleConnectCloudOwner() {
+    setCloudAuthBusy(true);
+    setBanner(null);
+    try {
+      const user = await signInAdminWithGoogle();
+      if (!isVerifiedOwner(user)) {
+        await signOutFirebase();
+        setBanner({
+          type: 'err',
+          text: `Only the verified owner account (${ADMIN_OWNER_EMAIL}) can save changes to Firestore.`,
+        });
+        return;
+      }
+
+      const existing = await fetchAppSettingsOnce().catch(() => null);
+      if (existing) {
+        setCloudLoaded(true);
+        setUpiId(existing.upiId);
+        setAccountLabel(existing.accountLabel || 'STUDIO WALE HUB');
+        setInstructions(existing.instructions);
+        setQrImageUrl(existing.qrImageUrl || '');
+        setBankDetails(existing.bankDetails);
+        setOffers(existing.offers);
+        setAdSettings(existing.adSettings ?? DEFAULT_AD_SETTINGS);
+        setPaymentRules(existing.paymentRules ?? DEFAULT_PAYMENT_RULES);
+        setAppControl(existing.appControl ?? DEFAULT_APP_CONTROL);
+        if (existing.serviceRates.length > 0) {
+          setCloudServices(existing.serviceRates);
+          if (token) {
+            syncAdminServicesFromCloud(token, existing.serviceRates).catch(() => undefined);
+          }
+        }
+        setBanner({
+          type: 'ok',
+          text: `Connected as ${user.email}. Loaded existing data from app_settings/main.`,
+        });
+        return;
+      }
+
+      if (overview) {
+        const targetServices = cloudServices.length > 0 ? cloudServices : overview.services;
+        await saveAppSettingsToFirestore({
+          upiId: upiId.trim(),
+          accountLabel: accountLabel.trim() || 'STUDIO WALE HUB',
+          qrImageUrl: qrImageUrl.trim(),
+          instructions: instructions.trim(),
+          bankDetails,
+          offers,
+          serviceRates: targetServices,
+          adSettings,
+          paymentRules,
+          appControl,
+        });
+        setCloudLoaded(true);
+        onPublicDataChanged();
+        setBanner({
+          type: 'ok',
+          text: `Connected as ${user.email} and saved ${targetServices.length} services & settings into app_settings/main.`,
+        });
+      } else {
+        setBanner({
+          type: 'ok',
+          text: `Connected to Firestore permanently as ${user.email}.`,
+        });
+      }
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Google Sign-In failed.',
+      });
+    } finally {
+      setCloudAuthBusy(false);
+    }
+  }
+
   async function handleSetupSubmit(e: React.FormEvent) {
     e.preventDefault();
     setAuthError(null);
-    if (password.length < 8) {
-      setAuthError('Choose a password with at least 8 characters.');
+    const hasMix = /[A-Z]/.test(password) && /[a-z]/.test(password) && /[0-9]/.test(password);
+    if (password.length < 10 || !hasMix) {
+      setAuthError('Use at least 10 characters with uppercase, lowercase, and a number.');
       return;
     }
     if (password !== confirmPassword) {
@@ -264,6 +465,7 @@ export function AdminPanel({
 
   async function handleLogout() {
     await logoutAdmin(token);
+    await signOutFirebase().catch(() => undefined);
     onTokenChange(null);
     setOverview(null);
     setStatus((prev) => (prev ? { ...prev, authenticated: false } : null));
@@ -289,27 +491,254 @@ export function AdminPanel({
     reader.readAsDataURL(file);
   }
 
+  const persistCloudSnapshot = useCallback(
+    async (overrides?: {
+      upiId?: string;
+      accountLabel?: string;
+      qrImageUrl?: string;
+      instructions?: string;
+      bankDetails?: BankDetails;
+      offers?: OfferItem[];
+      serviceRates?: ServiceItem[];
+      adSettings?: AdSettings;
+      paymentRules?: PaymentRules;
+      appControl?: AppControlSettings;
+    }) => {
+      const activeServices = overrides?.serviceRates ?? (cloudServices.length > 0 ? cloudServices : overview?.services ?? []);
+      return saveAppSettingsToFirestore({
+        upiId: overrides?.upiId ?? upiId,
+        accountLabel: overrides?.accountLabel ?? accountLabel,
+        qrImageUrl: overrides?.qrImageUrl ?? qrImageUrl,
+        instructions: overrides?.instructions ?? instructions,
+        bankDetails: overrides?.bankDetails ?? bankDetails,
+        offers: overrides?.offers ?? offers,
+        serviceRates: activeServices,
+        adSettings: overrides?.adSettings ?? adSettings,
+        paymentRules: overrides?.paymentRules ?? paymentRules,
+        appControl: overrides?.appControl ?? appControl,
+      });
+    },
+    [
+      upiId,
+      accountLabel,
+      qrImageUrl,
+      instructions,
+      bankDetails,
+      offers,
+      cloudServices,
+      overview?.services,
+      adSettings,
+      paymentRules,
+      appControl,
+    ],
+  );
+
   async function handleSavePaymentSettings(e: React.FormEvent, removeQr = false) {
     e.preventDefault();
     if (!token) return;
     setSavingQr(true);
     setBanner(null);
     try {
-      await saveAdminPaymentSettings(token, {
+      const serverRes = await saveAdminPaymentSettings(token, {
         upiId,
         accountLabel,
         instructions,
+        qrImageUrl: removeQr ? '' : qrImageUrl.trim(),
         qrDataUrl: pendingQrDataUrl || undefined,
         removeQr,
       });
       setPendingQrDataUrl(null);
+      const nextQrUrl = removeQr
+        ? ''
+        : qrImageUrl.trim() ||
+          (serverRes.paymentSettings.qrImageUrl?.startsWith('https://')
+            ? serverRes.paymentSettings.qrImageUrl
+            : '');
+      if (removeQr) setQrImageUrl('');
+
+      if (cloudIsOwner) {
+        await persistCloudSnapshot({
+          upiId: upiId.trim(),
+          accountLabel: accountLabel.trim() || 'STUDIO WALE HUB',
+          instructions: instructions.trim(),
+          qrImageUrl: nextQrUrl,
+          bankDetails,
+          paymentRules,
+        });
+        setCloudLoaded(true);
+        setBanner({
+          type: 'ok',
+          text: removeQr
+            ? 'QR removed and saved permanently to Firestore.'
+            : 'UPI, QR URL, Bank Details & Payment Rules saved permanently to Firestore (app_settings/main).',
+        });
+      } else {
+        setBanner({
+          type: 'err',
+          text: 'Saved to server temporarily. Connect your Owner Google Account above to save permanently in Firestore!',
+        });
+      }
       await loadOverview();
       onPublicDataChanged();
-      setBanner({ type: 'ok', text: removeQr ? 'QR code removed.' : 'Payment QR settings saved.' });
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save QR settings.' });
     } finally {
       setSavingQr(false);
+    }
+  }
+
+  function startEditOffer(offer: OfferItem) {
+    setEditingOfferId(offer.id);
+    setOfferTitle(offer.title);
+    setOfferDesc(offer.description);
+    setOfferBadge(offer.badge);
+    setOfferActive(offer.active);
+  }
+
+  function resetOfferForm() {
+    setEditingOfferId(null);
+    setOfferTitle('');
+    setOfferDesc('');
+    setOfferBadge('');
+    setOfferActive(true);
+  }
+
+  async function handleSaveOffer(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cloudIsOwner) {
+      setBanner({
+        type: 'err',
+        text: 'Connect your Owner Google Account first to save Offers permanently in Firestore.',
+      });
+      return;
+    }
+    const title = offerTitle.trim();
+    if (!title) return;
+    setSavingOffer(true);
+    setBanner(null);
+    try {
+      const id = editingOfferId || `OFR-${Date.now().toString(36).toUpperCase()}`;
+      const nextItem: OfferItem = {
+        id,
+        title,
+        description: offerDesc.trim(),
+        badge: offerBadge.trim(),
+        active: offerActive,
+      };
+      const nextOffers = editingOfferId
+        ? offers.map((o) => (o.id === editingOfferId ? nextItem : o))
+        : [...offers, nextItem];
+      await persistCloudSnapshot({ offers: nextOffers });
+      setOffers(nextOffers);
+      setCloudLoaded(true);
+      resetOfferForm();
+      setBanner({ type: 'ok', text: 'Offer saved permanently to Firestore (app_settings/main).' });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save offer.' });
+    } finally {
+      setSavingOffer(false);
+    }
+  }
+
+  async function handleDeleteOffer(id: string) {
+    if (!cloudIsOwner) {
+      setBanner({
+        type: 'err',
+        text: 'Connect your Owner Google Account first to update Offers in Firestore.',
+      });
+      return;
+    }
+    setBanner(null);
+    try {
+      const nextOffers = offers.filter((o) => o.id !== id);
+      await persistCloudSnapshot({ offers: nextOffers });
+      setOffers(nextOffers);
+      setBanner({ type: 'ok', text: 'Offer removed from Firestore.' });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
+    }
+  }
+
+  async function handleSaveAdSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cloudIsOwner) {
+      setBanner({
+        type: 'err',
+        text: 'Connect your Owner Google Account first to save Ad Settings permanently in Firestore.',
+      });
+      return;
+    }
+    setSavingAds(true);
+    setBanner(null);
+    try {
+      await persistCloudSnapshot({ adSettings, paymentRules });
+      setCloudLoaded(true);
+      setBanner({
+        type: 'ok',
+        text: 'Rewards & Ad Settings saved permanently to Firestore (app_settings/main).',
+      });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save Ad Settings.' });
+    } finally {
+      setSavingAds(false);
+    }
+  }
+
+  async function handleSaveAppControl(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cloudIsOwner) {
+      setBanner({
+        type: 'err',
+        text: 'Connect your Owner Google Account first to save App Control settings permanently in Firestore.',
+      });
+      return;
+    }
+    setSavingControl(true);
+    setBanner(null);
+    try {
+      await persistCloudSnapshot({ appControl });
+      setCloudLoaded(true);
+      setBanner({
+        type: 'ok',
+        text: 'App Control & Compliance settings saved permanently to Firestore (app_settings/main).',
+      });
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not save App Control settings.',
+      });
+    } finally {
+      setSavingControl(false);
+    }
+  }
+
+  async function handlePushAllToFirestore() {
+    if (!overview) return;
+    if (!cloudIsOwner) {
+      setBanner({
+        type: 'err',
+        text: 'Connect your Owner Google Account first to sync all settings to Firestore.',
+      });
+      return;
+    }
+    setSyncingCloud(true);
+    setBanner(null);
+    try {
+      const targetServices = cloudServices.length > 0 ? cloudServices : overview.services;
+      await persistCloudSnapshot({ serviceRates: targetServices });
+      if (token) {
+        await syncAdminServicesFromCloud(token, targetServices);
+      }
+      setCloudLoaded(true);
+      onPublicDataChanged();
+      setBanner({
+        type: 'ok',
+        text: 'All UPI, QR URL, Bank Details, Offers & Service Rates synced permanently with Firestore.',
+      });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Cloud sync failed.' });
+    } finally {
+      setSyncingCloud(false);
     }
   }
 
@@ -341,7 +770,7 @@ export function AdminPanel({
 
   async function handleServiceSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!token) return;
+    if (!token || !overview) return;
     setSavingService(true);
     setBanner(null);
     const payload = {
@@ -357,12 +786,44 @@ export function AdminPanel({
     };
 
     try {
+      const now = new Date().toISOString();
+      const baseList = cloudServices.length > 0 ? cloudServices : overview.services;
+      let nextServices: ServiceItem[];
+
       if (editingServiceId) {
-        await updateAdminService(token, editingServiceId, payload);
-        setBanner({ type: 'ok', text: 'Service updated.' });
+        const updatedItem: ServiceItem = {
+          ...(baseList.find((s) => s.id === editingServiceId) || {
+            id: editingServiceId,
+            createdAt: now,
+          }),
+          ...payload,
+          id: editingServiceId,
+          updatedAt: now,
+        };
+        nextServices = baseList.map((s) => (s.id === editingServiceId ? updatedItem : s));
+        await updateAdminService(token, editingServiceId, payload).catch(() =>
+          syncAdminServicesFromCloud(token, nextServices),
+        );
       } else {
-        await createAdminService(token, payload);
-        setBanner({ type: 'ok', text: 'New service added.' });
+        const res = await createAdminService(token, payload);
+        nextServices = [...baseList, res.service];
+      }
+
+      setCloudServices(nextServices);
+      if (cloudIsOwner) {
+        await persistCloudSnapshot({ serviceRates: nextServices });
+        setCloudLoaded(true);
+        setBanner({
+          type: 'ok',
+          text: editingServiceId
+            ? 'Service rate updated permanently in Firestore.'
+            : 'New service added permanently in Firestore.',
+        });
+      } else {
+        setBanner({
+          type: 'err',
+          text: 'Updated on server only. Connect your Owner Google Account above to save permanently in Firestore!',
+        });
       }
       resetServiceForm();
       await loadOverview();
@@ -375,13 +836,24 @@ export function AdminPanel({
   }
 
   async function handleDeleteService(id: string) {
-    if (!token) return;
+    if (!token || !overview) return;
     setBanner(null);
     try {
-      await deleteAdminService(token, id);
+      await deleteAdminService(token, id).catch(() => undefined);
+      const baseList = cloudServices.length > 0 ? cloudServices : overview.services;
+      const nextServices = baseList.filter((s) => s.id !== id);
+      setCloudServices(nextServices);
+      if (cloudIsOwner) {
+        await persistCloudSnapshot({ serviceRates: nextServices });
+        setBanner({ type: 'ok', text: 'Service deleted from server & Firestore.' });
+      } else {
+        setBanner({
+          type: 'err',
+          text: 'Deleted on server only. Connect Owner Google Account to update Firestore.',
+        });
+      }
       await loadOverview();
       onPublicDataChanged();
-      setBanner({ type: 'ok', text: 'Service deleted.' });
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
     }
@@ -536,6 +1008,71 @@ export function AdminPanel({
     }
   }
 
+  async function handleQuickToggleAds() {
+    const nextEnabled = !adSettings.enabled;
+    const nextAds = { ...adSettings, enabled: nextEnabled };
+    setAdSettings(nextAds);
+    if (!cloudIsOwner) {
+      setBanner({
+        type: 'err',
+        text: `Ads switched ${nextEnabled ? 'ON' : 'OFF'} locally. Tap "Sign In with Google" above to save permanently to Firestore!`,
+      });
+      return;
+    }
+    setSavingAds(true);
+    setBanner(null);
+    try {
+      await persistCloudSnapshot({ adSettings: nextAds, paymentRules });
+      setCloudLoaded(true);
+      setBanner({
+        type: 'ok',
+        text: nextEnabled
+          ? 'Ads turned ON permanently in Firestore — live on Customer App.'
+          : 'Ads turned OFF permanently in Firestore — paused on Customer App.',
+      });
+    } catch (err) {
+      setAdSettings(adSettings);
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not toggle ads.' });
+    } finally {
+      setSavingAds(false);
+    }
+  }
+
+  async function handleForgotPasswordReset(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    setResetMessage(null);
+    const hasMix = /[A-Z]/.test(resetNewPass) && /[a-z]/.test(resetNewPass) && /[0-9]/.test(resetNewPass);
+    if (resetNewPass.length < 10 || !hasMix) {
+      setAuthError('Use at least 10 characters with uppercase, lowercase, and a number.');
+      return;
+    }
+    if (resetNewPass !== resetConfirmPass) {
+      setAuthError('New passwords do not match.');
+      return;
+    }
+    setResetBusy(true);
+    try {
+      const user = await signInAdminWithGoogle();
+      if (!isVerifiedOwner(user)) {
+        await signOutFirebase();
+        setAuthError(`Only the verified owner account (${ADMIN_OWNER_EMAIL}) can reset this password.`);
+        return;
+      }
+      const idToken = await user.getIdToken(true);
+      const res = await resetAdminPasswordWithGoogle(idToken, resetNewPass);
+      setResetNewPass('');
+      setResetConfirmPass('');
+      setForgotMode(false);
+      onTokenChange(res.token);
+      setStatus((prev) => (prev ? { ...prev, configured: true, authenticated: true } : null));
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Password reset failed.');
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
   // Auth gate view
   if (checking) {
     return (
@@ -583,51 +1120,126 @@ export function AdminPanel({
             </div>
           )}
 
-          <form onSubmit={needsSetup ? handleSetupSubmit : handleLoginSubmit} className="space-y-4">
-            <div>
-              <label htmlFor="admin-password" className="block text-sm font-medium text-slate-200 mb-1.5">
-                {needsSetup ? 'New Admin Password (min 8 characters)' : 'Admin Password'}
-              </label>
-              <input
-                id="admin-password"
-                type="password"
-                required
-                autoComplete={needsSetup ? 'new-password' : 'current-password'}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
-              />
+          {resetMessage && (
+            <div role="status" className="rounded-2xl border border-emerald-400/35 bg-emerald-500/12 p-3 text-sm text-emerald-100">
+              {resetMessage}
             </div>
+          )}
 
-            {needsSetup && (
+          {forgotMode && !needsSetup ? (
+            <form onSubmit={handleForgotPasswordReset} className="space-y-4">
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Verify your owner Google account (<span className="text-amber-300 font-semibold">{ADMIN_OWNER_EMAIL}</span>) to securely set a new Admin password.
+              </p>
               <div>
-                <label htmlFor="admin-password-confirm" className="block text-sm font-medium text-slate-200 mb-1.5">
-                  Confirm Password
+                <label htmlFor="reset-new-password" className="block text-sm font-medium text-slate-200 mb-1.5">
+                  New Strong Password (10+ chars, A-Z, a-z, 0-9)
                 </label>
                 <input
-                  id="admin-password-confirm"
+                  id="reset-new-password"
                   type="password"
                   required
+                  minLength={10}
                   autoComplete="new-password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  value={resetNewPass}
+                  onChange={(e) => setResetNewPass(e.target.value)}
                   className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
                 />
               </div>
-            )}
+              <div>
+                <label htmlFor="reset-confirm-password" className="block text-sm font-medium text-slate-200 mb-1.5">
+                  Confirm New Password
+                </label>
+                <input
+                  id="reset-confirm-password"
+                  type="password"
+                  required
+                  autoComplete="new-password"
+                  value={resetConfirmPass}
+                  onChange={(e) => setResetConfirmPass(e.target.value)}
+                  className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={resetBusy}
+                className="gold-button w-full min-h-[50px] rounded-2xl text-sm font-bold transition disabled:opacity-50 cursor-pointer"
+              >
+                {resetBusy ? 'Verifying Google Owner...' : 'Verify with Google & Reset Password'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setForgotMode(false);
+                  setAuthError(null);
+                }}
+                className="w-full min-h-[42px] text-xs font-semibold text-slate-300 hover:text-white underline cursor-pointer"
+              >
+                Back to Admin Login
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={needsSetup ? handleSetupSubmit : handleLoginSubmit} className="space-y-4">
+              <div>
+                <label htmlFor="admin-password" className="block text-sm font-medium text-slate-200 mb-1.5">
+                  {needsSetup ? 'Strong Admin Password (10+ chars, A-Z, a-z, 0-9)' : 'Admin Password'}
+                </label>
+                <input
+                  id="admin-password"
+                  type="password"
+                  required
+                  minLength={needsSetup ? 10 : 1}
+                  autoComplete={needsSetup ? 'new-password' : 'current-password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
+                />
+              </div>
 
-            <button
-              type="submit"
-              disabled={authBusy}
-              className="gold-button w-full min-h-[50px] rounded-2xl text-base font-bold transition disabled:opacity-50 cursor-pointer"
-            >
-              {authBusy
-                ? 'Verifying...'
-                : needsSetup
-                  ? 'Save Password & Enter Admin'
-                  : 'Sign In to Admin Panel'}
-            </button>
-          </form>
+              {needsSetup && (
+                <div>
+                  <label htmlFor="admin-password-confirm" className="block text-sm font-medium text-slate-200 mb-1.5">
+                    Confirm Password
+                  </label>
+                  <input
+                    id="admin-password-confirm"
+                    type="password"
+                    required
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
+                  />
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="gold-button w-full min-h-[50px] rounded-2xl text-base font-bold transition disabled:opacity-50 cursor-pointer"
+              >
+                {authBusy
+                  ? 'Verifying...'
+                  : needsSetup
+                    ? 'Save Password & Enter Admin'
+                    : 'Sign In to Admin Panel'}
+              </button>
+
+              {!needsSetup && !status?.envManaged && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForgotMode(true);
+                    setAuthError(null);
+                    setResetMessage(null);
+                  }}
+                  className="w-full min-h-[38px] text-xs font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                >
+                  Forgot Password?
+                </button>
+              )}
+            </form>
+          )}
         </div>
 
         {standalone && <PWAInstallCard variant="admin" />}
@@ -683,35 +1295,198 @@ export function AdminPanel({
 
       {standalone && <PWAInstallCard variant="admin" />}
 
-      {/* KPI Summary Strip */}
-      {overview && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-          <div className="glossy-card-soft rounded-2xl p-4">
-            <p className="text-xs text-slate-400">Pending Payments</p>
-            <p className="font-display text-2xl font-bold text-amber-300 tabular-nums mt-1">
-              {overview.stats.pendingPayments}
-            </p>
+      {/* Quick Native Control Row: One-Tap Ads ON/OFF + In-App Update */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div
+          className={`rounded-2xl border p-4 flex items-center justify-between gap-3 ${
+            adSettings.enabled
+              ? 'border-emerald-400/35 bg-emerald-500/10'
+              : 'border-rose-400/30 bg-rose-500/10'
+          }`}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <span
+              className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${
+                adSettings.enabled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+              }`}
+            >
+              <Megaphone className="w-5 h-5" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-white">
+                Ads Status: {adSettings.enabled ? 'ON' : 'OFF'}
+              </p>
+              <p className="text-xs text-slate-300 truncate">
+                {adSettings.provider === 'adsterra' ? 'Adsterra Direct Link' : adSettings.provider}
+              </p>
+            </div>
           </div>
-          <div className="glossy-card-soft rounded-2xl p-4">
-            <p className="text-xs text-slate-400">Active Orders</p>
-            <p className="font-display text-2xl font-bold text-sky-300 tabular-nums mt-1">
-              {overview.stats.pendingOrders}
-            </p>
+          <button
+            type="button"
+            onClick={handleQuickToggleAds}
+            disabled={savingAds}
+            className={`min-h-[40px] px-4 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-55 ${
+              adSettings.enabled
+                ? 'bg-rose-500/85 hover:bg-rose-500 text-white'
+                : 'bg-emerald-500 hover:bg-emerald-400 text-[#071110]'
+            }`}
+          >
+            {savingAds ? 'Saving...' : adSettings.enabled ? 'Turn OFF' : 'Turn ON'}
+          </button>
+        </div>
+
+        {(onCheckUpdate || onApplyUpdate) && (
+          <div className="rounded-2xl border border-violet-300/22 bg-[#0e122b]/88 p-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <span
+                className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  updateAvailable ? 'bg-amber-500/20 text-amber-300' : 'bg-violet-500/20 text-violet-200'
+                }`}
+              >
+                <RefreshCw className={`w-5 h-5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-white">SW Admin Update</p>
+                <p className="text-xs text-slate-300 truncate">
+                  {updateMessage ||
+                    (updateAvailable ? 'New update ready — tap Update Now' : 'Pull latest updates without reinstall')}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={updateAvailable ? onApplyUpdate : onCheckUpdate}
+              disabled={checkingUpdate}
+              className={`min-h-[40px] px-4 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-55 ${
+                updateAvailable
+                  ? 'gold-button'
+                  : 'border border-amber-400/40 bg-amber-500/14 text-amber-200 hover:bg-amber-500/24'
+              }`}
+            >
+              {updateAvailable ? 'Update Now' : checkingUpdate ? 'Checking...' : 'Check'}
+            </button>
           </div>
-          <div className="glossy-card-soft rounded-2xl p-4">
-            <p className="text-xs text-slate-400">Wallet Balances</p>
-            <p className="font-display text-2xl font-bold text-white tabular-nums mt-1">
-              {formatINR(overview.stats.totalWalletLiability)}
+        )}
+      </div>
+
+      {/* Permanent Firestore Cloud Persistence Bar */}
+      <div
+        className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
+          cloudIsOwner
+            ? 'border-emerald-400/35 bg-emerald-500/10'
+            : 'border-amber-400/35 bg-amber-500/10'
+        }`}
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          <span
+            className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${
+              cloudIsOwner
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'bg-amber-500/20 text-amber-300'
+            }`}
+          >
+            <Cloud className="w-5 h-5" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-white">
+              {cloudIsOwner
+                ? 'Permanent Firestore Sync Active'
+                : 'Connect Owner Google Account for Permanent Save'}
             </p>
-          </div>
-          <div className="glossy-card-soft rounded-2xl p-4">
-            <p className="text-xs text-slate-400">Verified Deposits</p>
-            <p className="font-display text-2xl font-bold text-emerald-300 tabular-nums mt-1">
-              {formatINR(overview.stats.approvedDepositsTotal)}
+            <p className="text-xs text-slate-300 leading-relaxed">
+              {cloudIsOwner
+                ? `Signed in as ${cloudUser?.email}. ${cloudLoaded ? 'UPI, QR URL, Bank, Offers & Rates synced from app_settings/main.' : 'Click Sync Now to initialize app_settings/main.'}`
+                : `Sign in with ${ADMIN_OWNER_EMAIL} so Admin saves persist permanently in Firestore (app_settings/main) across restarts.`}
             </p>
           </div>
         </div>
-      )}
+        <div className="flex items-center gap-2 shrink-0">
+          {cloudIsOwner ? (
+            <button
+              type="button"
+              onClick={handlePushAllToFirestore}
+              disabled={syncingCloud || !overview}
+              className="min-h-[42px] px-4 rounded-xl border border-emerald-400/45 bg-emerald-600/25 hover:bg-emerald-600/40 text-xs font-semibold text-emerald-100 whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              {syncingCloud ? 'Syncing...' : 'Sync Now'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleConnectCloudOwner}
+              disabled={cloudAuthBusy}
+              className="gold-button min-h-[42px] px-4 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              {cloudAuthBusy ? 'Connecting...' : 'Sign In with Google'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Live Analytics Dashboard KPI Strip */}
+      {overview && (() => {
+        const completedOrders = overview.orders.filter((o) => o.status === 'completed').length;
+        const pendingRequests = overview.stats.pendingPayments + overview.stats.pendingOrders;
+        const activeServicesCount = (cloudServices.length > 0 ? cloudServices : overview.services).filter(
+          (s) => s.active,
+        ).length;
+        return (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+              <div className="glossy-card rounded-2xl p-4 border-violet-300/20">
+                <p className="text-xs text-slate-400">Total Users</p>
+                <p className="font-display text-2xl sm:text-3xl font-bold text-white tabular-nums mt-1">
+                  {overview.stats.totalCustomers}
+                </p>
+              </div>
+              <div className="glossy-card rounded-2xl p-4 border-emerald-400/25">
+                <p className="text-xs text-slate-400">Orders Completed</p>
+                <p className="font-display text-2xl sm:text-3xl font-bold text-emerald-300 tabular-nums mt-1">
+                  {completedOrders}
+                </p>
+              </div>
+              <div className="glossy-card rounded-2xl p-4 border-amber-400/25">
+                <p className="text-xs text-slate-400">Pending Requests</p>
+                <p className="font-display text-2xl sm:text-3xl font-bold text-amber-300 tabular-nums mt-1">
+                  {pendingRequests}
+                </p>
+              </div>
+              <div className="glossy-card rounded-2xl p-4 border-sky-400/25">
+                <p className="text-xs text-slate-400">Verified Deposits</p>
+                <p className="font-display text-2xl sm:text-3xl font-bold text-sky-300 tabular-nums mt-1">
+                  {formatINR(overview.stats.approvedDepositsTotal)}
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="glossy-card-soft rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
+                <span className="text-xs text-slate-400">Pending Payments</span>
+                <span className="font-mono text-sm font-bold text-amber-300 tabular-nums">
+                  {overview.stats.pendingPayments}
+                </span>
+              </div>
+              <div className="glossy-card-soft rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
+                <span className="text-xs text-slate-400">Active Orders</span>
+                <span className="font-mono text-sm font-bold text-sky-300 tabular-nums">
+                  {overview.stats.pendingOrders}
+                </span>
+              </div>
+              <div className="glossy-card-soft rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
+                <span className="text-xs text-slate-400">Wallet Liability</span>
+                <span className="font-mono text-sm font-bold text-white tabular-nums">
+                  {formatINR(overview.stats.totalWalletLiability)}
+                </span>
+              </div>
+              <div className="glossy-card-soft rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
+                <span className="text-xs text-slate-400">Active Services</span>
+                <span className="font-mono text-sm font-bold text-emerald-300 tabular-nums">
+                  {activeServicesCount}
+                </span>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {banner && (
         <div
@@ -740,7 +1515,10 @@ export function AdminPanel({
             { id: 'payments', label: 'Payments', icon: CreditCard },
             { id: 'orders', label: 'Orders & Refunds', icon: RotateCcw },
             { id: 'services', label: 'Services & Prices', icon: Plus },
-            { id: 'qr', label: 'Payment QR', icon: QrCode },
+            { id: 'qr', label: 'UPI / QR / Bank', icon: QrCode },
+            { id: 'offers', label: 'Offers', icon: Sparkles },
+            { id: 'ads', label: 'Ad Settings', icon: Megaphone },
+            { id: 'control', label: 'App Control', icon: SlidersHorizontal },
             { id: 'support', label: 'Support', icon: Headphones },
             { id: 'referrals', label: 'Refer & Earn', icon: Gift },
             { id: 'wallets', label: 'Customers', icon: Users },
@@ -1128,7 +1906,7 @@ export function AdminPanel({
               </div>
             </div>
 
-            {overview.services
+            {(cloudServices.length > 0 ? cloudServices : overview.services)
               .filter(
                 (srv) =>
                   (servicePlatformFilter === 'all' || srv.platform === servicePlatformFilter) &&
@@ -1190,31 +1968,39 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* Section: Payment QR Upload */}
+      {/* Section: Payment UPI / QR / Bank Details (Firestore app_settings/main) */}
       {section === 'qr' && overview && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
           <form onSubmit={(e) => handleSavePaymentSettings(e, false)} className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
-            <h2 className="text-lg font-semibold text-white">Upload or Replace Payment QR</h2>
+            <h2 className="text-lg font-semibold text-white">UPI, QR Code &amp; Bank Details</h2>
 
             <div className="flex flex-col items-center gap-3 p-4 rounded-2xl bg-[#0a0d22]/85 border border-violet-300/18">
-              {pendingQrDataUrl || (overview.paymentSettings.qrImageAvailable && overview.paymentSettings.qrImageUrl) ? (
+              {pendingQrDataUrl ||
+              qrImageUrl.startsWith('https://') ||
+              (overview.paymentSettings.qrImageAvailable && overview.paymentSettings.qrImageUrl) ? (
                 <div className="p-2 bg-white rounded-2xl">
                   <img
-                    src={pendingQrDataUrl || overview.paymentSettings.qrImageUrl || ''}
+                    src={
+                      pendingQrDataUrl ||
+                      (qrImageUrl.startsWith('https://')
+                        ? qrImageUrl
+                        : overview.paymentSettings.qrImageUrl || '')
+                    }
                     alt="Current payment QR preview"
+                    referrerPolicy="no-referrer"
                     className="h-48 w-48 object-contain"
                   />
                 </div>
               ) : (
                 <div className="h-40 w-40 rounded-2xl border border-dashed border-violet-300/35 flex flex-col items-center justify-center gap-2 text-slate-400">
                   <QrCode className="w-8 h-8" />
-                  <span className="text-xs">No QR uploaded</span>
+                  <span className="text-xs">No QR configured</span>
                 </div>
               )}
 
               <label className="min-h-[44px] px-4 rounded-xl border border-amber-400/45 bg-amber-500/14 text-xs font-semibold text-amber-200 hover:bg-amber-500/24 inline-flex items-center gap-2 cursor-pointer">
                 <Upload className="w-4 h-4" />
-                Choose PNG / JPG / WebP
+                Upload PNG / JPG / WebP
                 <input
                   type="file"
                   accept="image/png,image/jpeg,image/webp"
@@ -1222,6 +2008,20 @@ export function AdminPanel({
                   className="hidden"
                 />
               </label>
+            </div>
+
+            <div>
+              <label htmlFor="qr-url" className="block text-xs font-medium text-slate-300 mb-1">
+                Permanent QR Code Image URL (https:// — saved in Firestore)
+              </label>
+              <input
+                id="qr-url"
+                type="url"
+                value={qrImageUrl}
+                onChange={(e) => setQrImageUrl(e.target.value)}
+                placeholder="https://your-image-host.com/qr-code.png"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+              />
             </div>
 
             <div>
@@ -1239,14 +2039,14 @@ export function AdminPanel({
 
             <div>
               <label htmlFor="qr-upi" className="block text-xs font-medium text-slate-300 mb-1">
-                UPI ID (shown under QR)
+                UPI ID (shown under QR &amp; direct PhonePe / UPI pay)
               </label>
               <input
                 id="qr-upi"
                 type="text"
                 value={upiId}
                 onChange={(e) => setUpiId(e.target.value)}
-                placeholder="yourname@upi"
+                placeholder="yourname@ybl"
                 className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
               />
             </div>
@@ -1264,15 +2064,147 @@ export function AdminPanel({
               />
             </div>
 
+            <div className="pt-3 border-t border-violet-300/14 space-y-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-emerald-200">
+                <Building2 className="w-4 h-4" />
+                <span>Bank Transfer Details (optional · saved in Firestore)</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="bank-holder" className="block text-xs font-medium text-slate-300 mb-1">
+                    Account Holder Name
+                  </label>
+                  <input
+                    id="bank-holder"
+                    type="text"
+                    maxLength={100}
+                    value={bankDetails.accountHolderName}
+                    onChange={(e) =>
+                      setBankDetails((prev) => ({ ...prev, accountHolderName: e.target.value }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="bank-name" className="block text-xs font-medium text-slate-300 mb-1">
+                    Bank Name
+                  </label>
+                  <input
+                    id="bank-name"
+                    type="text"
+                    maxLength={100}
+                    value={bankDetails.bankName}
+                    onChange={(e) =>
+                      setBankDetails((prev) => ({ ...prev, bankName: e.target.value }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="bank-acc" className="block text-xs font-medium text-slate-300 mb-1">
+                    Account Number
+                  </label>
+                  <input
+                    id="bank-acc"
+                    type="text"
+                    maxLength={40}
+                    value={bankDetails.accountNumber}
+                    onChange={(e) =>
+                      setBankDetails((prev) => ({ ...prev, accountNumber: e.target.value }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="bank-ifsc" className="block text-xs font-medium text-slate-300 mb-1">
+                    IFSC Code
+                  </label>
+                  <input
+                    id="bank-ifsc"
+                    type="text"
+                    maxLength={20}
+                    value={bankDetails.ifscCode}
+                    onChange={(e) =>
+                      setBankDetails((prev) => ({ ...prev, ifscCode: e.target.value.toUpperCase() }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono uppercase"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="bank-branch" className="block text-xs font-medium text-slate-300 mb-1">
+                  Branch Name
+                </label>
+                <input
+                  id="bank-branch"
+                  type="text"
+                  maxLength={100}
+                  value={bankDetails.branchName}
+                  onChange={(e) =>
+                    setBankDetails((prev) => ({ ...prev, branchName: e.target.value }))
+                  }
+                  className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-violet-300/14 space-y-3">
+              <div className="text-sm font-semibold text-amber-200">
+                Withdrawal &amp; Ad Reward Rules (saved in Firestore)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="pay-min-withdraw" className="block text-xs font-medium text-slate-300 mb-1">
+                    Minimum Withdrawal (₹)
+                  </label>
+                  <input
+                    id="pay-min-withdraw"
+                    type="number"
+                    min={0}
+                    max={1000000}
+                    step="1"
+                    value={paymentRules.minWithdrawal}
+                    onChange={(e) =>
+                      setPaymentRules((prev) => ({
+                        ...prev,
+                        minWithdrawal: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="pay-coins-per-ad" className="block text-xs font-medium text-slate-300 mb-1">
+                    Reward Coins per Ad Watched
+                  </label>
+                  <input
+                    id="pay-coins-per-ad"
+                    type="number"
+                    min={0}
+                    max={100000}
+                    step="1"
+                    value={paymentRules.rewardCoinsPerAd}
+                    onChange={(e) =>
+                      setPaymentRules((prev) => ({
+                        ...prev,
+                        rewardCoinsPerAd: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                      }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
             <div className="flex flex-wrap gap-2.5">
               <button
                 type="submit"
                 disabled={savingQr}
                 className="gold-button flex-1 min-h-[48px] px-5 rounded-2xl text-sm font-bold cursor-pointer disabled:opacity-50"
               >
-                {savingQr ? 'Saving...' : 'Save Payment QR'}
+                {savingQr ? 'Saving...' : 'Save Permanently'}
               </button>
-              {overview.paymentSettings.qrImageAvailable && (
+              {(qrImageUrl || overview.paymentSettings.qrImageAvailable) && (
                 <button
                   type="button"
                   disabled={savingQr}
@@ -1324,6 +2256,546 @@ export function AdminPanel({
             </form>
           )}
         </div>
+      )}
+
+      {/* Section: Promotional Offers (saved permanently in Firestore app_settings/main) */}
+      {section === 'offers' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          <form onSubmit={handleSaveOffer} className="lg:col-span-5 glossy-card rounded-3xl p-5 space-y-3.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-semibold text-white">
+                {editingOfferId ? 'Edit Offer' : 'Add Offer'}
+              </h2>
+              {editingOfferId && (
+                <button
+                  type="button"
+                  onClick={resetOfferForm}
+                  className="text-xs text-slate-400 hover:text-white underline cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+            <div>
+              <label htmlFor="offer-title" className="block text-xs font-medium text-slate-300 mb-1">
+                Offer Title
+              </label>
+              <input
+                id="offer-title"
+                type="text"
+                required
+                maxLength={100}
+                value={offerTitle}
+                onChange={(e) => setOfferTitle(e.target.value)}
+                placeholder="e.g., Flat 10% Extra on ₹500+"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+              />
+            </div>
+            <div>
+              <label htmlFor="offer-badge" className="block text-xs font-medium text-slate-300 mb-1">
+                Short Label (optional)
+              </label>
+              <input
+                id="offer-badge"
+                type="text"
+                maxLength={40}
+                value={offerBadge}
+                onChange={(e) => setOfferBadge(e.target.value)}
+                placeholder="e.g., HOT DEAL"
+                className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm"
+              />
+            </div>
+            <div>
+              <label htmlFor="offer-desc" className="block text-xs font-medium text-slate-300 mb-1">
+                Offer Description
+              </label>
+              <textarea
+                id="offer-desc"
+                rows={3}
+                maxLength={300}
+                value={offerDesc}
+                onChange={(e) => setOfferDesc(e.target.value)}
+                placeholder="Short message shown to customers above services"
+                className="input-dark w-full p-3.5 rounded-xl text-sm"
+              />
+            </div>
+            <label className="flex items-center gap-2.5 text-sm text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={offerActive}
+                onChange={(e) => setOfferActive(e.target.checked)}
+                className="h-4 w-4 accent-amber-400"
+              />
+              Show offer live in Create Order screen
+            </label>
+            <button
+              type="submit"
+              disabled={savingOffer || offers.length >= 20 && !editingOfferId}
+              className="gold-button w-full min-h-[48px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Save className="w-4 h-4" />
+              {savingOffer ? 'Saving...' : editingOfferId ? 'Update Offer' : 'Save Offer'}
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 space-y-3">
+            {offers.length === 0 ? (
+              <div className="glossy-card-soft rounded-3xl p-8 text-center text-slate-400">
+                No promotional offers added yet. Add one on the left to show it live in the customer app.
+              </div>
+            ) : (
+              offers.map((offer) => (
+                <div
+                  key={offer.id}
+                  className="glossy-card rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-display font-semibold text-base text-white">{offer.title}</p>
+                      {offer.badge && (
+                        <span className="text-[11px] font-semibold text-amber-300">
+                          · {offer.badge}
+                        </span>
+                      )}
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          offer.active ? 'text-emerald-300' : 'text-slate-400'
+                        }`}
+                      >
+                        · {offer.active ? 'Active' : 'Paused'}
+                      </span>
+                    </div>
+                    {offer.description && (
+                      <p className="text-xs text-slate-300 leading-relaxed">{offer.description}</p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => startEditOffer(offer)}
+                      className="min-h-[40px] px-3.5 rounded-xl border border-violet-300/22 bg-[#121633] text-xs font-semibold text-slate-200 hover:border-amber-400/50 cursor-pointer"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteOffer(offer.id)}
+                      aria-label={`Delete ${offer.title}`}
+                      className="min-h-[40px] min-w-[40px] rounded-xl border border-rose-400/25 bg-rose-500/10 flex items-center justify-center text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Section: Dynamic Ad Settings (Firestore app_settings/main) */}
+      {section === 'ads' && (
+        <form onSubmit={handleSaveAdSettings} className="max-w-2xl glossy-card rounded-3xl p-5 sm:p-6 space-y-5">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h2 className="text-lg font-semibold text-white">Dynamic Ad Settings</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Update AdMob, Start.io, or Adsterra IDs and toggle ads remotely without rebuilding your APK.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2.5 text-sm font-semibold text-white cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={adSettings.enabled}
+                onChange={(e) =>
+                  setAdSettings((prev) => ({ ...prev, enabled: e.target.checked }))
+                }
+                className="h-5 w-5 accent-emerald-400"
+              />
+              <span>{adSettings.enabled ? 'Ads ON' : 'Ads OFF'}</span>
+            </label>
+          </div>
+
+          <div className="rounded-2xl border border-sky-400/25 bg-sky-500/10 p-3.5 text-xs text-sky-100 leading-relaxed space-y-1">
+            <p className="font-semibold text-white">How to link ads live:</p>
+            <p>
+              <strong>Web / TWA APK (Instant — no rebuild):</strong> Select <strong>Adsterra</strong> and paste your{' '}
+              <code>https://</code> <strong>Direct Link / Smartlink</strong> or <strong>.js Banner Script URL</strong> below.
+            </p>
+            <p>
+              <strong>Native Android APK:</strong> Select <strong>Google AdMob</strong> or <strong>Start.io</strong> and save your App ID &amp; Unit IDs here.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label htmlFor="ad-provider" className="block text-xs font-medium text-slate-300 mb-1">
+                Active Ad Network
+              </label>
+              <select
+                id="ad-provider"
+                value={adSettings.provider}
+                onChange={(e) =>
+                  setAdSettings((prev) => ({ ...prev, provider: e.target.value as AdProvider }))
+                }
+                className="input-dark w-full min-h-[46px] px-3 rounded-xl text-sm"
+              >
+                <option value="admob">Google AdMob</option>
+                <option value="startio">Start.io</option>
+                <option value="adsterra">Adsterra</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="ad-app-id" className="block text-xs font-medium text-slate-300 mb-1">
+                App ID
+              </label>
+              <input
+                id="ad-app-id"
+                type="text"
+                maxLength={160}
+                value={adSettings.appId}
+                onChange={(e) => setAdSettings((prev) => ({ ...prev, appId: e.target.value }))}
+                placeholder="ca-app-pub-xxxxxxxxxxxxxxxx~yyyyyyyyyy"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label htmlFor="ad-banner-id" className="block text-xs font-medium text-slate-300 mb-1">
+                Banner Ad Unit ID
+              </label>
+              <input
+                id="ad-banner-id"
+                type="text"
+                maxLength={160}
+                value={adSettings.bannerUnitId}
+                onChange={(e) =>
+                  setAdSettings((prev) => ({ ...prev, bannerUnitId: e.target.value }))
+                }
+                placeholder="ca-app-pub-.../banner"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label htmlFor="ad-interstitial-id" className="block text-xs font-medium text-slate-300 mb-1">
+                Interstitial Ad Unit ID
+              </label>
+              <input
+                id="ad-interstitial-id"
+                type="text"
+                maxLength={160}
+                value={adSettings.interstitialUnitId}
+                onChange={(e) =>
+                  setAdSettings((prev) => ({ ...prev, interstitialUnitId: e.target.value }))
+                }
+                placeholder="ca-app-pub-.../interstitial"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="ad-rewarded-id" className="block text-xs font-medium text-slate-300 mb-1">
+              Rewarded Ad Unit ID
+            </label>
+            <input
+              id="ad-rewarded-id"
+              type="text"
+              maxLength={160}
+              value={adSettings.rewardedUnitId}
+              onChange={(e) =>
+                setAdSettings((prev) => ({ ...prev, rewardedUnitId: e.target.value }))
+              }
+              placeholder="ca-app-pub-.../rewarded"
+              className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="ad-adsterra-url" className="block text-xs font-medium text-slate-300 mb-1">
+              Adsterra Script / Direct Link URL (https:// only, optional)
+            </label>
+            <input
+              id="ad-adsterra-url"
+              type="url"
+              maxLength={500}
+              value={adSettings.adsterraScriptUrl}
+              onChange={(e) =>
+                setAdSettings((prev) => ({ ...prev, adsterraScriptUrl: e.target.value }))
+              }
+              placeholder="https://www.highperformanceformat.com/..."
+              className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+            />
+          </div>
+
+            <div className="pt-4 border-t border-violet-300/14 space-y-3.5">
+              <div>
+                <h3 className="text-sm font-semibold text-amber-200">Rewards Center Rules</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Control Daily Login coins, Coins per Ad, Daily Ad Limit, and 10-Order Milestone Mega Bonus live.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label htmlFor="rew-daily-coins" className="block text-xs font-medium text-slate-300 mb-1">
+                    Daily Login Reward Coins
+                  </label>
+                  <input
+                    id="rew-daily-coins"
+                    type="number"
+                    min={0}
+                    max={100000}
+                    step="1"
+                    value={paymentRules.dailyLoginCoins ?? 20}
+                    onChange={(e) =>
+                      setPaymentRules((prev) => ({
+                        ...prev,
+                        dailyLoginCoins: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                      }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rew-ad-coins" className="block text-xs font-medium text-slate-300 mb-1">
+                    Coins per Ad Watched
+                  </label>
+                  <input
+                    id="rew-ad-coins"
+                    type="number"
+                    min={0}
+                    max={100000}
+                    step="1"
+                    value={paymentRules.rewardCoinsPerAd}
+                    onChange={(e) =>
+                      setPaymentRules((prev) => ({
+                        ...prev,
+                        rewardCoinsPerAd: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                      }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rew-daily-limit" className="block text-xs font-medium text-slate-300 mb-1">
+                    Daily Ad Watch Limit
+                  </label>
+                  <input
+                    id="rew-daily-limit"
+                    type="number"
+                    min={0}
+                    max={500}
+                    step="1"
+                    value={paymentRules.dailyAdLimit ?? 10}
+                    onChange={(e) =>
+                      setPaymentRules((prev) => ({
+                        ...prev,
+                        dailyAdLimit: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                      }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rew-milestone-coins" className="block text-xs font-medium text-slate-300 mb-1">
+                    10-Order Milestone Bonus Coins
+                  </label>
+                  <input
+                    id="rew-milestone-coins"
+                    type="number"
+                    min={0}
+                    max={1000000}
+                    step="1"
+                    value={paymentRules.milestoneBonusCoins ?? 100}
+                    onChange={(e) =>
+                      setPaymentRules((prev) => ({
+                        ...prev,
+                        milestoneBonusCoins: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                      }))
+                    }
+                    className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingAds}
+              className="gold-button w-full min-h-[48px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Save className="w-4 h-4" />
+              {savingAds ? 'Saving...' : 'Save Rewards & Ad Settings'}
+            </button>
+        </form>
+      )}
+
+      {/* Section: App Control & Compliance (Firestore app_settings/main) */}
+      {section === 'control' && (
+        <form onSubmit={handleSaveAppControl} className="max-w-2xl glossy-card rounded-3xl p-5 sm:p-6 space-y-5">
+          <div>
+            <h2 className="text-lg font-semibold text-white">App Control &amp; Compliance</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Changes reflect live on the Customer App without rebuilding the APK. SW Admin always stays accessible.
+            </p>
+          </div>
+
+          {/* Maintenance Mode */}
+          <div className="p-4 rounded-2xl bg-[#0a0d22]/85 border border-amber-400/25 space-y-3">
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <div>
+                <p className="text-sm font-semibold text-white">Maintenance Mode</p>
+                <p className="text-xs text-slate-400">
+                  Temporarily pauses Customer App with a maintenance screen.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={appControl.maintenanceMode}
+                onChange={(e) =>
+                  setAppControl((prev) => ({ ...prev, maintenanceMode: e.target.checked }))
+                }
+                className="h-5 w-5 accent-amber-400 shrink-0"
+              />
+            </label>
+            <div>
+              <label htmlFor="ctrl-maint-msg" className="block text-xs font-medium text-slate-300 mb-1">
+                Maintenance Message
+              </label>
+              <textarea
+                id="ctrl-maint-msg"
+                rows={2}
+                maxLength={400}
+                value={appControl.maintenanceMessage}
+                onChange={(e) =>
+                  setAppControl((prev) => ({ ...prev, maintenanceMessage: e.target.value }))
+                }
+                className="input-dark w-full p-3 rounded-xl text-sm"
+              />
+            </div>
+          </div>
+
+          {/* Force Update */}
+          <div className="p-4 rounded-2xl bg-[#0a0d22]/85 border border-violet-300/20 space-y-3">
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <div>
+                <p className="text-sm font-semibold text-white">Force Update</p>
+                <p className="text-xs text-slate-400">
+                  Current app version code is <span className="font-mono text-amber-300">{APP_VERSION_CODE}</span>.
+                  Clients below Min Version Code will see the Update screen.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={appControl.forceUpdateEnabled}
+                onChange={(e) =>
+                  setAppControl((prev) => ({ ...prev, forceUpdateEnabled: e.target.checked }))
+                }
+                className="h-5 w-5 accent-violet-400 shrink-0"
+              />
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="ctrl-min-ver" className="block text-xs font-medium text-slate-300 mb-1">
+                  Minimum Version Code
+                </label>
+                <input
+                  id="ctrl-min-ver"
+                  type="number"
+                  min={1}
+                  max={1000000}
+                  value={appControl.minVersionCode}
+                  onChange={(e) =>
+                    setAppControl((prev) => ({
+                      ...prev,
+                      minVersionCode: Math.max(1, Math.round(Number(e.target.value) || 1)),
+                    }))
+                  }
+                  className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="ctrl-ver-name" className="block text-xs font-medium text-slate-300 mb-1">
+                  Latest Version Label
+                </label>
+                <input
+                  id="ctrl-ver-name"
+                  type="text"
+                  maxLength={40}
+                  value={appControl.latestVersionName}
+                  onChange={(e) =>
+                    setAppControl((prev) => ({ ...prev, latestVersionName: e.target.value }))
+                  }
+                  placeholder="1.1.0"
+                  className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="ctrl-update-url" className="block text-xs font-medium text-slate-300 mb-1">
+                Update Link (https:// — Play Store / APK download link)
+              </label>
+              <input
+                id="ctrl-update-url"
+                type="url"
+                maxLength={500}
+                value={appControl.updateUrl}
+                onChange={(e) =>
+                  setAppControl((prev) => ({ ...prev, updateUrl: e.target.value }))
+                }
+                placeholder="https://studio-wale-hub.onrender.com/"
+                className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          {/* Compliance & Support Links */}
+          <div className="space-y-3">
+            <div>
+              <label htmlFor="ctrl-privacy-url" className="block text-xs font-medium text-slate-300 mb-1">
+                Privacy Policy URL (https:// — shown in Customer Menu)
+              </label>
+              <input
+                id="ctrl-privacy-url"
+                type="url"
+                maxLength={500}
+                value={appControl.privacyPolicyUrl}
+                onChange={(e) =>
+                  setAppControl((prev) => ({ ...prev, privacyPolicyUrl: e.target.value }))
+                }
+                placeholder="https://studio-wale-hub.onrender.com/privacy"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label htmlFor="ctrl-support-url" className="block text-xs font-medium text-slate-300 mb-1">
+                Support Link (https:// Telegram / WhatsApp — shown in Customer Menu)
+              </label>
+              <input
+                id="ctrl-support-url"
+                type="url"
+                maxLength={500}
+                value={appControl.supportLink}
+                onChange={(e) =>
+                  setAppControl((prev) => ({ ...prev, supportLink: e.target.value }))
+                }
+                placeholder="https://t.me/studiowalehub"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={savingControl}
+            className="gold-button w-full min-h-[48px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {savingControl ? 'Saving App Control...' : 'Save App Control to Firestore'}
+          </button>
+        </form>
       )}
 
       {/* Section: Support Management */}
@@ -1638,6 +3110,42 @@ export function AdminPanel({
             </div>
           )}
         </section>
+      )}
+
+      {/* Fixed Native Bottom Navigation Bar for Full-Screen SW Admin App */}
+      {standalone && (
+        <nav
+          aria-label="SW Admin navigation"
+          className="fixed bottom-0 left-0 right-0 z-40 border-t border-purple-400/22 bg-[#070a1b]/95 backdrop-blur-xl pb-safe"
+        >
+          <div className="max-w-lg mx-auto grid grid-cols-5 items-center h-16 px-1">
+            {(
+              [
+                { id: 'payments', label: 'Payments', icon: CreditCard },
+                { id: 'orders', label: 'Orders', icon: RotateCcw },
+                { id: 'services', label: 'Services', icon: Plus },
+                { id: 'ads', label: 'Ads', icon: Megaphone },
+                { id: 'control', label: 'Control', icon: SlidersHorizontal },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSection(item.id)}
+                  className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+                    active ? 'text-amber-300' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                  <span className="text-[10px] font-semibold whitespace-nowrap">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
       )}
     </div>
   );

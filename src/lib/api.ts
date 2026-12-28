@@ -286,6 +286,16 @@ export async function changeAdminPassword(
   });
 }
 
+export async function resetAdminPasswordWithGoogle(
+  idToken: string,
+  newPassword: string,
+): Promise<{ token: string; expiresAt: number }> {
+  return requestJson('/api/admin/reset-password', {
+    method: 'POST',
+    body: JSON.stringify({ idToken, newPassword }),
+  });
+}
+
 export async function fetchAdminOverview(token: string): Promise<AdminOverviewResponse> {
   return requestJson('/api/admin/overview', {
     headers: adminHeaders(token),
@@ -298,6 +308,7 @@ export async function saveAdminPaymentSettings(
     upiId: string;
     accountLabel: string;
     instructions: string;
+    qrImageUrl?: string;
     qrDataUrl?: string;
     removeQr?: boolean;
   },
@@ -306,6 +317,17 @@ export async function saveAdminPaymentSettings(
     method: 'PUT',
     headers: adminHeaders(token),
     body: JSON.stringify(payload),
+  });
+}
+
+export async function syncAdminServicesFromCloud(
+  token: string,
+  services: ServiceItem[],
+): Promise<{ ok: boolean; count: number; services: ServiceItem[] }> {
+  return requestJson('/api/admin/services/sync', {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify({ services }),
   });
 }
 

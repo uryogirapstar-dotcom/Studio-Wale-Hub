@@ -1,0 +1,198 @@
+{
+  "entities": {
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global application settings stored at app_settings/main including UPI payment details, QR code URL, bank transfer details, promotional offers, and live service rates.",
+      "type": "object",
+      "properties": {
+        "upiId": {
+          "type": "string",
+          "description": "Merchant or owner UPI ID displayed to customers for deposits.",
+          "maxLength": 120,
+          "pattern": "^(|[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z]{2,64})$"
+        },
+        "accountLabel": {
+          "type": "string",
+          "description": "Account display name shown alongside UPI and QR payment options.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "qrImageUrl": {
+          "type": "string",
+          "description": "HTTPS URL or relative /api path to the payment QR code image. Base64 blobs are forbidden.",
+          "maxLength": 2000,
+          "pattern": "^(|https://[^\\s]+|/api/[a-zA-Z0-9/_\\-\\.\\?=&]+)$"
+        },
+        "instructions": {
+          "type": "string",
+          "description": "Customer deposit instructions shown inside Add Money modal.",
+          "maxLength": 500
+        },
+        "bankDetails": {
+          "type": "object",
+          "description": "Optional bank transfer details for direct deposit.",
+          "properties": {
+            "accountHolderName": {
+              "type": "string",
+              "maxLength": 100
+            },
+            "bankName": {
+              "type": "string",
+              "maxLength": 100
+            },
+            "accountNumber": {
+              "type": "string",
+              "maxLength": 40,
+              "pattern": "^[0-9A-Za-z\\- ]*$"
+            },
+            "ifscCode": {
+              "type": "string",
+              "maxLength": 20,
+              "pattern": "^[0-9A-Za-z]*$"
+            },
+            "branchName": {
+              "type": "string",
+              "maxLength": 100
+            }
+          },
+          "required": [
+            "accountHolderName",
+            "bankName",
+            "accountNumber",
+            "ifscCode",
+            "branchName"
+          ]
+        },
+        "offers": {
+          "type": "array",
+          "description": "Bounded list of promotional offers (max 20) displayed in CreateOrderView.",
+          "maxItems": 20
+        },
+        "serviceRates": {
+          "type": "array",
+          "description": "Bounded list of service catalog entries and per-1K rates (max 100) displayed in CreateOrderView.",
+          "maxItems": 100
+        },
+        "adSettings": {
+          "type": "object",
+          "description": "Remote ad network toggles and unit IDs (AdMob / Start.io / Adsterra).",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "provider": { "type": "string", "enum": ["admob", "startio", "adsterra"] },
+            "appId": { "type": "string", "maxLength": 160 },
+            "bannerUnitId": { "type": "string", "maxLength": 160 },
+            "interstitialUnitId": { "type": "string", "maxLength": 160 },
+            "rewardedUnitId": { "type": "string", "maxLength": 160 },
+            "adsterraScriptUrl": {
+              "type": "string",
+              "maxLength": 500,
+              "pattern": "^(|https://[^\\s]+)$"
+            }
+          }
+        },
+        "paymentRules": {
+          "type": "object",
+          "description": "Dynamic minimum withdrawal limit and reward coin rules.",
+          "properties": {
+            "minWithdrawal": { "type": "number" },
+            "rewardCoinsPerAd": { "type": "number" },
+            "dailyLoginCoins": { "type": "number" },
+            "dailyAdLimit": { "type": "number" },
+            "milestoneBonusCoins": { "type": "number" }
+          }
+        },
+        "appControl": {
+          "type": "object",
+          "description": "Remote maintenance mode, force update gate, privacy policy URL, and support link.",
+          "properties": {
+            "maintenanceMode": { "type": "boolean" },
+            "maintenanceMessage": { "type": "string", "maxLength": 400 },
+            "forceUpdateEnabled": { "type": "boolean" },
+            "minVersionCode": { "type": "number" },
+            "latestVersionName": { "type": "string", "maxLength": 40 },
+            "updateUrl": {
+              "type": "string",
+              "maxLength": 500,
+              "pattern": "^(|https://[^\\s]+)$"
+            },
+            "privacyPolicyUrl": {
+              "type": "string",
+              "maxLength": 500,
+              "pattern": "^(|https://[^\\s]+)$"
+            },
+            "supportLink": {
+              "type": "string",
+              "maxLength": 500,
+              "pattern": "^(|https://[^\\s]+)$"
+            }
+          }
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last admin update."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Firebase Auth UID of the verified admin who saved these settings.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        }
+      },
+      "required": [
+        "upiId",
+        "accountLabel",
+        "qrImageUrl",
+        "instructions",
+        "bankDetails",
+        "offers",
+        "serviceRates",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Server/console-managed allowlist record granting admin role to a Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        }
+      },
+      "required": ["uid", "role"]
+    },
+    "ConnectionTest": {
+      "title": "ConnectionTest",
+      "description": "Read-only sentinel document used exclusively by startup connectivity check.",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/app_settings/{docId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Single global settings document (docId == 'main') containing public payment display settings, bank details, offers, and live service rates."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Protected admin role lookup documents. Client writes are strictly denied."
+    },
+    "/test/{docId}": {
+      "schema": { "$ref": "#/entities/ConnectionTest" },
+      "description": "Read-only connectivity probe document ('connection') used by startup testConnection()."
+    }
+  }
+}

@@ -1,0 +1,203 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Hardened Global Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.token.email == 'uryogirapstar@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidBankDetails(bank) {
+      return bank is map
+        && bank.keys().hasAll(['accountHolderName', 'bankName', 'accountNumber', 'ifscCode', 'branchName'])
+        && bank.keys().hasOnly(['accountHolderName', 'bankName', 'accountNumber', 'ifscCode', 'branchName'])
+        && bank.accountHolderName is string && bank.accountHolderName.size() <= 100
+        && bank.bankName is string && bank.bankName.size() <= 100
+        && bank.accountNumber is string && bank.accountNumber.size() <= 40 && bank.accountNumber.matches('^[0-9A-Za-z\\- ]*$')
+        && bank.ifscCode is string && bank.ifscCode.size() <= 20 && bank.ifscCode.matches('^[0-9A-Za-z]*$')
+        && bank.branchName is string && bank.branchName.size() <= 100;
+    }
+
+    function isValidOfferItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'title', 'description', 'badge', 'active'])
+        && item.keys().hasOnly(['id', 'title', 'description', 'badge', 'active'])
+        && item.id is string && item.id.size() >= 1 && item.id.size() <= 80 && item.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && item.title is string && item.title.size() >= 1 && item.title.size() <= 100
+        && item.description is string && item.description.size() <= 300
+        && item.badge is string && item.badge.size() <= 40
+        && item.active is bool;
+    }
+
+    function isValidServiceItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'platform', 'quality', 'name', 'description', 'ratePer1000', 'minQuantity', 'maxQuantity', 'active', 'deliveryNote', 'createdAt', 'updatedAt'])
+        && item.keys().hasOnly(['id', 'platform', 'quality', 'name', 'description', 'ratePer1000', 'minQuantity', 'maxQuantity', 'active', 'deliveryNote', 'createdAt', 'updatedAt'])
+        && item.id is string && item.id.size() >= 1 && item.id.size() <= 80 && item.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && item.platform in ['instagram', 'facebook', 'youtube']
+        && item.quality in ['normal', 'best', 'premium']
+        && item.name is string && item.name.size() >= 1 && item.name.size() <= 100
+        && item.description is string && item.description.size() <= 300
+        && item.ratePer1000 is number && item.ratePer1000 > 0 && item.ratePer1000 <= 100000
+        && item.minQuantity is number && item.minQuantity >= 1 && item.minQuantity <= 10000000
+        && item.maxQuantity is number && item.maxQuantity >= item.minQuantity && item.maxQuantity <= 10000000
+        && item.active is bool
+        && item.deliveryNote is string && item.deliveryNote.size() <= 160
+        && item.createdAt is string && item.createdAt.size() <= 40
+        && item.updatedAt is string && item.updatedAt.size() <= 40;
+    }
+
+    function isValidAdSettings(ad) {
+      return ad is map
+        && ad.keys().hasAll(['enabled', 'provider', 'appId', 'bannerUnitId', 'interstitialUnitId', 'rewardedUnitId', 'adsterraScriptUrl'])
+        && ad.keys().hasOnly(['enabled', 'provider', 'appId', 'bannerUnitId', 'interstitialUnitId', 'rewardedUnitId', 'adsterraScriptUrl'])
+        && ad.enabled is bool
+        && ad.provider in ['admob', 'startio', 'adsterra']
+        && ad.appId is string && ad.appId.size() <= 160
+        && ad.bannerUnitId is string && ad.bannerUnitId.size() <= 160
+        && ad.interstitialUnitId is string && ad.interstitialUnitId.size() <= 160
+        && ad.rewardedUnitId is string && ad.rewardedUnitId.size() <= 160
+        && ad.adsterraScriptUrl is string && ad.adsterraScriptUrl.size() <= 500
+        && ad.adsterraScriptUrl.matches('^(|https://[^\\s]+)$');
+    }
+
+    function isValidPaymentRules(pr) {
+      return pr is map
+        && pr.keys().hasAll(['minWithdrawal', 'rewardCoinsPerAd'])
+        && pr.keys().hasOnly([
+          'minWithdrawal',
+          'rewardCoinsPerAd',
+          'dailyLoginCoins',
+          'dailyAdLimit',
+          'milestoneBonusCoins'
+        ])
+        && pr.minWithdrawal is number && pr.minWithdrawal >= 0 && pr.minWithdrawal <= 1000000
+        && pr.rewardCoinsPerAd is number && pr.rewardCoinsPerAd >= 0 && pr.rewardCoinsPerAd <= 100000
+        && (!('dailyLoginCoins' in pr) || (pr.dailyLoginCoins is number && pr.dailyLoginCoins >= 0 && pr.dailyLoginCoins <= 100000))
+        && (!('dailyAdLimit' in pr) || (pr.dailyAdLimit is number && pr.dailyAdLimit >= 0 && pr.dailyAdLimit <= 500))
+        && (!('milestoneBonusCoins' in pr) || (pr.milestoneBonusCoins is number && pr.milestoneBonusCoins >= 0 && pr.milestoneBonusCoins <= 1000000));
+    }
+
+    function isValidAppControl(ctrl) {
+      return ctrl is map
+        && ctrl.keys().hasAll([
+          'maintenanceMode', 'maintenanceMessage', 'forceUpdateEnabled',
+          'minVersionCode', 'latestVersionName', 'updateUrl',
+          'privacyPolicyUrl', 'supportLink'
+        ])
+        && ctrl.keys().hasOnly([
+          'maintenanceMode', 'maintenanceMessage', 'forceUpdateEnabled',
+          'minVersionCode', 'latestVersionName', 'updateUrl',
+          'privacyPolicyUrl', 'supportLink'
+        ])
+        && ctrl.maintenanceMode is bool
+        && ctrl.maintenanceMessage is string && ctrl.maintenanceMessage.size() <= 400
+        && ctrl.forceUpdateEnabled is bool
+        && ctrl.minVersionCode is number && ctrl.minVersionCode >= 1 && ctrl.minVersionCode <= 1000000
+        && ctrl.latestVersionName is string && ctrl.latestVersionName.size() <= 40
+        && ctrl.updateUrl is string && ctrl.updateUrl.size() <= 500
+        && ctrl.updateUrl.matches('^(|https://[^\\s]+)$')
+        && ctrl.privacyPolicyUrl is string && ctrl.privacyPolicyUrl.size() <= 500
+        && ctrl.privacyPolicyUrl.matches('^(|https://[^\\s]+)$')
+        && ctrl.supportLink is string && ctrl.supportLink.size() <= 500
+        && ctrl.supportLink.matches('^(|https://[^\\s]+)$');
+    }
+
+    function isValidAppSettings(data) {
+      return data.upiId is string && data.upiId.size() <= 120
+        && data.upiId.matches('^(|[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z]{2,64})$')
+        && data.accountLabel is string && data.accountLabel.size() >= 1 && data.accountLabel.size() <= 80
+        && data.qrImageUrl is string && data.qrImageUrl.size() <= 2000
+        && data.qrImageUrl.matches('^(|https://[^\\s]+|/api/[a-zA-Z0-9/_\\-\\.\\?=&]+)$')
+        && data.instructions is string && data.instructions.size() <= 500
+        && isValidBankDetails(data.bankDetails)
+        && data.offers is list && data.offers.size() <= 20
+        && (data.offers.size() == 0 || isValidOfferItem(data.offers[0]))
+        && data.serviceRates is list && data.serviceRates.size() <= 100
+        && (data.serviceRates.size() == 0 || isValidServiceItem(data.serviceRates[0]))
+        && (!('adSettings' in data) || isValidAdSettings(data.adSettings))
+        && (!('paymentRules' in data) || isValidPaymentRules(data.paymentRules))
+        && (!('appControl' in data) || isValidAppControl(data.appControl))
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.updatedBy == request.auth.uid;
+    }
+
+    // ---- Connectivity probe (read-only single document) ----
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- Admin role lookup (never writable from client) ----
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- Global App Settings (app_settings/main) ----
+    // Public read ONLY for the single non-secret settings document 'main'.
+    // Writes strictly require verified admin auth + full schema validation.
+    match /app_settings/{docId} {
+      allow get: if isValidId(docId) && docId == 'main';
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidId(docId) && docId == 'main'
+        && incoming().keys().hasAll([
+          'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
+          'bankDetails', 'offers', 'serviceRates', 'updatedAt', 'updatedBy'
+        ])
+        && incoming().keys().hasOnly([
+          'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
+          'bankDetails', 'offers', 'serviceRates',
+          'adSettings', 'paymentRules', 'appControl',
+          'updatedAt', 'updatedBy'
+        ])
+        && isValidAppSettings(incoming())
+        && isAdmin();
+
+      allow update: if isSignedIn()
+        && isValidId(docId) && docId == 'main'
+        && isValidAppSettings(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
+          'bankDetails', 'offers', 'serviceRates',
+          'adSettings', 'paymentRules', 'appControl',
+          'updatedAt', 'updatedBy'
+        ])
+        && isAdmin();
+
+      allow delete: if false;
+    }
+  }
+}

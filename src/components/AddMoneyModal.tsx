@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Building2,
   Check,
   CheckCircle2,
   Clock,
@@ -14,14 +15,16 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { PaymentRequestRecord, PaymentSettings } from '../types';
+import type { BankDetails, PaymentRequestRecord, PaymentSettings } from '../types';
 import { formatINR } from '../lib/api';
+import { hasBankDetails, subscribeAppSettings } from '../lib/appSettings';
 
 interface AddMoneyModalProps {
   open: boolean;
   initialAmount?: number;
   guestId: string;
   paymentSettings: PaymentSettings;
+  bankDetails?: BankDetails;
   payments: PaymentRequestRecord[];
   refreshing: boolean;
   onRefreshStatus: () => void;
@@ -33,13 +36,13 @@ interface AddMoneyModalProps {
   }) => Promise<PaymentRequestRecord>;
 }
 
-type PaymentMethodId = 'phonepe' | 'other_upi' | 'qr';
+type PaymentMethodId = 'phonepe' | 'other_upi' | 'qr' | 'bank';
 type ModalStep = 'pay' | 'verify' | 'status';
 
 const PRESET_AMOUNTS = [1, 10, 50, 100];
 
 const UPI_METHOD_META: Record<
-  Exclude<PaymentMethodId, 'qr'>,
+  'phonepe' | 'other_upi',
   {
     label: string;
     subtitle: string;
@@ -61,7 +64,7 @@ const UPI_METHOD_META: Record<
   },
 };
 
-function UpiAppLogo({ method }: { method: Exclude<PaymentMethodId, 'qr'> }) {
+function UpiAppLogo({ method }: { method: 'phonepe' | 'other_upi' }) {
   if (method === 'phonepe') {
     return (
       <span
@@ -134,6 +137,7 @@ export function AddMoneyModal({
   initialAmount,
   guestId,
   paymentSettings,
+  bankDetails,
   payments,
   refreshing,
   onRefreshStatus,
@@ -148,11 +152,14 @@ export function AddMoneyModal({
   const [utrReference, setUtrReference] = useState('');
   const [senderNote, setSenderNote] = useState('');
   const [copiedUpi, setCopiedUpi] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [qrFailed, setQrFailed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [trackedPaymentId, setTrackedPaymentId] = useState<string | null>(null);
   const [trackedFallback, setTrackedFallback] = useState<PaymentRequestRecord | null>(null);
+  const [livePaymentOverride, setLivePaymentOverride] = useState<PaymentSettings | null>(null);
+  const [liveBankOverride, setLiveBankOverride] = useState<BankDetails | null>(null);
   const [isOffline, setIsOffline] = useState(
     typeof navigator !== 'undefined' ? !navigator.onLine : false,
   );
@@ -168,17 +175,40 @@ export function AddMoneyModal({
     };
   }, []);
 
+  // Direct live Firestore subscription (app_settings/main) when modal is open
+  useEffect(() => {
+    if (!open) return;
+    const unsubscribe = subscribeAppSettings((cloud) => {
+      if (!cloud) return;
+      setLivePaymentOverride({
+        qrImageAvailable: Boolean(cloud.qrImageUrl),
+        qrImageUrl: cloud.qrImageUrl || null,
+        upiId: cloud.upiId,
+        accountLabel: cloud.accountLabel || 'STUDIO WALE HUB',
+        instructions: cloud.instructions,
+        updatedAt: typeof cloud.updatedAt === 'string' ? cloud.updatedAt : '',
+      });
+      setLiveBankOverride(cloud.bankDetails);
+      setQrFailed(false);
+    });
+    return unsubscribe;
+  }, [open]);
+
   if (!open) return null;
+
+  const effectivePayment = livePaymentOverride ?? paymentSettings;
+  const effectiveBank = liveBankOverride ?? bankDetails;
+  const showBankTransfer = hasBankDetails(effectiveBank);
 
   const parsedAmount = Number(amount);
   const isValidAmount =
     Number.isFinite(parsedAmount) && parsedAmount >= 1 && parsedAmount <= 1000000000;
-  const trimmedUpiId = paymentSettings.upiId.trim();
+  const trimmedUpiId = effectivePayment.upiId.trim();
   const hasUpiId = isValidUpiId(trimmedUpiId);
   const canPayOnline = !isOffline && isValidAmount;
   const upiQuery =
     hasUpiId && isValidAmount
-      ? buildUpiQuery(trimmedUpiId, paymentSettings.accountLabel, parsedAmount)
+      ? buildUpiQuery(trimmedUpiId, effectivePayment.accountLabel, parsedAmount)
       : '';
 
   const liveTrackedPayment = trackedPaymentId
@@ -196,7 +226,18 @@ export function AddMoneyModal({
     }
   }
 
-  function handleSelectUpiMethod(method: Exclude<PaymentMethodId, 'qr'>) {
+  async function handleCopyText(field: string, value: string) {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField(null), 1600);
+    } catch {
+      // Ignore clipboard failure
+    }
+  }
+
+  function handleSelectUpiMethod(method: 'phonepe' | 'other_upi') {
     setErrorMsg(null);
     setSelectedMethod(method);
     const meta = UPI_METHOD_META[method];
@@ -208,6 +249,13 @@ export function AddMoneyModal({
     setErrorMsg(null);
     setSelectedMethod('qr');
     setSenderNote('Paid via QR Code');
+    setStep('verify');
+  }
+
+  function handleSelectBankMethod() {
+    setErrorMsg(null);
+    setSelectedMethod('bank');
+    setSenderNote('Paid via Bank Transfer');
     setStep('verify');
   }
 
@@ -256,7 +304,9 @@ export function AddMoneyModal({
   }
 
   const activeUpiMeta =
-    selectedMethod && selectedMethod !== 'qr' ? UPI_METHOD_META[selectedMethod] : null;
+    selectedMethod === 'phonepe' || selectedMethod === 'other_upi'
+      ? UPI_METHOD_META[selectedMethod]
+      : null;
   const activeUpiHref =
     activeUpiMeta && upiQuery ? `${activeUpiMeta.schemePrefix}?${upiQuery}` : '';
 
@@ -276,7 +326,9 @@ export function AddMoneyModal({
                 : step === 'verify'
                   ? selectedMethod === 'qr'
                     ? 'Scan QR Code & Verify'
-                    : `Complete ${activeUpiMeta?.label || 'UPI'} Payment`
+                    : selectedMethod === 'bank'
+                      ? 'Bank Transfer & Verify'
+                      : `Complete ${activeUpiMeta?.label || 'UPI'} Payment`
                   : 'Payment Status'}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
@@ -446,6 +498,28 @@ export function AddMoneyModal({
                     </div>
                     <ArrowRight className="w-4 h-4 text-slate-200 shrink-0" />
                   </button>
+
+                  {showBankTransfer && (
+                    <button
+                      type="button"
+                      onClick={handleSelectBankMethod}
+                      disabled={isOffline}
+                      className="w-full min-h-[64px] px-4 rounded-2xl border border-emerald-400/30 bg-emerald-500/10 hover:bg-emerald-500/18 disabled:opacity-55 disabled:cursor-not-allowed transition flex items-center justify-between gap-3 text-left cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="h-10 w-10 rounded-xl bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 flex items-center justify-center shrink-0">
+                          <Building2 className="w-5 h-5" />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-white">Bank Transfer</p>
+                          <p className="text-xs text-slate-300/80 truncate">
+                            {effectiveBank?.bankName || 'IMPS / NEFT / RTGS direct account transfer'}
+                          </p>
+                        </div>
+                      </div>
+                      <ArrowRight className="w-4 h-4 text-slate-200 shrink-0" />
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -479,11 +553,11 @@ export function AddMoneyModal({
 
             {selectedMethod === 'qr' ? (
               <div className="rounded-2xl bg-[#0a0d22]/90 border border-violet-300/18 p-4 flex flex-col items-center text-center gap-3">
-                {paymentSettings.qrImageAvailable && paymentSettings.qrImageUrl && !qrFailed ? (
+                {effectivePayment.qrImageAvailable && effectivePayment.qrImageUrl && !qrFailed ? (
                   <div className="p-2.5 bg-white rounded-2xl shadow-lg">
                     <img
-                      src={paymentSettings.qrImageUrl}
-                      alt={`Payment QR code for ${paymentSettings.accountLabel}`}
+                      src={effectivePayment.qrImageUrl}
+                      alt={`Payment QR code for ${effectivePayment.accountLabel}`}
                       referrerPolicy="no-referrer"
                       onError={() => setQrFailed(true)}
                       className="h-44 w-44 object-contain"
@@ -493,13 +567,13 @@ export function AddMoneyModal({
                   <div className="h-36 w-36 rounded-2xl border border-dashed border-violet-300/35 bg-[#121636]/60 flex flex-col items-center justify-center gap-2 px-3 text-center">
                     <QrCode className="w-8 h-8 text-violet-300/80" />
                     <p className="text-xs text-slate-300">
-                      QR code not uploaded yet. Upload it in the Admin Panel.
+                      QR code not set yet. Save a QR URL in Admin Panel → Payment QR.
                     </p>
                   </div>
                 )}
 
                 <div className="space-y-1 w-full">
-                  <p className="text-sm font-semibold text-white">{paymentSettings.accountLabel}</p>
+                  <p className="text-sm font-semibold text-white">{effectivePayment.accountLabel}</p>
                   {hasUpiId && (
                     <button
                       type="button"
@@ -515,21 +589,68 @@ export function AddMoneyModal({
                     </button>
                   )}
                   <p className="text-xs text-slate-400 leading-relaxed pt-0.5">
-                    {paymentSettings.instructions}
+                    {effectivePayment.instructions}
                   </p>
                 </div>
+              </div>
+            ) : selectedMethod === 'bank' && effectiveBank ? (
+              <div className="rounded-2xl bg-[#0a0d22]/90 border border-emerald-400/25 p-4 space-y-2.5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-emerald-200">
+                  <Building2 className="w-4 h-4" />
+                  <span>Bank Account Details</span>
+                </div>
+                {(
+                  [
+                    { key: 'holder', label: 'Account Holder', value: effectiveBank.accountHolderName },
+                    { key: 'bank', label: 'Bank Name', value: effectiveBank.bankName },
+                    { key: 'account', label: 'Account Number', value: effectiveBank.accountNumber },
+                    { key: 'ifsc', label: 'IFSC Code', value: effectiveBank.ifscCode },
+                    { key: 'branch', label: 'Branch', value: effectiveBank.branchName },
+                  ] as const
+                )
+                  .filter((row) => row.value)
+                  .map((row) => (
+                    <div
+                      key={row.key}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-violet-300/12 bg-[#121636]/75 px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-[11px] text-slate-400">{row.label}</p>
+                        <p className="text-xs font-mono font-semibold text-white truncate">
+                          {row.value}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(row.key, row.value)}
+                        aria-label={`Copy ${row.label}`}
+                        className="min-h-[34px] min-w-[34px] rounded-lg border border-violet-300/20 bg-[#181e46] flex items-center justify-center text-amber-200 hover:border-amber-400/50 cursor-pointer shrink-0"
+                      >
+                        {copiedField === row.key ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-300" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  ))}
+                {effectivePayment.instructions && (
+                  <p className="text-xs text-slate-400 leading-relaxed pt-1">
+                    {effectivePayment.instructions}
+                  </p>
+                )}
               </div>
             ) : (
               activeUpiMeta &&
               activeUpiHref &&
-              selectedMethod && (
+              (selectedMethod === 'phonepe' || selectedMethod === 'other_upi') && (
                 <div className="rounded-2xl bg-[#0a0d22]/90 border border-violet-300/18 p-4 space-y-3 text-center">
                   <div className="flex items-center justify-center gap-2.5 text-sm font-semibold text-white">
                     <UpiAppLogo method={selectedMethod} />
                     <span>{activeUpiMeta.label} · {formatINR(parsedAmount)}</span>
                   </div>
                   <p className="text-xs text-slate-400">
-                    Payee: <strong className="text-slate-200">{paymentSettings.accountLabel}</strong> ·{' '}
+                    Payee: <strong className="text-slate-200">{effectivePayment.accountLabel}</strong> ·{' '}
                     <span className="font-mono text-amber-200">{trimmedUpiId}</span>
                   </p>
                   <div className="flex flex-col sm:flex-row gap-2">

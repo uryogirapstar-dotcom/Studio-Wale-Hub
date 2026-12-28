@@ -2,14 +2,21 @@ import { useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  CalendarCheck2,
   Check,
+  Coins,
   Copy,
+  ExternalLink,
   Gift,
   Headphones,
+  MessageCircle,
+  PlayCircle,
   PlusCircle,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
+  Trophy,
   UserCircle2,
   Wallet,
 } from 'lucide-react';
@@ -35,6 +42,29 @@ interface MenuViewProps {
   updateMessage: string | null;
   onCheckUpdate: () => void;
   onApplyUpdate: () => void;
+  privacyPolicyUrl?: string;
+  supportLink?: string;
+  appVersionLabel?: string;
+  coinBalance?: number;
+  dailyLoginCoins?: number;
+  canClaimDaily?: boolean;
+  dailyHoursLeft?: number;
+  onClaimDaily?: () => void;
+  coinsPerAd?: number;
+  adsEnabled?: boolean;
+  adsWatchedToday?: number;
+  dailyAdLimit?: number;
+  adCooldownSeconds?: number;
+  onWatchAd?: () => void;
+  milestoneProgress?: number;
+  milestoneRemaining?: number;
+  milestoneReady?: boolean;
+  milestoneBonusCoins?: number;
+  onClaimMilestone?: () => void;
+}
+
+function isSafeHttpsUrl(url?: string): url is string {
+  return typeof url === 'string' && /^https:\/\/[^\s]+$/.test(url.trim());
 }
 
 export function MenuView({
@@ -55,6 +85,25 @@ export function MenuView({
   updateMessage,
   onCheckUpdate,
   onApplyUpdate,
+  privacyPolicyUrl,
+  supportLink,
+  appVersionLabel = 'v1.0.0',
+  coinBalance = 0,
+  dailyLoginCoins = 20,
+  canClaimDaily = true,
+  dailyHoursLeft = 0,
+  onClaimDaily,
+  coinsPerAd = 15,
+  adsEnabled = true,
+  adsWatchedToday = 0,
+  dailyAdLimit = 10,
+  adCooldownSeconds = 0,
+  onWatchAd,
+  milestoneProgress = 0,
+  milestoneRemaining = 10,
+  milestoneReady = false,
+  milestoneBonusCoins = 100,
+  onClaimMilestone,
 }: MenuViewProps) {
   const [copiedId, setCopiedId] = useState(false);
 
@@ -105,6 +154,122 @@ export function MenuView({
         </button>
       </section>
 
+      {/* Rewards Center Section */}
+      {(onClaimDaily || onWatchAd || onClaimMilestone) && (
+        <section aria-label="Rewards Center" className="space-y-3">
+          <div className="flex items-center justify-between gap-3 px-1">
+            <h2 className="text-lg font-semibold text-white">Rewards Center</h2>
+            <span className="inline-flex items-center gap-1.5 text-sm font-bold text-amber-300 tabular-nums">
+              <Coins className="w-4 h-4" />
+              {coinBalance.toLocaleString('en-IN')} Coins
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {/* 1. Daily Login Reward */}
+            {onClaimDaily && (
+              <div className="glossy-card rounded-2xl p-4 space-y-3 border-emerald-400/25 flex flex-col justify-between">
+                <div className="flex items-start gap-3">
+                  <div className="h-10 w-10 rounded-xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center text-emerald-300 shrink-0">
+                    <CalendarCheck2 className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-sm font-semibold text-white">Daily Login Reward</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      {canClaimDaily
+                        ? `Claim +${dailyLoginCoins} free coins today (once every 24h)`
+                        : `Already claimed · Next reward in ~${dailyHoursLeft}h`}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onClaimDaily}
+                  disabled={!canClaimDaily}
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#071110] text-xs font-bold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {canClaimDaily ? `Claim +${dailyLoginCoins} Daily Coins` : `Come back in ~${dailyHoursLeft}h`}
+                </button>
+              </div>
+            )}
+
+            {/* 2. Watch Video Ads (30s cooldown + daily limit) */}
+            {onWatchAd && (
+              <div className="glossy-card rounded-2xl p-4 space-y-3 border-amber-400/25 flex flex-col justify-between">
+                <div className="flex items-start gap-3">
+                  <div className="h-10 w-10 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center text-amber-300 shrink-0">
+                    <PlayCircle className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-sm font-semibold text-white">Watch Video Ads</h3>
+                    <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                      Today: {adsWatchedToday}/{dailyAdLimit} watched · +{coinsPerAd} coins/ad
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onWatchAd}
+                  disabled={!adsEnabled || adsWatchedToday >= dailyAdLimit || adCooldownSeconds > 0}
+                  className="gold-button w-full min-h-[44px] px-4 rounded-xl text-xs font-bold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {!adsEnabled
+                    ? 'Ads Paused by Admin'
+                    : adsWatchedToday >= dailyAdLimit
+                      ? 'Daily Limit Reached'
+                      : adCooldownSeconds > 0
+                        ? `Wait ${adCooldownSeconds}s...`
+                        : `Watch Ad & Earn +${coinsPerAd} Coins`}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* 3. 10-Order Milestone Bonus */}
+          {onClaimMilestone && (
+            <div className="glossy-card rounded-2xl p-4 sm:p-5 space-y-3 border-violet-400/35">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="h-10 w-10 rounded-xl bg-violet-500/20 border border-violet-400/40 flex items-center justify-center text-violet-200 shrink-0">
+                    <Trophy className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-sm sm:text-base font-semibold text-white">
+                      10-Order Milestone Bonus
+                    </h3>
+                    <p className="text-xs text-slate-300 mt-0.5 tabular-nums">
+                      {milestoneProgress}/10 Orders Completed
+                      {milestoneReady ? ' · Mega Bonus Ready!' : ` · ${milestoneRemaining} more to unlock`}
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-mono font-bold text-amber-300 whitespace-nowrap shrink-0">
+                  +{milestoneBonusCoins} Coins
+                </span>
+              </div>
+              <div className="w-full h-2.5 rounded-full bg-[#090d22] overflow-hidden border border-violet-300/15">
+                <div
+                  className="h-full bg-gradient-to-r from-violet-400 via-amber-400 to-yellow-300 transition-all duration-300"
+                  style={{ width: `${Math.min(100, Math.round((milestoneProgress / 10) * 100))}%` }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={onClaimMilestone}
+                disabled={!milestoneReady || !adsEnabled}
+                className="w-full min-h-[44px] px-4 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs sm:text-sm font-bold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {milestoneReady
+                  ? !adsEnabled
+                    ? 'Ads Paused — Bonus Saved'
+                    : `Watch Ad to Claim +${milestoneBonusCoins} Mega Bonus`
+                  : `Complete ${milestoneRemaining} more orders to unlock`}
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Quick Action Cards: Refer & Earn + Support */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <button
@@ -141,6 +306,50 @@ export function MenuView({
           </div>
         </button>
       </div>
+
+      {/* Live Remote Links: Official Support Channel & Privacy Policy */}
+      {(isSafeHttpsUrl(supportLink) || isSafeHttpsUrl(privacyPolicyUrl)) && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {isSafeHttpsUrl(supportLink) && (
+            <a
+              href={supportLink.trim()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="glossy-card-soft rounded-2xl p-4 flex items-center justify-between gap-3 border-emerald-400/25 hover:border-emerald-400/55 transition"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="h-10 w-10 rounded-xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center text-emerald-300 shrink-0">
+                  <MessageCircle className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-white truncate">Official Support</p>
+                  <p className="text-xs text-slate-400 truncate">Telegram / WhatsApp Channel</p>
+                </div>
+              </div>
+              <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
+            </a>
+          )}
+          {isSafeHttpsUrl(privacyPolicyUrl) && (
+            <a
+              href={privacyPolicyUrl.trim()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="glossy-card-soft rounded-2xl p-4 flex items-center justify-between gap-3 border-violet-300/20 hover:border-violet-300/45 transition"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="h-10 w-10 rounded-xl bg-violet-500/20 border border-violet-400/35 flex items-center justify-center text-violet-200 shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-white truncate">Privacy Policy</p>
+                  <p className="text-xs text-slate-400 truncate">Terms, data &amp; compliance</p>
+                </div>
+              </div>
+              <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
+            </a>
+          )}
+        </div>
+      )}
 
       {/* Install App / APK */}
       <PWAInstallCard />
@@ -293,6 +502,10 @@ export function MenuView({
           </div>
         )}
       </section>
+
+      <p className="text-center text-xs text-slate-500 pt-1">
+        STUDIO WALE HUB · App Version {appVersionLabel}
+      </p>
     </div>
   );
 }

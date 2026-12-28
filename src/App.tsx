@@ -1,11 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ClipboardList, Menu, PlusCircle, ShoppingBag, Wallet } from 'lucide-react';
+import {
+  ArrowUpCircle,
+  ClipboardList,
+  ExternalLink,
+  Menu,
+  PlusCircle,
+  ShoppingBag,
+  Wallet,
+  Wrench,
+} from 'lucide-react';
 import type {
+  AdSettings,
+  AppControlSettings,
   AppTab,
+  BankDetails,
   GuestAccountSummary,
   GuestProfileUpdatePayload,
+  OfferItem,
   OrderRecord,
   PaymentRequestRecord,
+  PaymentRules,
   PaymentSettings,
   ReferralSettings,
   ReferralSummaryResponse,
@@ -42,12 +56,35 @@ import { ReferEarnView } from './components/ReferEarnView';
 import { AddMoneyModal } from './components/AddMoneyModal';
 import { AdminPanel } from './components/AdminPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { SplashScreen } from './components/SplashScreen';
+import { RewardAdModal } from './components/RewardAdModal';
+import { AdBanner } from './components/AdBanner';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import {
   clearOfflineGuestSnapshot,
   loadOfflineSnapshot,
   saveOfflineSnapshot,
 } from './lib/offlineCache';
+import {
+  APP_VERSION_CODE,
+  DEFAULT_AD_SETTINGS,
+  DEFAULT_APP_CONTROL,
+  DEFAULT_PAYMENT_RULES,
+  EMPTY_BANK_DETAILS,
+  subscribeAppSettings,
+} from './lib/appSettings';
+import {
+  DEFAULT_REWARD_STATE,
+  canClaimDailyReward,
+  getAdCooldownSecondsLeft,
+  getAdsWatchedToday,
+  getDailyRewardHoursLeft,
+  getMilestoneStatus,
+  getUtcDateKey,
+  loadRewardState,
+  saveRewardState,
+  type RewardState,
+} from './lib/rewards';
 
 const EMPTY_PAYMENT_SETTINGS: PaymentSettings = {
   qrImageAvailable: false,
@@ -165,8 +202,19 @@ export default function App() {
   const [walletBalance, setWalletBalance] = useState<number>(0);
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [paymentSettings, setPaymentSettings] = useState<PaymentSettings>(EMPTY_PAYMENT_SETTINGS);
+  const [bankDetails, setBankDetails] = useState<BankDetails>(EMPTY_BANK_DETAILS);
+  const [offers, setOffers] = useState<OfferItem[]>([]);
+  const [adSettings, setAdSettings] = useState<AdSettings>(DEFAULT_AD_SETTINGS);
+  const [paymentRules, setPaymentRules] = useState<PaymentRules>(DEFAULT_PAYMENT_RULES);
+  const [appControl, setAppControl] = useState<AppControlSettings>(DEFAULT_APP_CONTROL);
+  const [showSplash, setShowSplash] = useState(() => !isAdminAppMode);
+  const [rewardState, setRewardState] = useState<RewardState>(DEFAULT_REWARD_STATE);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [adModalMode, setAdModalMode] = useState<'none' | 'regular' | 'milestone'>('none');
   const [supportSettings, setSupportSettings] = useState<SupportSettings>(EMPTY_SUPPORT_SETTINGS);
   const [referralSettings, setReferralSettings] = useState<ReferralSettings | null>(null);
+  const hasCloudServicesRef = useRef(false);
+  const hasCloudPaymentRef = useRef(false);
   const [tickets, setTickets] = useState<SupportTicketRecord[]>([]);
   const [referralSummary, setReferralSummary] = useState<ReferralSummaryResponse | null>(null);
   const [pendingRefFromUrl, setPendingRefFromUrl] = useState<string>(() => {
@@ -225,13 +273,17 @@ export default function App() {
 
   const syncPublicData = useCallback(async () => {
     const bootstrap = await fetchBootstrap();
-    setServices(bootstrap.services);
-    setPaymentSettings(bootstrap.paymentSettings);
+    if (!hasCloudServicesRef.current) {
+      setServices(bootstrap.services);
+    }
+    if (!hasCloudPaymentRef.current) {
+      setPaymentSettings(bootstrap.paymentSettings);
+    }
     setSupportSettings(bootstrap.supportSettings);
     setReferralSettings(bootstrap.referralSettings);
     saveOfflineSnapshot({
-      services: bootstrap.services,
-      paymentSettings: bootstrap.paymentSettings,
+      ...(hasCloudServicesRef.current ? {} : { services: bootstrap.services }),
+      ...(hasCloudPaymentRef.current ? {} : { paymentSettings: bootstrap.paymentSettings }),
       supportSettings: bootstrap.supportSettings,
       referralSettings: bootstrap.referralSettings,
     });
@@ -247,6 +299,11 @@ export default function App() {
     if (cached) {
       if (Array.isArray(cached.services)) setServices(cached.services);
       if (cached.paymentSettings) setPaymentSettings(cached.paymentSettings);
+      if (cached.bankDetails) setBankDetails(cached.bankDetails);
+      if (Array.isArray(cached.offers)) setOffers(cached.offers);
+      if (cached.adSettings) setAdSettings(cached.adSettings);
+      if (cached.paymentRules) setPaymentRules(cached.paymentRules);
+      if (cached.appControl) setAppControl(cached.appControl);
       if (cached.supportSettings) setSupportSettings(cached.supportSettings);
       if (cached.referralSettings !== undefined) setReferralSettings(cached.referralSettings);
       if (cached.guestSummary) setGuestSummary(cached.guestSummary);
@@ -266,13 +323,17 @@ export default function App() {
 
     try {
       const bootstrap = await fetchBootstrap();
-      setServices(bootstrap.services);
-      setPaymentSettings(bootstrap.paymentSettings);
+      if (!hasCloudServicesRef.current) {
+        setServices(bootstrap.services);
+      }
+      if (!hasCloudPaymentRef.current) {
+        setPaymentSettings(bootstrap.paymentSettings);
+      }
       setSupportSettings(bootstrap.supportSettings);
       setReferralSettings(bootstrap.referralSettings);
       saveOfflineSnapshot({
-        services: bootstrap.services,
-        paymentSettings: bootstrap.paymentSettings,
+        ...(hasCloudServicesRef.current ? {} : { services: bootstrap.services }),
+        ...(hasCloudPaymentRef.current ? {} : { paymentSettings: bootstrap.paymentSettings }),
         supportSettings: bootstrap.supportSettings,
         referralSettings: bootstrap.referralSettings,
       });
@@ -308,6 +369,62 @@ export default function App() {
   useEffect(() => {
     initializeApp();
   }, [initializeApp]);
+
+  // Load per-guest rewards state whenever guestId becomes available
+  useEffect(() => {
+    if (!creds?.guestId) return;
+    setRewardState(loadRewardState(creds.guestId));
+  }, [creds?.guestId]);
+
+  // Lightweight 1-second ticker only while ad cooldown is active
+  useEffect(() => {
+    const left = getAdCooldownSecondsLeft(rewardState, Date.now());
+    if (left <= 0) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setNowTick(now);
+      if (getAdCooldownSecondsLeft(rewardState, now) <= 0) {
+        window.clearInterval(id);
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [rewardState]);
+
+  // Live Firestore sync from app_settings/main (permanent source of truth)
+  useEffect(() => {
+    const unsubscribe = subscribeAppSettings((cloud) => {
+      if (!cloud) return;
+      const nextPayment: PaymentSettings = {
+        qrImageAvailable: Boolean(cloud.qrImageUrl),
+        qrImageUrl: cloud.qrImageUrl || null,
+        upiId: cloud.upiId,
+        accountLabel: cloud.accountLabel || 'STUDIO WALE HUB',
+        instructions: cloud.instructions,
+        updatedAt: typeof cloud.updatedAt === 'string' ? cloud.updatedAt : new Date().toISOString(),
+      };
+      hasCloudPaymentRef.current = true;
+      setPaymentSettings(nextPayment);
+      setBankDetails(cloud.bankDetails);
+      setOffers(cloud.offers);
+      if (cloud.adSettings) setAdSettings(cloud.adSettings);
+      if (cloud.paymentRules) setPaymentRules(cloud.paymentRules);
+      if (cloud.appControl) setAppControl(cloud.appControl);
+      if (cloud.serviceRates.length > 0) {
+        hasCloudServicesRef.current = true;
+        setServices(cloud.serviceRates);
+      }
+      saveOfflineSnapshot({
+        paymentSettings: nextPayment,
+        bankDetails: cloud.bankDetails,
+        offers: cloud.offers,
+        ...(cloud.adSettings ? { adSettings: cloud.adSettings } : {}),
+        ...(cloud.paymentRules ? { paymentRules: cloud.paymentRules } : {}),
+        ...(cloud.appControl ? { appControl: cloud.appControl } : {}),
+        ...(cloud.serviceRates.length > 0 ? { services: cloud.serviceRates } : {}),
+      });
+    });
+    return unsubscribe;
+  }, []);
 
   // Automatically re-sync live wallet, services, and orders when internet reconnects
   useEffect(() => {
@@ -427,36 +544,120 @@ export default function App() {
   const pendingOrdersCount = orders.filter(
     (o) => o.status === 'pending' || o.status === 'in_progress',
   ).length;
+  const completedOrdersCount = orders.filter((o) => o.status === 'completed').length;
 
-  // Dedicated standalone Admin App (/sw-admin or /admin)
+  const dailyLoginCoins = paymentRules.dailyLoginCoins ?? 20;
+  const coinsPerAd = paymentRules.rewardCoinsPerAd ?? 15;
+  const dailyAdLimit = paymentRules.dailyAdLimit ?? 10;
+  const milestoneBonusCoins = paymentRules.milestoneBonusCoins ?? 100;
+  const adsWatchedToday = getAdsWatchedToday(rewardState, nowTick);
+  const adsRemainingToday = Math.max(0, dailyAdLimit - adsWatchedToday);
+  const adCooldownSeconds = getAdCooldownSecondsLeft(rewardState, nowTick);
+  const dailyReady = canClaimDailyReward(rewardState, nowTick);
+  const dailyHoursLeft = getDailyRewardHoursLeft(rewardState, nowTick);
+  const milestone = getMilestoneStatus(completedOrdersCount, rewardState.milestonesClaimed);
+
+  const persistRewards = useCallback(
+    (next: RewardState) => {
+      setRewardState(next);
+      if (creds?.guestId) saveRewardState(creds.guestId, next);
+    },
+    [creds?.guestId],
+  );
+
+  function handleClaimDailyReward() {
+    const now = Date.now();
+    if (!canClaimDailyReward(rewardState, now)) return;
+    persistRewards({
+      ...rewardState,
+      coins: rewardState.coins + dailyLoginCoins,
+      lastLoginDate: now,
+    });
+    setNowTick(now);
+  }
+
+  function handleOpenRegularAd() {
+    const now = Date.now();
+    setNowTick(now);
+    if (!adSettings.enabled) return;
+    if (getAdsWatchedToday(rewardState, now) >= dailyAdLimit) return;
+    if (getAdCooldownSecondsLeft(rewardState, now) > 0) return;
+    setAdModalMode('regular');
+  }
+
+  function handleOpenMilestoneAd() {
+    if (!adSettings.enabled || !milestone.readyToClaim) return;
+    setAdModalMode('milestone');
+  }
+
+  function handleClaimAdReward() {
+    const now = Date.now();
+    if (adModalMode === 'regular') {
+      const today = getUtcDateKey(now);
+      const count = rewardState.adWatchDate === today ? rewardState.dailyAdCount : 0;
+      if (count < dailyAdLimit) {
+        persistRewards({
+          ...rewardState,
+          coins: rewardState.coins + coinsPerAd,
+          adWatchDate: today,
+          dailyAdCount: count + 1,
+          lastAdWatchTime: now,
+        });
+      }
+    } else if (adModalMode === 'milestone') {
+      if (milestone.readyToClaim) {
+        persistRewards({
+          ...rewardState,
+          coins: rewardState.coins + milestoneBonusCoins,
+          milestonesClaimed: rewardState.milestonesClaimed + 1,
+        });
+      }
+    }
+    setNowTick(now);
+    setAdModalMode('none');
+  }
+
+  // Dedicated full-screen standalone Admin App (/sw-admin or /admin)
   if (isAdminAppMode) {
     return (
-      <div className="min-h-dvh flex flex-col text-slate-100">
-        <header className="sticky top-0 z-30 h-16 border-b border-purple-400/20 bg-[#070a1b]/92 backdrop-blur-xl">
-          <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-3">
+      <div className="min-h-dvh w-full flex flex-col bg-[#070a1b] text-slate-100">
+        <header className="sticky top-0 z-30 h-14 border-b border-purple-400/20 bg-[#070a1b]/95 backdrop-blur-xl">
+          <div className="w-full max-w-6xl mx-auto h-full px-3.5 sm:px-6 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <AdminBrandLogo size="sm" />
               <div className="min-w-0">
                 <span className="font-display font-bold text-sm sm:text-base tracking-tight gold-text whitespace-nowrap block leading-tight">
                   SW ADMIN
                 </span>
-                <span className="text-[11px] text-purple-300/90 block leading-tight">
-                  Owner Control App
+                <span className="text-[10px] text-purple-300/90 block leading-tight">
+                  Full-Screen Control App
                 </span>
               </div>
             </div>
-            <a
-              href="/"
-              className="min-h-[40px] px-3.5 rounded-xl border border-violet-300/22 bg-[#121633] text-xs font-semibold text-slate-200 hover:border-amber-400/50 inline-flex items-center whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={appUpdate.needRefresh ? appUpdate.applyUpdate : appUpdate.checkForUpdate}
+              disabled={appUpdate.checking}
+              className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                appUpdate.needRefresh
+                  ? 'border-amber-400/70 bg-amber-500/25 text-amber-200'
+                  : 'border-violet-300/22 bg-[#121633] text-slate-200 hover:border-amber-400/50'
+              }`}
             >
-              Customer App
-            </a>
+              <span>
+                {appUpdate.needRefresh
+                  ? 'Update Now'
+                  : appUpdate.checking
+                    ? 'Checking...'
+                    : 'Update App'}
+              </span>
+            </button>
           </div>
         </header>
 
         <OfflineIndicator />
 
-        <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-12">
+        <main className="flex-1 w-full max-w-6xl mx-auto px-3 sm:px-6 pt-4 pb-24">
           <AdminPanel
             token={adminToken}
             onTokenChange={setAdminToken}
@@ -465,10 +666,110 @@ export default function App() {
             }}
             onPublicDataChanged={handleRefresh}
             standalone
+            updateAvailable={appUpdate.needRefresh}
+            checkingUpdate={appUpdate.checking}
+            updateMessage={appUpdate.statusMessage}
+            onCheckUpdate={appUpdate.checkForUpdate}
+            onApplyUpdate={appUpdate.applyUpdate}
           />
         </main>
       </div>
     );
+  }
+
+  const safeHttps = (url: string) => /^https:\/\/[^\s]+$/.test(url.trim());
+
+  // Live remote Maintenance Mode gate (customer app only — SW Admin always stays accessible)
+  if (!isAdminAppMode && appControl.maintenanceMode) {
+    return (
+      <div className="min-h-dvh flex flex-col items-center justify-center p-6 text-slate-100">
+        <div className="max-w-md w-full glossy-card rounded-3xl p-8 text-center space-y-5 border-amber-400/35">
+          <div className="flex justify-center">
+            <BrandLogo size="lg" />
+          </div>
+          <div className="h-12 w-12 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center text-amber-300">
+            <Wrench className="w-6 h-6" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="font-display text-2xl font-bold text-white">Under Maintenance</h1>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              {appControl.maintenanceMessage ||
+                'App is temporarily under maintenance. We will be back shortly.'}
+            </p>
+          </div>
+          {safeHttps(appControl.supportLink) && (
+            <a
+              href={appControl.supportLink.trim()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="gold-button w-full min-h-[48px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2"
+            >
+              Contact Support
+              <ExternalLink className="w-4 h-4" />
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="w-full min-h-[44px] px-5 rounded-2xl border border-violet-300/20 bg-[#121633] text-xs font-semibold text-slate-200 hover:border-amber-400/50 cursor-pointer"
+          >
+            Check Again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Live remote Force Update gate (customer app only)
+  if (
+    !isAdminAppMode &&
+    appControl.forceUpdateEnabled &&
+    appControl.minVersionCode > APP_VERSION_CODE
+  ) {
+    const hasUpdateUrl = safeHttps(appControl.updateUrl);
+    return (
+      <div className="min-h-dvh flex flex-col items-center justify-center p-6 text-slate-100">
+        <div className="max-w-md w-full glossy-card rounded-3xl p-8 text-center space-y-5 border-violet-400/40">
+          <div className="flex justify-center">
+            <BrandLogo size="lg" />
+          </div>
+          <div className="h-12 w-12 mx-auto rounded-2xl bg-violet-500/20 border border-violet-400/40 flex items-center justify-center text-violet-200">
+            <ArrowUpCircle className="w-6 h-6" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="font-display text-2xl font-bold text-white">Update Required</h1>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              A newer version ({appControl.latestVersionName || `v${appControl.minVersionCode}`}) is
+              required to continue using STUDIO WALE HUB.
+            </p>
+          </div>
+          {hasUpdateUrl ? (
+            <a
+              href={appControl.updateUrl.trim()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="gold-button w-full min-h-[48px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2"
+            >
+              Update Now
+              <ExternalLink className="w-4 h-4" />
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={appUpdate.applyUpdate}
+              className="gold-button w-full min-h-[48px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              Update App Now
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // Animated 2.5s Splash Screen on Customer App startup
+  if (!isAdminAppMode && showSplash) {
+    return <SplashScreen onFinish={() => setShowSplash(false)} />;
   }
 
   return (
@@ -595,10 +896,30 @@ export default function App() {
             updateMessage={appUpdate.statusMessage}
             onCheckUpdate={appUpdate.checkForUpdate}
             onApplyUpdate={appUpdate.applyUpdate}
+            privacyPolicyUrl={appControl.privacyPolicyUrl}
+            supportLink={appControl.supportLink}
+            appVersionLabel={`${appControl.latestVersionName || '1.0.0'} (v${APP_VERSION_CODE})`}
+            coinBalance={rewardState.coins}
+            dailyLoginCoins={dailyLoginCoins}
+            canClaimDaily={dailyReady}
+            dailyHoursLeft={dailyHoursLeft}
+            onClaimDaily={handleClaimDailyReward}
+            coinsPerAd={coinsPerAd}
+            adsEnabled={adSettings.enabled}
+            adsWatchedToday={adsWatchedToday}
+            dailyAdLimit={dailyAdLimit}
+            adCooldownSeconds={adCooldownSeconds}
+            onWatchAd={handleOpenRegularAd}
+            milestoneProgress={milestone.progress}
+            milestoneRemaining={milestone.remaining}
+            milestoneReady={milestone.readyToClaim}
+            milestoneBonusCoins={milestoneBonusCoins}
+            onClaimMilestone={handleOpenMilestoneAd}
           />
         ) : (
           <CreateOrderView
             services={services}
+            offers={offers}
             walletBalance={walletBalance}
             guestId={creds?.guestId || ''}
             displayName={guestSummary?.displayName}
@@ -607,7 +928,17 @@ export default function App() {
             onOpenProfile={() => setShowProfile(true)}
             onRefresh={handleRefresh}
             refreshing={refreshing}
+            coinBalance={rewardState.coins}
+            coinsPerAd={coinsPerAd}
+            adsEnabled={adSettings.enabled}
+            adsRemainingToday={adsRemainingToday}
+            adCooldownSeconds={adCooldownSeconds}
+            onWatchAd={handleOpenRegularAd}
           />
+        )}
+
+        {!booting && !bootError && !showAdmin && (
+          <AdBanner adSettings={adSettings} />
         )}
       </main>
 
@@ -680,11 +1011,22 @@ export default function App() {
         initialAmount={suggestedAmount}
         guestId={creds?.guestId || ''}
         paymentSettings={paymentSettings}
+        bankDetails={bankDetails}
         payments={payments}
         refreshing={refreshing}
         onRefreshStatus={handleRefresh}
         onClose={() => setAddMoneyOpen(false)}
         onSubmitPayment={handleSubmitPayment}
+      />
+
+      {/* Rewarded Video Ad Modal */}
+      <RewardAdModal
+        open={adModalMode !== 'none'}
+        rewardCoins={adModalMode === 'milestone' ? milestoneBonusCoins : coinsPerAd}
+        title={adModalMode === 'milestone' ? '10-Order Mega Bonus Ad' : 'Watch Ad & Earn Coins'}
+        adSettings={adSettings}
+        onClaim={handleClaimAdReward}
+        onClose={() => setAdModalMode('none')}
       />
     </div>
   );

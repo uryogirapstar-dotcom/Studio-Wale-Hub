@@ -111,6 +111,57 @@
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
 
+@keyframes swhSplashLogoIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes swhSplashPulse {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.08);
+  }
+}
+
+@keyframes swhSplashTextIn {
+  0% {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.splash-logo-animate {
+  animation:
+    swhSplashLogoIn 950ms cubic-bezier(0.34, 1.56, 0.64, 1) forwards,
+    swhSplashPulse 900ms ease-in-out 950ms infinite;
+}
+
+.splash-title-animate {
+  opacity: 0;
+  animation: swhSplashTextIn 650ms cubic-bezier(0.34, 1.56, 0.64, 1) 350ms forwards;
+}
+
+.splash-tagline-animate {
+  opacity: 0;
+  animation: swhSplashTextIn 650ms ease-out 600ms forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     animation-duration: 0.01ms !important;
