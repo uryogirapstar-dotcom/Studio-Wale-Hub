@@ -428,16 +428,21 @@ export async function saveAppSettingsToFirestore(
     adSettings,
     paymentRules,
     appControl,
+    supportSettings: supportSettings || {
+      whatsappNumber: '',
+      telegramHandle: '',
+      email: '',
+      hoursText: '',
+      welcomeMessage: '',
+    },
+    referralSettings: referralSettings || {
+      enabled: true,
+      commissionPercent: 5,
+      minDepositForBonus: 50,
+    },
     updatedAt: serverTimestamp(),
     updatedBy: user.uid,
   };
-
-  if (supportSettings) {
-    payload.supportSettings = supportSettings;
-  }
-  if (referralSettings) {
-    payload.referralSettings = referralSettings;
-  }
 
   try {
     const ref = doc(db, APP_SETTINGS_COLLECTION, APP_SETTINGS_DOC_ID);
