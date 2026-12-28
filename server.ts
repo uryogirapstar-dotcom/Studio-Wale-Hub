@@ -2432,7 +2432,7 @@ async function startServer(): Promise<void> {
 
     app.get('/api/version', (_req, res) => {
       setNoStoreHeaders(res);
-      res.json({ buildId: serverBuildId });
+      res.json({ buildId: serverBuildId, version: '1.1.0', versionCode: 2 });
     });
 
     app.use(

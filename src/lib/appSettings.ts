@@ -20,7 +20,7 @@ import type {
 } from '../types';
 import { OperationType, auth, db, handleFirestoreError } from './firebase';
 
-export const APP_VERSION_CODE = 1;
+export const APP_VERSION_CODE = 2;
 export const APP_SETTINGS_COLLECTION = 'app_settings';
 export const APP_SETTINGS_DOC_ID = 'main';
 export const APP_SETTINGS_PATH = `${APP_SETTINGS_COLLECTION}/${APP_SETTINGS_DOC_ID}`;
@@ -56,7 +56,7 @@ export const DEFAULT_APP_CONTROL: AppControlSettings = {
   maintenanceMessage: 'App is temporarily under maintenance. We will be back shortly.',
   forceUpdateEnabled: false,
   minVersionCode: 1,
-  latestVersionName: '1.0.0',
+  latestVersionName: '1.1.0',
   updateUrl: '',
   privacyPolicyUrl: '',
   supportLink: '',
