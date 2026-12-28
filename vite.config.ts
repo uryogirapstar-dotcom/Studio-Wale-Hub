@@ -60,6 +60,7 @@ export default defineConfig(() => {
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [
             /^\/api\//,
+            /^\/__\//,
             /^\/\.well-known\//,
             /^\/sw-admin(\/|$)/,
             /^\/admin(\/|$)/,

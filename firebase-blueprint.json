@@ -2,7 +2,7 @@
   "entities": {
     "AppSettings": {
       "title": "AppSettings",
-      "description": "Global application settings stored at app_settings/main including UPI payment details, QR code URL, bank transfer details, promotional offers, and live service rates.",
+      "description": "Global application settings stored at app_settings/main including UPI payment details, QR code URL, bank transfer details, promotional offers, live service rates, ad settings, payment rules, app control, support settings, and referral rules.",
       "type": "object",
       "properties": {
         "upiId": {
@@ -32,28 +32,11 @@
           "type": "object",
           "description": "Optional bank transfer details for direct deposit.",
           "properties": {
-            "accountHolderName": {
-              "type": "string",
-              "maxLength": 100
-            },
-            "bankName": {
-              "type": "string",
-              "maxLength": 100
-            },
-            "accountNumber": {
-              "type": "string",
-              "maxLength": 40,
-              "pattern": "^[0-9A-Za-z\\- ]*$"
-            },
-            "ifscCode": {
-              "type": "string",
-              "maxLength": 20,
-              "pattern": "^[0-9A-Za-z]*$"
-            },
-            "branchName": {
-              "type": "string",
-              "maxLength": 100
-            }
+            "accountHolderName": { "type": "string", "maxLength": 100 },
+            "bankName": { "type": "string", "maxLength": 100 },
+            "accountNumber": { "type": "string", "maxLength": 40, "pattern": "^[0-9A-Za-z\\- ]*$" },
+            "ifscCode": { "type": "string", "maxLength": 20, "pattern": "^[0-9A-Za-z]*$" },
+            "branchName": { "type": "string", "maxLength": 100 }
           },
           "required": [
             "accountHolderName",
@@ -127,6 +110,26 @@
             }
           }
         },
+        "supportSettings": {
+          "type": "object",
+          "description": "Public customer support contact information synced from SW Admin.",
+          "properties": {
+            "whatsappNumber": { "type": "string", "maxLength": 40 },
+            "telegramHandle": { "type": "string", "maxLength": 60 },
+            "email": { "type": "string", "maxLength": 120 },
+            "hoursText": { "type": "string", "maxLength": 80 },
+            "welcomeMessage": { "type": "string", "maxLength": 400 }
+          }
+        },
+        "referralSettings": {
+          "type": "object",
+          "description": "Refer & Earn configuration synced from SW Admin.",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "commissionPercent": { "type": "number" },
+            "minDepositForBonus": { "type": "number" }
+          }
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -149,6 +152,196 @@
         "offers",
         "serviceRates",
         "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminUserRecord": {
+      "title": "AdminUserRecord",
+      "description": "Admin-only persisted customer summary (no passwords or auth secrets).",
+      "type": "object",
+      "properties": {
+        "guestId": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "username": { "type": "string", "maxLength": 60 },
+        "contactEmail": { "type": "string", "maxLength": 120 },
+        "contactPhone": { "type": "string", "maxLength": 24 },
+        "hasProfilePassword": { "type": "boolean" },
+        "walletBalance": { "type": "number" },
+        "orderCount": { "type": "number" },
+        "pendingPayments": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "guestId",
+        "displayName",
+        "username",
+        "contactEmail",
+        "contactPhone",
+        "hasProfilePassword",
+        "walletBalance",
+        "orderCount",
+        "pendingPayments",
+        "createdAt",
+        "syncedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminOrderRecord": {
+      "title": "AdminOrderRecord",
+      "description": "Admin-only persisted customer order record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "guestId": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceId": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "platform": { "type": "string", "enum": ["instagram", "facebook", "youtube"] },
+        "serviceQuality": { "type": "string", "enum": ["normal", "best", "premium"] },
+        "targetLink": { "type": "string", "maxLength": 600 },
+        "quantity": { "type": "number" },
+        "unitRatePer1000": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "cancelled", "refunded"] },
+        "adminNote": { "type": "string", "maxLength": 400 },
+        "refundedAmount": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id",
+        "guestId",
+        "serviceId",
+        "serviceName",
+        "platform",
+        "serviceQuality",
+        "targetLink",
+        "quantity",
+        "unitRatePer1000",
+        "totalAmount",
+        "status",
+        "adminNote",
+        "refundedAmount",
+        "createdAt",
+        "updatedAt",
+        "syncedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminPaymentRecord": {
+      "title": "AdminPaymentRecord",
+      "description": "Admin-only persisted payment verification request.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "guestId": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amount": { "type": "number" },
+        "utrReference": { "type": "string", "maxLength": 100 },
+        "senderNote": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "reviewedAt": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id",
+        "guestId",
+        "amount",
+        "utrReference",
+        "senderNote",
+        "status",
+        "adminNote",
+        "createdAt",
+        "reviewedAt",
+        "syncedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminTicketRecord": {
+      "title": "AdminTicketRecord",
+      "description": "Admin-only persisted customer support ticket.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "guestId": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subject": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 1600 },
+        "referenceId": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["open", "replied", "resolved"] },
+        "adminReply": { "type": "string", "maxLength": 1600 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id",
+        "guestId",
+        "subject",
+        "message",
+        "referenceId",
+        "status",
+        "adminReply",
+        "createdAt",
+        "updatedAt",
+        "syncedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminReferralRecord": {
+      "title": "AdminReferralRecord",
+      "description": "Admin-only persisted referral bonus record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referrerGuestId": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referredGuestId": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bonusEarned": { "type": "number" },
+        "qualifyingDeposits": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "lastRewardAt": { "type": "string", "maxLength": 40 },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id",
+        "referrerGuestId",
+        "referredGuestId",
+        "bonusEarned",
+        "qualifyingDeposits",
+        "createdAt",
+        "lastRewardAt",
+        "syncedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminMetaSnapshot": {
+      "title": "AdminMetaSnapshot",
+      "description": "Admin-only sync metadata for SW Admin dashboard.",
+      "type": "object",
+      "properties": {
+        "totalUsers": { "type": "number" },
+        "totalOrders": { "type": "number" },
+        "totalPayments": { "type": "number" },
+        "totalServices": { "type": "number" },
+        "totalTickets": { "type": "number" },
+        "totalReferrals": { "type": "number" },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "totalUsers",
+        "totalOrders",
+        "totalPayments",
+        "totalServices",
+        "totalTickets",
+        "totalReferrals",
+        "lastSyncedAt",
         "updatedBy"
       ]
     },
@@ -184,7 +377,31 @@
   "firestore": {
     "/app_settings/{docId}": {
       "schema": { "$ref": "#/entities/AppSettings" },
-      "description": "Single global settings document (docId == 'main') containing public payment display settings, bank details, offers, and live service rates."
+      "description": "Single global settings document (docId == 'main') containing public payment display settings, bank details, offers, live service rates, ad settings, payment rules, app control, support info, and referral rules."
+    },
+    "/admin_users/{guestId}": {
+      "schema": { "$ref": "#/entities/AdminUserRecord" },
+      "description": "Admin-only persisted customer summaries. Strict owner-only read/write."
+    },
+    "/admin_orders/{orderId}": {
+      "schema": { "$ref": "#/entities/AdminOrderRecord" },
+      "description": "Admin-only persisted orders. Strict owner-only read/write."
+    },
+    "/admin_payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/AdminPaymentRecord" },
+      "description": "Admin-only persisted payment verification requests. Strict owner-only read/write."
+    },
+    "/admin_tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/AdminTicketRecord" },
+      "description": "Admin-only persisted support tickets. Strict owner-only read/write."
+    },
+    "/admin_referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/AdminReferralRecord" },
+      "description": "Admin-only persisted referral records. Strict owner-only read/write."
+    },
+    "/admin_meta/{docId}": {
+      "schema": { "$ref": "#/entities/AdminMetaSnapshot" },
+      "description": "Admin-only sync metadata document (docId == 'snapshot')."
     },
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminMember" },

@@ -12,6 +12,8 @@ import type {
   AppControlSettings,
   AppSettingsDoc,
   BankDetails,
+  CloudReferralSettings,
+  CloudSupportSettings,
   OfferItem,
   PaymentRules,
   PlatformCategory,
@@ -130,6 +132,34 @@ export function sanitizeAppControl(raw: Partial<AppControlSettings> | undefined 
   };
 }
 
+export function sanitizeCloudSupportSettings(
+  raw: Partial<CloudSupportSettings> | undefined | null,
+): CloudSupportSettings {
+  return {
+    whatsappNumber: clampStr(raw?.whatsappNumber, 40),
+    telegramHandle: clampStr(raw?.telegramHandle, 60),
+    email: clampStr(raw?.email, 120),
+    hoursText: clampStr(raw?.hoursText, 80),
+    welcomeMessage: clampStr(raw?.welcomeMessage, 400),
+  };
+}
+
+export function sanitizeCloudReferralSettings(
+  raw: Partial<CloudReferralSettings> | undefined | null,
+): CloudReferralSettings {
+  const pct = Number(raw?.commissionPercent);
+  const minDep = Number(raw?.minDepositForBonus);
+  return {
+    enabled: raw?.enabled !== false,
+    commissionPercent:
+      Number.isFinite(pct) && pct >= 0 ? Math.min(50, Math.round(pct * 100) / 100) : 5,
+    minDepositForBonus:
+      Number.isFinite(minDep) && minDep >= 1
+        ? Math.min(1000000, Math.round(minDep * 100) / 100)
+        : 50,
+  };
+}
+
 export function sanitizeBankDetails(raw: Partial<BankDetails> | undefined | null): BankDetails {
   const accountNumber = clampStr(raw?.accountNumber, 40);
   const ifscCode = clampStr(raw?.ifscCode, 20).toUpperCase();
@@ -223,6 +253,12 @@ export function normalizeAppSettingsSnapshot(data: Record<string, unknown>): App
     adSettings: sanitizeAdSettings(data.adSettings as Partial<AdSettings>),
     paymentRules: sanitizePaymentRules(data.paymentRules as Partial<PaymentRules>),
     appControl: sanitizeAppControl(data.appControl as Partial<AppControlSettings>),
+    supportSettings: data.supportSettings
+      ? sanitizeCloudSupportSettings(data.supportSettings as Partial<CloudSupportSettings>)
+      : undefined,
+    referralSettings: data.referralSettings
+      ? sanitizeCloudReferralSettings(data.referralSettings as Partial<CloudReferralSettings>)
+      : undefined,
     updatedAt: data.updatedAt,
     updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
   };
@@ -346,6 +382,12 @@ export async function saveAppSettingsToFirestore(
   const adSettings = sanitizeAdSettings(input.adSettings);
   const paymentRules = sanitizePaymentRules(input.paymentRules);
   const appControl = sanitizeAppControl(input.appControl);
+  const supportSettings = input.supportSettings
+    ? sanitizeCloudSupportSettings(input.supportSettings)
+    : undefined;
+  const referralSettings = input.referralSettings
+    ? sanitizeCloudReferralSettings(input.referralSettings)
+    : undefined;
 
   // Reject unsafe non-HTTPS URLs explicitly before writing to Firestore
   for (const [label, val] of [
@@ -360,7 +402,7 @@ export async function saveAppSettingsToFirestore(
     }
   }
 
-  const payload = {
+  const payload: Record<string, unknown> = {
     upiId,
     accountLabel,
     qrImageUrl,
@@ -375,22 +417,31 @@ export async function saveAppSettingsToFirestore(
     updatedBy: user.uid,
   };
 
+  if (supportSettings) {
+    payload.supportSettings = supportSettings;
+  }
+  if (referralSettings) {
+    payload.referralSettings = referralSettings;
+  }
+
   try {
     const ref = doc(db, APP_SETTINGS_COLLECTION, APP_SETTINGS_DOC_ID);
     await setDoc(ref, payload, { merge: false });
     return {
-      upiId: payload.upiId,
-      accountLabel: payload.accountLabel,
-      qrImageUrl: payload.qrImageUrl,
-      instructions: payload.instructions,
-      bankDetails: payload.bankDetails,
-      offers: payload.offers,
-      serviceRates: payload.serviceRates,
-      adSettings: payload.adSettings,
-      paymentRules: payload.paymentRules,
-      appControl: payload.appControl,
+      upiId: payload.upiId as string,
+      accountLabel: payload.accountLabel as string,
+      qrImageUrl: payload.qrImageUrl as string,
+      instructions: payload.instructions as string,
+      bankDetails: payload.bankDetails as BankDetails,
+      offers: payload.offers as OfferItem[],
+      serviceRates: payload.serviceRates as ServiceItem[],
+      adSettings,
+      paymentRules,
+      appControl,
+      ...(supportSettings ? { supportSettings } : {}),
+      ...(referralSettings ? { referralSettings } : {}),
       updatedAt: new Date().toISOString(),
-      updatedBy: payload.updatedBy,
+      updatedBy: user.uid,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, APP_SETTINGS_PATH);

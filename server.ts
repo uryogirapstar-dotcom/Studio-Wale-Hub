@@ -1536,6 +1536,82 @@ app.post('/api/admin/change-password', requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
+// Shared helper: verify Firebase Google ID token server-side via Google Identity Toolkit
+async function verifyOwnerGoogleIdToken(
+  idToken: string,
+): Promise<{ ok: true; email: string; uid: string } | { ok: false; status: number; error: string }> {
+  const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+  const configRaw = fs.readFileSync(configPath, 'utf8');
+  const firebaseCfg = JSON.parse(configRaw) as { apiKey?: string };
+  if (!firebaseCfg.apiKey) {
+    return { ok: false, status: 500, error: 'Firebase configuration is unavailable on the server.' };
+  }
+
+  const verifyRes = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseCfg.apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken }),
+    },
+  );
+  if (!verifyRes.ok) {
+    return { ok: false, status: 401, error: 'Could not verify your Google account. Please sign in again.' };
+  }
+
+  const verifyData = (await verifyRes.json()) as {
+    users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+  };
+  const account = verifyData.users?.[0];
+  const ownerEmail = (process.env.ADMIN_OWNER_EMAIL || 'uryogirapstar@gmail.com').toLowerCase();
+  if (!account || !account.emailVerified || (account.email || '').toLowerCase() !== ownerEmail) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Access denied. Only the verified owner account (${ownerEmail}) is allowed.`,
+    };
+  }
+
+  return {
+    ok: true,
+    email: account.email || ownerEmail,
+    uid: account.localId || '',
+  };
+}
+
+// Primary Owner Google Sign-In for SW Admin Panel
+app.post('/api/admin/google-login', async (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`admin-google:${ip}`)) {
+    res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
+    return;
+  }
+
+  const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+  if (!idToken) {
+    res.status(400).json({ error: 'Google verification token is required.' });
+    return;
+  }
+
+  try {
+    const check = await verifyOwnerGoogleIdToken(idToken);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+
+    clearExpiredSessions();
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = Date.now() + SESSION_TTL_MS;
+    adminSessions.set(hashSessionToken(token), expiresAt);
+    persistAdminSessions();
+
+    res.json({ token, expiresAt, email: check.email });
+  } catch {
+    res.status(500).json({ error: 'Unable to verify Google login right now. Please try again.' });
+  }
+});
+
 // Secure Forgot Password reset: verifies owner Google Firebase ID token server-side
 app.post('/api/admin/reset-password', async (req, res) => {
   const ip = req.ip || 'unknown';
@@ -1563,34 +1639,9 @@ app.post('/api/admin/reset-password', async (req, res) => {
   }
 
   try {
-    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
-    const configRaw = fs.readFileSync(configPath, 'utf8');
-    const firebaseCfg = JSON.parse(configRaw) as { apiKey?: string };
-    if (!firebaseCfg.apiKey) {
-      res.status(500).json({ error: 'Firebase configuration is unavailable on the server.' });
-      return;
-    }
-
-    const verifyRes = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseCfg.apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-      },
-    );
-    if (!verifyRes.ok) {
-      res.status(401).json({ error: 'Could not verify your Google account. Please sign in again.' });
-      return;
-    }
-
-    const verifyData = (await verifyRes.json()) as {
-      users?: Array<{ email?: string; emailVerified?: boolean }>;
-    };
-    const account = verifyData.users?.[0];
-    const ownerEmail = (process.env.ADMIN_OWNER_EMAIL || 'uryogirapstar@gmail.com').toLowerCase();
-    if (!account || !account.emailVerified || (account.email || '').toLowerCase() !== ownerEmail) {
-      res.status(403).json({ error: `Only the verified owner account (${ownerEmail}) can reset the password.` });
+    const check = await verifyOwnerGoogleIdToken(idToken);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
       return;
     }
 
@@ -1609,6 +1660,176 @@ app.post('/api/admin/reset-password', async (req, res) => {
   } catch {
     res.status(500).json({ error: 'Unable to reset password right now. Please try again.' });
   }
+});
+
+// Restore missing records & display settings from Firestore after server restart (admin-only, non-destructive merge)
+app.post('/api/admin/restore-from-cloud', requireAdmin, (req, res) => {
+  const body = (req.body || {}) as {
+    paymentSettings?: Partial<StoredPaymentSettings>;
+    supportSettings?: Partial<SupportSettings>;
+    referralSettings?: Partial<ReferralSettings>;
+    orders?: unknown[];
+    payments?: unknown[];
+    tickets?: unknown[];
+    referrals?: unknown[];
+  };
+
+  let restored = 0;
+
+  if (body.paymentSettings && typeof body.paymentSettings === 'object') {
+    const ps = body.paymentSettings;
+    if (typeof ps.upiId === 'string' && (!db.paymentSettings.upiId || ps.upiId.trim())) {
+      db.paymentSettings.upiId = sanitizeText(ps.upiId, 120);
+    }
+    if (typeof ps.accountLabel === 'string' && ps.accountLabel.trim()) {
+      db.paymentSettings.accountLabel = sanitizeText(ps.accountLabel, 80);
+    }
+    if (typeof ps.instructions === 'string' && ps.instructions.trim()) {
+      db.paymentSettings.instructions = sanitizeText(ps.instructions, 500);
+    }
+    if (typeof ps.qrImageUrl === 'string' && ps.qrImageUrl.startsWith('https://')) {
+      db.paymentSettings.qrImageUrl = sanitizeText(ps.qrImageUrl, 2000);
+    }
+    db.paymentSettings.updatedAt = nowIso();
+  }
+
+  if (body.supportSettings && typeof body.supportSettings === 'object') {
+    const ss = body.supportSettings;
+    db.supportSettings = {
+      whatsappNumber: sanitizeText(ss.whatsappNumber, 40),
+      telegramHandle: sanitizeText(ss.telegramHandle, 60),
+      email: sanitizeText(ss.email, 120),
+      hoursText: sanitizeText(ss.hoursText, 80),
+      welcomeMessage: sanitizeText(ss.welcomeMessage, 400),
+      updatedAt: nowIso(),
+    };
+  }
+
+  if (body.referralSettings && typeof body.referralSettings === 'object') {
+    const rs = body.referralSettings;
+    const pct = roundMoney(Number(rs.commissionPercent));
+    const minDep = roundMoney(Number(rs.minDepositForBonus));
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 50 && Number.isFinite(minDep) && minDep >= 1) {
+      db.referralSettings = {
+        enabled: Boolean(rs.enabled),
+        commissionPercent: pct,
+        minDepositForBonus: minDep,
+        updatedAt: nowIso(),
+      };
+    }
+  }
+
+  const orderIds = new Set(db.orders.map((o) => o.id));
+  if (Array.isArray(body.orders)) {
+    for (const raw of body.orders.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const o = raw as Partial<OrderRecord>;
+      const id = sanitizeText(o.id, 80);
+      const guestId = sanitizeText(o.guestId, 40);
+      if (!id || !guestId || orderIds.has(id)) continue;
+      if (!isPlatform(o.platform)) continue;
+      const allowed: OrderStatus[] = ['pending', 'in_progress', 'completed', 'cancelled', 'refunded'];
+      const status = allowed.includes(o.status as OrderStatus) ? (o.status as OrderStatus) : 'pending';
+      db.orders.push({
+        id,
+        guestId,
+        serviceId: sanitizeText(o.serviceId, 80),
+        serviceName: sanitizeText(o.serviceName, 120),
+        platform: o.platform,
+        serviceQuality: isServiceQuality(o.serviceQuality) ? o.serviceQuality : 'normal',
+        targetLink: sanitizeText(o.targetLink, 600),
+        quantity: Math.max(1, Math.round(Number(o.quantity) || 1)),
+        unitRatePer1000: roundMoney(Math.max(0.01, Number(o.unitRatePer1000) || 1)),
+        totalAmount: roundMoney(Math.max(0, Number(o.totalAmount) || 0)),
+        status,
+        adminNote: sanitizeText(o.adminNote, 400),
+        refundedAmount: roundMoney(Math.max(0, Number(o.refundedAmount) || 0)),
+        createdAt: sanitizeText(o.createdAt, 40) || nowIso(),
+        updatedAt: sanitizeText(o.updatedAt, 40) || nowIso(),
+      });
+      orderIds.add(id);
+      restored += 1;
+    }
+  }
+
+  const payIds = new Set(db.payments.map((p) => p.id));
+  if (Array.isArray(body.payments)) {
+    for (const raw of body.payments.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const p = raw as Partial<PaymentRequestRecord>;
+      const id = sanitizeText(p.id, 80);
+      const guestId = sanitizeText(p.guestId, 40);
+      const amount = roundMoney(Number(p.amount));
+      if (!id || !guestId || payIds.has(id) || !Number.isFinite(amount) || amount <= 0) continue;
+      const status: PaymentStatus =
+        p.status === 'approved' || p.status === 'rejected' ? p.status : 'pending';
+      db.payments.push({
+        id,
+        guestId,
+        amount,
+        utrReference: sanitizeText(p.utrReference, 100),
+        senderNote: sanitizeText(p.senderNote, 300),
+        status,
+        adminNote: sanitizeText(p.adminNote, 400),
+        createdAt: sanitizeText(p.createdAt, 40) || nowIso(),
+        reviewedAt: p.reviewedAt ? sanitizeText(p.reviewedAt, 40) : null,
+      });
+      payIds.add(id);
+      restored += 1;
+    }
+  }
+
+  const tktIds = new Set(db.tickets.map((t) => t.id));
+  if (Array.isArray(body.tickets)) {
+    for (const raw of body.tickets.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const t = raw as Partial<SupportTicketRecord>;
+      const id = sanitizeText(t.id, 80);
+      const guestId = sanitizeText(t.guestId, 40);
+      if (!id || !guestId || tktIds.has(id)) continue;
+      const status: TicketStatus =
+        t.status === 'replied' || t.status === 'resolved' ? t.status : 'open';
+      db.tickets.push({
+        id,
+        guestId,
+        subject: sanitizeText(t.subject, 160),
+        message: sanitizeText(t.message, 1600),
+        referenceId: sanitizeText(t.referenceId, 80),
+        status,
+        adminReply: sanitizeText(t.adminReply, 1600),
+        createdAt: sanitizeText(t.createdAt, 40) || nowIso(),
+        updatedAt: sanitizeText(t.updatedAt, 40) || nowIso(),
+      });
+      tktIds.add(id);
+      restored += 1;
+    }
+  }
+
+  const refIds = new Set(db.referrals.map((r) => r.id));
+  if (Array.isArray(body.referrals)) {
+    for (const raw of body.referrals.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as Partial<ReferralRecord>;
+      const id = sanitizeText(r.id, 80);
+      const referrerGuestId = sanitizeText(r.referrerGuestId, 40);
+      const referredGuestId = sanitizeText(r.referredGuestId, 40);
+      if (!id || !referrerGuestId || !referredGuestId || refIds.has(id)) continue;
+      db.referrals.push({
+        id,
+        referrerGuestId,
+        referredGuestId,
+        bonusEarned: roundMoney(Math.max(0, Number(r.bonusEarned) || 0)),
+        qualifyingDeposits: Math.max(0, Math.round(Number(r.qualifyingDeposits) || 0)),
+        createdAt: sanitizeText(r.createdAt, 40) || nowIso(),
+        lastRewardAt: r.lastRewardAt ? sanitizeText(r.lastRewardAt, 40) : null,
+      });
+      refIds.add(id);
+      restored += 1;
+    }
+  }
+
+  saveDb(db);
+  res.json({ ok: true, restored });
 });
 
 // ========================

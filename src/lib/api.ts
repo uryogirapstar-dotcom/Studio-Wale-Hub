@@ -11,6 +11,7 @@ import type {
   PaymentRequestRecord,
   PaymentSettings,
   PlatformCategory,
+  ReferralRecord,
   ReferralSettings,
   ReferralSummaryResponse,
   ServiceItem,
@@ -293,6 +294,39 @@ export async function resetAdminPasswordWithGoogle(
   return requestJson('/api/admin/reset-password', {
     method: 'POST',
     body: JSON.stringify({ idToken, newPassword }),
+  });
+}
+
+export async function loginAdminWithGoogle(
+  idToken: string,
+): Promise<{ token: string; expiresAt: number; email: string }> {
+  return requestJson('/api/admin/google-login', {
+    method: 'POST',
+    body: JSON.stringify({ idToken }),
+  });
+}
+
+export async function restoreAdminFromCloud(
+  token: string,
+  payload: {
+    paymentSettings?: {
+      upiId?: string;
+      accountLabel?: string;
+      instructions?: string;
+      qrImageUrl?: string;
+    };
+    supportSettings?: Omit<SupportSettings, 'updatedAt'>;
+    referralSettings?: Omit<ReferralSettings, 'updatedAt'>;
+    orders?: OrderRecord[];
+    payments?: PaymentRequestRecord[];
+    tickets?: SupportTicketRecord[];
+    referrals?: ReferralRecord[];
+  },
+): Promise<{ ok: boolean; restored: number }> {
+  return requestJson('/api/admin/restore-from-cloud', {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
   });
 }
 

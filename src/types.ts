@@ -122,6 +122,20 @@ export interface AppControlSettings {
   supportLink: string;
 }
 
+export interface CloudSupportSettings {
+  whatsappNumber: string;
+  telegramHandle: string;
+  email: string;
+  hoursText: string;
+  welcomeMessage: string;
+}
+
+export interface CloudReferralSettings {
+  enabled: boolean;
+  commissionPercent: number;
+  minDepositForBonus: number;
+}
+
 export interface AppSettingsDoc {
   upiId: string;
   accountLabel: string;
@@ -133,8 +147,30 @@ export interface AppSettingsDoc {
   adSettings?: AdSettings;
   paymentRules?: PaymentRules;
   appControl?: AppControlSettings;
+  supportSettings?: CloudSupportSettings;
+  referralSettings?: CloudReferralSettings;
   updatedAt?: unknown;
   updatedBy?: string;
+}
+
+export interface CloudAdminMeta {
+  totalUsers: number;
+  totalOrders: number;
+  totalPayments: number;
+  totalServices: number;
+  totalTickets: number;
+  totalReferrals: number;
+  lastSyncedAt?: unknown;
+  updatedBy?: string;
+}
+
+export interface CloudAdminSnapshotData {
+  users: AdminCustomerRow[];
+  orders: OrderRecord[];
+  payments: PaymentRequestRecord[];
+  tickets: SupportTicketRecord[];
+  referrals: ReferralRecord[];
+  meta: CloudAdminMeta | null;
 }
 
 export interface GuestAccountSummary {

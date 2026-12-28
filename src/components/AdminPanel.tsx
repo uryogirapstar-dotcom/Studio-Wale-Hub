@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   ArrowLeft,
@@ -50,10 +50,12 @@ import {
   formatDateTime,
   formatINR,
   loginAdmin,
+  loginAdminWithGoogle,
   logoutAdmin,
   refundAdminOrder,
   rejectAdminPayment,
   resetAdminPasswordWithGoogle,
+  restoreAdminFromCloud,
   saveAdminPaymentSettings,
   saveAdminReferralSettings,
   saveAdminSupportSettings,
@@ -73,8 +75,14 @@ import {
   saveAppSettingsToFirestore,
 } from '../lib/appSettings';
 import {
+  loadAdminSnapshotFromFirestore,
+  syncAdminOverviewToFirestore,
+} from '../lib/cloudStore';
+import {
   ADMIN_OWNER_EMAIL,
+  FIREBASE_AUTH_HANDLER_URL,
   auth,
+  consumeGoogleRedirectResult,
   isVerifiedOwner,
   signInAdminWithGoogle,
   signOutFirebase,
@@ -158,6 +166,7 @@ export function AdminPanel({
 
   // Forgot Password recovery (verified via Owner Google Account)
   const [forgotMode, setForgotMode] = useState(false);
+  const [showPasswordLogin, setShowPasswordLogin] = useState(false);
   const [resetNewPass, setResetNewPass] = useState('');
   const [resetConfirmPass, setResetConfirmPass] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
@@ -189,8 +198,10 @@ export function AdminPanel({
   const [cloudUser, setCloudUser] = useState<User | null>(() => auth.currentUser);
   const [cloudAuthBusy, setCloudAuthBusy] = useState(false);
   const [cloudLoaded, setCloudLoaded] = useState(false);
+  const [cloudSyncInfo, setCloudSyncInfo] = useState<string | null>(null);
   const [cloudServices, setCloudServices] = useState<ServiceItem[]>([]);
   const [syncingCloud, setSyncingCloud] = useState(false);
+  const hasRestoredFromCloudRef = useRef(false);
 
   // Promotional Offers (persisted permanently in Firestore app_settings/main)
   const [offers, setOffers] = useState<OfferItem[]>([]);
@@ -258,6 +269,39 @@ export function AdminPanel({
     return unsubscribe;
   }, []);
 
+  // Complete Google Sign-In redirect flow if standalone mobile/APK used redirect fallback
+  useEffect(() => {
+    let active = true;
+    consumeGoogleRedirectResult()
+      .then(async (redirectUser) => {
+        if (!active || !redirectUser) return;
+        if (!isVerifiedOwner(redirectUser)) {
+          await signOutFirebase();
+          if (active) {
+            setAuthError(`Access denied. Only ${ADMIN_OWNER_EMAIL} can sign in to SW Admin.`);
+          }
+          return;
+        }
+        const idToken = await redirectUser.getIdToken(true);
+        const res = await loginAdminWithGoogle(idToken);
+        if (!active) return;
+        onTokenChange(res.token);
+        setStatus((prev) => ({
+          configured: prev?.configured ?? true,
+          envManaged: prev?.envManaged ?? false,
+          authenticated: true,
+        }));
+      })
+      .catch((err) => {
+        if (active) {
+          setAuthError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [onTokenChange]);
+
   const cloudIsOwner = isVerifiedOwner(cloudUser);
 
   const loadStatus = useCallback(async () => {
@@ -279,10 +323,73 @@ export function AdminPanel({
     if (!token) return;
     setLoadingOverview(true);
     try {
-      const [data, cloud] = await Promise.all([
+      const [initialData, cloud] = await Promise.all([
         fetchAdminOverview(token),
         fetchAppSettingsOnce().catch(() => null),
       ]);
+      let data = initialData;
+      const activeOwner = isVerifiedOwner(auth.currentUser);
+
+      // Load and merge persisted Firestore admin collections when Owner Google session is active
+      if (activeOwner && !hasRestoredFromCloudRef.current) {
+        hasRestoredFromCloudRef.current = true;
+        try {
+          const cloudRecords = await loadAdminSnapshotFromFirestore();
+          const hasMissingOrders = cloudRecords.orders.some(
+            (co) => !data.orders.some((so) => so.id === co.id),
+          );
+          const hasMissingPayments = cloudRecords.payments.some(
+            (cp) => !data.payments.some((sp) => sp.id === cp.id),
+          );
+          const hasMissingTickets = cloudRecords.tickets.some(
+            (ct) => !data.tickets.some((st) => st.id === ct.id),
+          );
+          const hasMissingReferrals = cloudRecords.referrals.some(
+            (cr) => !data.referrals.some((sr) => sr.id === cr.id),
+          );
+          const shouldRestoreSettings = Boolean(
+            cloud &&
+              (cloud.supportSettings ||
+                cloud.referralSettings ||
+                (!data.paymentSettings.upiId && cloud.upiId)),
+          );
+          if (
+            hasMissingOrders ||
+            hasMissingPayments ||
+            hasMissingTickets ||
+            hasMissingReferrals ||
+            shouldRestoreSettings
+          ) {
+            await restoreAdminFromCloud(token, {
+              ...(cloud
+                ? {
+                    paymentSettings: {
+                      upiId: cloud.upiId,
+                      accountLabel: cloud.accountLabel,
+                      instructions: cloud.instructions,
+                      qrImageUrl: cloud.qrImageUrl,
+                    },
+                    ...(cloud.supportSettings ? { supportSettings: cloud.supportSettings } : {}),
+                    ...(cloud.referralSettings ? { referralSettings: cloud.referralSettings } : {}),
+                  }
+                : {}),
+              orders: cloudRecords.orders,
+              payments: cloudRecords.payments,
+              tickets: cloudRecords.tickets,
+              referrals: cloudRecords.referrals,
+            }).catch(() => undefined);
+            data = await fetchAdminOverview(token);
+          }
+          if (cloudRecords.meta) {
+            setCloudSyncInfo(
+              `Cloud records: ${cloudRecords.users.length} users · ${cloudRecords.orders.length} orders · ${cloudRecords.payments.length} payments`,
+            );
+          }
+        } catch (err) {
+          console.error('Could not load Firestore admin snapshot:', err);
+        }
+      }
+
       setOverview(data);
 
       // Prefer permanent Firestore app_settings/main values over ephemeral server defaults
@@ -302,6 +409,20 @@ export function AdminPanel({
         if (cloud.serviceRates.length > 0) {
           syncAdminServicesFromCloud(token, cloud.serviceRates).catch(() => undefined);
         }
+        setSupWhatsapp(cloud.supportSettings?.whatsappNumber ?? data.supportSettings.whatsappNumber);
+        setSupTelegram(cloud.supportSettings?.telegramHandle ?? data.supportSettings.telegramHandle);
+        setSupEmail(cloud.supportSettings?.email ?? data.supportSettings.email);
+        setSupHours(cloud.supportSettings?.hoursText ?? data.supportSettings.hoursText);
+        setSupWelcome(cloud.supportSettings?.welcomeMessage ?? data.supportSettings.welcomeMessage);
+        setRefEnabled(cloud.referralSettings?.enabled ?? data.referralSettings.enabled);
+        setRefPercent(
+          String(cloud.referralSettings?.commissionPercent ?? data.referralSettings.commissionPercent),
+        );
+        setRefMinDeposit(
+          String(
+            cloud.referralSettings?.minDepositForBonus ?? data.referralSettings.minDepositForBonus,
+          ),
+        );
       } else {
         setCloudLoaded(false);
         setUpiId(data.paymentSettings.upiId);
@@ -313,16 +434,26 @@ export function AdminPanel({
             : '',
         );
         setCloudServices(data.services);
+        setSupWhatsapp(data.supportSettings.whatsappNumber);
+        setSupTelegram(data.supportSettings.telegramHandle);
+        setSupEmail(data.supportSettings.email);
+        setSupHours(data.supportSettings.hoursText);
+        setSupWelcome(data.supportSettings.welcomeMessage);
+        setRefEnabled(data.referralSettings.enabled);
+        setRefPercent(String(data.referralSettings.commissionPercent));
+        setRefMinDeposit(String(data.referralSettings.minDepositForBonus));
       }
 
-      setSupWhatsapp(data.supportSettings.whatsappNumber);
-      setSupTelegram(data.supportSettings.telegramHandle);
-      setSupEmail(data.supportSettings.email);
-      setSupHours(data.supportSettings.hoursText);
-      setSupWelcome(data.supportSettings.welcomeMessage);
-      setRefEnabled(data.referralSettings.enabled);
-      setRefPercent(String(data.referralSettings.commissionPercent));
-      setRefMinDeposit(String(data.referralSettings.minDepositForBonus));
+      // Silently keep Firestore collections in sync when Owner Google session is active
+      if (activeOwner) {
+        syncAdminOverviewToFirestore(data, cloud?.serviceRates.length || data.services.length)
+          .then((meta) => {
+            setCloudSyncInfo(
+              `Synced permanently: ${meta.totalUsers} users · ${meta.totalOrders} orders · ${meta.totalPayments} payments`,
+            );
+          })
+          .catch(() => undefined);
+      }
     } catch (err) {
       setBanner({
         type: 'err',
@@ -346,11 +477,48 @@ export function AdminPanel({
     }
   }, [token, status?.authenticated, loadOverview]);
 
+  async function handleGoogleAdminLogin() {
+    setAuthError(null);
+    setResetMessage(null);
+    setCloudAuthBusy(true);
+    try {
+      const user = await signInAdminWithGoogle();
+      if (!user) {
+        // Redirect flow started on standalone browser/APK
+        return;
+      }
+      if (!isVerifiedOwner(user)) {
+        await signOutFirebase();
+        setAuthError(
+          `Access denied. Only the verified owner account (${ADMIN_OWNER_EMAIL}) can sign in to SW Admin.`,
+        );
+        return;
+      }
+      const idToken = await user.getIdToken(true);
+      const res = await loginAdminWithGoogle(idToken);
+      hasRestoredFromCloudRef.current = false;
+      onTokenChange(res.token);
+      setStatus((prev) => ({
+        configured: prev?.configured ?? true,
+        envManaged: prev?.envManaged ?? false,
+        authenticated: true,
+      }));
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    } finally {
+      setCloudAuthBusy(false);
+    }
+  }
+
   async function handleConnectCloudOwner() {
     setCloudAuthBusy(true);
     setBanner(null);
     try {
       const user = await signInAdminWithGoogle();
+      if (!user) {
+        // Redirect flow started
+        return;
+      }
       if (!isVerifiedOwner(user)) {
         await signOutFirebase();
         setBanner({
@@ -360,6 +528,7 @@ export function AdminPanel({
         return;
       }
 
+      hasRestoredFromCloudRef.current = false;
       const existing = await fetchAppSettingsOnce().catch(() => null);
       if (existing) {
         setCloudLoaded(true);
@@ -372,15 +541,36 @@ export function AdminPanel({
         setAdSettings(existing.adSettings ?? DEFAULT_AD_SETTINGS);
         setPaymentRules(existing.paymentRules ?? DEFAULT_PAYMENT_RULES);
         setAppControl(existing.appControl ?? DEFAULT_APP_CONTROL);
+        if (existing.supportSettings) {
+          setSupWhatsapp(existing.supportSettings.whatsappNumber);
+          setSupTelegram(existing.supportSettings.telegramHandle);
+          setSupEmail(existing.supportSettings.email);
+          setSupHours(existing.supportSettings.hoursText);
+          setSupWelcome(existing.supportSettings.welcomeMessage);
+        }
+        if (existing.referralSettings) {
+          setRefEnabled(existing.referralSettings.enabled);
+          setRefPercent(String(existing.referralSettings.commissionPercent));
+          setRefMinDeposit(String(existing.referralSettings.minDepositForBonus));
+        }
         if (existing.serviceRates.length > 0) {
           setCloudServices(existing.serviceRates);
           if (token) {
             syncAdminServicesFromCloud(token, existing.serviceRates).catch(() => undefined);
           }
         }
+        if (overview) {
+          const meta = await syncAdminOverviewToFirestore(
+            overview,
+            existing.serviceRates.length || overview.services.length,
+          );
+          setCloudSyncInfo(
+            `Synced permanently: ${meta.totalUsers} users · ${meta.totalOrders} orders · ${meta.totalPayments} payments`,
+          );
+        }
         setBanner({
           type: 'ok',
-          text: `Connected as ${user.email}. Loaded existing data from app_settings/main.`,
+          text: `Connected as ${user.email}. Loaded existing data & synced permanently with Firestore.`,
         });
         return;
       }
@@ -398,12 +588,28 @@ export function AdminPanel({
           adSettings,
           paymentRules,
           appControl,
+          supportSettings: {
+            whatsappNumber: supWhatsapp.trim(),
+            telegramHandle: supTelegram.trim(),
+            email: supEmail.trim(),
+            hoursText: supHours.trim(),
+            welcomeMessage: supWelcome.trim(),
+          },
+          referralSettings: {
+            enabled: refEnabled,
+            commissionPercent: Number(refPercent) || 0,
+            minDepositForBonus: Number(refMinDeposit) || 50,
+          },
         });
+        const meta = await syncAdminOverviewToFirestore(overview, targetServices.length);
+        setCloudSyncInfo(
+          `Synced permanently: ${meta.totalUsers} users · ${meta.totalOrders} orders · ${meta.totalPayments} payments`,
+        );
         setCloudLoaded(true);
         onPublicDataChanged();
         setBanner({
           type: 'ok',
-          text: `Connected as ${user.email} and saved ${targetServices.length} services & settings into app_settings/main.`,
+          text: `Connected as ${user.email} and saved ${targetServices.length} services, settings, users & orders permanently into Firestore.`,
         });
       } else {
         setBanner({
@@ -466,6 +672,9 @@ export function AdminPanel({
   async function handleLogout() {
     await logoutAdmin(token);
     await signOutFirebase().catch(() => undefined);
+    hasRestoredFromCloudRef.current = false;
+    setCloudSyncInfo(null);
+    setCloudLoaded(false);
     onTokenChange(null);
     setOverview(null);
     setStatus((prev) => (prev ? { ...prev, authenticated: false } : null));
@@ -503,6 +712,18 @@ export function AdminPanel({
       adSettings?: AdSettings;
       paymentRules?: PaymentRules;
       appControl?: AppControlSettings;
+      supportSettings?: {
+        whatsappNumber: string;
+        telegramHandle: string;
+        email: string;
+        hoursText: string;
+        welcomeMessage: string;
+      };
+      referralSettings?: {
+        enabled: boolean;
+        commissionPercent: number;
+        minDepositForBonus: number;
+      };
     }) => {
       const activeServices = overrides?.serviceRates ?? (cloudServices.length > 0 ? cloudServices : overview?.services ?? []);
       return saveAppSettingsToFirestore({
@@ -516,6 +737,18 @@ export function AdminPanel({
         adSettings: overrides?.adSettings ?? adSettings,
         paymentRules: overrides?.paymentRules ?? paymentRules,
         appControl: overrides?.appControl ?? appControl,
+        supportSettings: overrides?.supportSettings ?? {
+          whatsappNumber: supWhatsapp.trim(),
+          telegramHandle: supTelegram.trim(),
+          email: supEmail.trim(),
+          hoursText: supHours.trim(),
+          welcomeMessage: supWelcome.trim(),
+        },
+        referralSettings: overrides?.referralSettings ?? {
+          enabled: refEnabled,
+          commissionPercent: Number(refPercent) || 0,
+          minDepositForBonus: Number(refMinDeposit) || 50,
+        },
       });
     },
     [
@@ -530,6 +763,14 @@ export function AdminPanel({
       adSettings,
       paymentRules,
       appControl,
+      supWhatsapp,
+      supTelegram,
+      supEmail,
+      supHours,
+      supWelcome,
+      refEnabled,
+      refPercent,
+      refMinDeposit,
     ],
   );
 
@@ -729,11 +970,15 @@ export function AdminPanel({
       if (token) {
         await syncAdminServicesFromCloud(token, targetServices);
       }
+      const meta = await syncAdminOverviewToFirestore(overview, targetServices.length);
+      setCloudSyncInfo(
+        `Synced permanently: ${meta.totalUsers} users · ${meta.totalOrders} orders · ${meta.totalPayments} payments`,
+      );
       setCloudLoaded(true);
       onPublicDataChanged();
       setBanner({
         type: 'ok',
-        text: 'All UPI, QR URL, Bank Details, Offers & Service Rates synced permanently with Firestore.',
+        text: `All settings, ${targetServices.length} services, ${meta.totalUsers} users, ${meta.totalOrders} orders & ${meta.totalPayments} payments synced permanently to Firestore.`,
       });
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Cloud sync failed.' });
@@ -957,16 +1202,26 @@ export function AdminPanel({
     setSavingSupport(true);
     setBanner(null);
     try {
-      await saveAdminSupportSettings(token, {
+      const nextSupport = {
         whatsappNumber: supWhatsapp.trim(),
         telegramHandle: supTelegram.trim(),
         email: supEmail.trim(),
         hoursText: supHours.trim(),
         welcomeMessage: supWelcome.trim(),
-      });
+      };
+      await saveAdminSupportSettings(token, nextSupport);
+      if (cloudIsOwner) {
+        await persistCloudSnapshot({ supportSettings: nextSupport });
+        setCloudLoaded(true);
+      }
       await loadOverview();
       onPublicDataChanged();
-      setBanner({ type: 'ok', text: 'Support settings saved.' });
+      setBanner({
+        type: 'ok',
+        text: cloudIsOwner
+          ? 'Support settings saved permanently to Firestore.'
+          : 'Support settings saved.',
+      });
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save support settings.' });
     } finally {
@@ -993,14 +1248,24 @@ export function AdminPanel({
     setSavingRef(true);
     setBanner(null);
     try {
-      await saveAdminReferralSettings(token, {
+      const nextReferral = {
         enabled: refEnabled,
         commissionPercent: Number(refPercent),
         minDepositForBonus: Number(refMinDeposit),
-      });
+      };
+      await saveAdminReferralSettings(token, nextReferral);
+      if (cloudIsOwner) {
+        await persistCloudSnapshot({ referralSettings: nextReferral });
+        setCloudLoaded(true);
+      }
       await loadOverview();
       onPublicDataChanged();
-      setBanner({ type: 'ok', text: 'Referral settings saved.' });
+      setBanner({
+        type: 'ok',
+        text: cloudIsOwner
+          ? 'Referral settings saved permanently to Firestore.'
+          : 'Referral settings saved.',
+      });
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save referral settings.' });
     } finally {
@@ -1054,6 +1319,9 @@ export function AdminPanel({
     setResetBusy(true);
     try {
       const user = await signInAdminWithGoogle();
+      if (!user) {
+        return;
+      }
       if (!isVerifiedOwner(user)) {
         await signOutFirebase();
         setAuthError(`Only the verified owner account (${ADMIN_OWNER_EMAIL}) can reset this password.`);
@@ -1179,66 +1447,111 @@ export function AdminPanel({
               </button>
             </form>
           ) : (
-            <form onSubmit={needsSetup ? handleSetupSubmit : handleLoginSubmit} className="space-y-4">
-              <div>
-                <label htmlFor="admin-password" className="block text-sm font-medium text-slate-200 mb-1.5">
-                  {needsSetup ? 'Strong Admin Password (10+ chars, A-Z, a-z, 0-9)' : 'Admin Password'}
-                </label>
-                <input
-                  id="admin-password"
-                  type="password"
-                  required
-                  minLength={needsSetup ? 10 : 1}
-                  autoComplete={needsSetup ? 'new-password' : 'current-password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
-                />
+            <div className="space-y-4">
+              {/* Primary Owner Google Sign-In (connects both SW Admin & permanent Firestore sync in one tap) */}
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  onClick={handleGoogleAdminLogin}
+                  disabled={cloudAuthBusy}
+                  className="gold-button w-full min-h-[52px] rounded-2xl text-sm sm:text-base font-bold inline-flex items-center justify-center gap-2.5 transition disabled:opacity-50 cursor-pointer"
+                >
+                  <Cloud className="w-5 h-5" />
+                  <span>
+                    {cloudAuthBusy ? 'Signing in with Google...' : 'Sign In with Owner Google Account'}
+                  </span>
+                </button>
+                <p className="text-[11px] text-slate-400 text-center leading-relaxed">
+                  Authorized owner Gmail only: <span className="text-amber-300 font-semibold">{ADMIN_OWNER_EMAIL}</span>
+                  <br />
+                  Automatically enables permanent Firebase Firestore sync for all settings, services, orders, payments &amp; ads.
+                </p>
               </div>
 
-              {needsSetup && (
-                <div>
-                  <label htmlFor="admin-password-confirm" className="block text-sm font-medium text-slate-200 mb-1.5">
-                    Confirm Password
-                  </label>
-                  <input
-                    id="admin-password-confirm"
-                    type="password"
-                    required
-                    autoComplete="new-password"
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
-                  />
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={authBusy}
-                className="gold-button w-full min-h-[50px] rounded-2xl text-base font-bold transition disabled:opacity-50 cursor-pointer"
-              >
-                {authBusy
-                  ? 'Verifying...'
-                  : needsSetup
-                    ? 'Save Password & Enter Admin'
-                    : 'Sign In to Admin Panel'}
-              </button>
-
-              {!needsSetup && !status?.envManaged && (
+              <div className="pt-2 border-t border-violet-300/15">
                 <button
                   type="button"
                   onClick={() => {
-                    setForgotMode(true);
+                    setShowPasswordLogin((prev) => !prev);
                     setAuthError(null);
-                    setResetMessage(null);
                   }}
-                  className="w-full min-h-[38px] text-xs font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                  className="w-full min-h-[38px] text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
                 >
-                  Forgot Password?
+                  {showPasswordLogin
+                    ? 'Hide password login'
+                    : needsSetup
+                      ? 'Or set up a backup admin password'
+                      : 'Or sign in with admin password'}
                 </button>
+              </div>
+
+              {showPasswordLogin && (
+                <form onSubmit={needsSetup ? handleSetupSubmit : handleLoginSubmit} className="space-y-4 pt-1">
+                  <div>
+                    <label htmlFor="admin-password" className="block text-sm font-medium text-slate-200 mb-1.5">
+                      {needsSetup ? 'Strong Admin Password (10+ chars, A-Z, a-z, 0-9)' : 'Admin Password'}
+                    </label>
+                    <input
+                      id="admin-password"
+                      type="password"
+                      required
+                      minLength={needsSetup ? 10 : 1}
+                      autoComplete={needsSetup ? 'new-password' : 'current-password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
+                    />
+                  </div>
+
+                  {needsSetup && (
+                    <div>
+                      <label htmlFor="admin-password-confirm" className="block text-sm font-medium text-slate-200 mb-1.5">
+                        Confirm Password
+                      </label>
+                      <input
+                        id="admin-password-confirm"
+                        type="password"
+                        required
+                        autoComplete="new-password"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
+                      />
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="w-full min-h-[48px] rounded-2xl border border-violet-300/25 bg-[#121633] hover:border-amber-400/50 text-sm font-semibold text-white transition disabled:opacity-50 cursor-pointer"
+                  >
+                    {authBusy
+                      ? 'Verifying...'
+                      : needsSetup
+                        ? 'Save Backup Password & Enter'
+                        : 'Sign In with Password'}
+                  </button>
+
+                  {!needsSetup && !status?.envManaged && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotMode(true);
+                        setAuthError(null);
+                        setResetMessage(null);
+                      }}
+                      className="w-full min-h-[38px] text-xs font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                    >
+                      Forgot Password?
+                    </button>
+                  )}
+                </form>
               )}
-            </form>
+
+              <p className="text-[10px] text-slate-500 text-center break-all">
+                OAuth handler: {FIREBASE_AUTH_HANDLER_URL}
+              </p>
+            </div>
           )}
         </div>
 
@@ -1395,8 +1708,8 @@ export function AdminPanel({
             </p>
             <p className="text-xs text-slate-300 leading-relaxed">
               {cloudIsOwner
-                ? `Signed in as ${cloudUser?.email}. ${cloudLoaded ? 'UPI, QR URL, Bank, Offers & Rates synced from app_settings/main.' : 'Click Sync Now to initialize app_settings/main.'}`
-                : `Sign in with ${ADMIN_OWNER_EMAIL} so Admin saves persist permanently in Firestore (app_settings/main) across restarts.`}
+                ? `Signed in as ${cloudUser?.email}. ${cloudLoaded ? cloudSyncInfo || 'UPI, QR URL, Bank, Offers, Rates, Ads, Users & Orders synced with Firestore.' : 'Tap Sync Now to initialize Firestore storage.'}`
+                : `Sign in with ${ADMIN_OWNER_EMAIL} so all settings, services, ads, users, orders & payments persist permanently in Firestore.`}
             </p>
           </div>
         </div>

@@ -30,7 +30,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerifiedEmail() && (
-        request.auth.token.email == 'uryogirapstar@gmail.com' ||
+        (request.auth.token.email is string && request.auth.token.email.lower() == 'uryogirapstar@gmail.com') ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -131,6 +131,26 @@ service cloud.firestore {
         && ctrl.supportLink.matches('^(|https://[^\\s]+)$');
     }
 
+    function isValidSupportSettings(sup) {
+      return sup is map
+        && sup.keys().hasAll(['whatsappNumber', 'telegramHandle', 'email', 'hoursText', 'welcomeMessage'])
+        && sup.keys().hasOnly(['whatsappNumber', 'telegramHandle', 'email', 'hoursText', 'welcomeMessage'])
+        && sup.whatsappNumber is string && sup.whatsappNumber.size() <= 40
+        && sup.telegramHandle is string && sup.telegramHandle.size() <= 60
+        && sup.email is string && sup.email.size() <= 120
+        && sup.hoursText is string && sup.hoursText.size() <= 80
+        && sup.welcomeMessage is string && sup.welcomeMessage.size() <= 400;
+    }
+
+    function isValidReferralSettings(ref) {
+      return ref is map
+        && ref.keys().hasAll(['enabled', 'commissionPercent', 'minDepositForBonus'])
+        && ref.keys().hasOnly(['enabled', 'commissionPercent', 'minDepositForBonus'])
+        && ref.enabled is bool
+        && ref.commissionPercent is number && ref.commissionPercent >= 0 && ref.commissionPercent <= 50
+        && ref.minDepositForBonus is number && ref.minDepositForBonus >= 1 && ref.minDepositForBonus <= 1000000;
+    }
+
     function isValidAppSettings(data) {
       return data.upiId is string && data.upiId.size() <= 120
         && data.upiId.matches('^(|[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z]{2,64})$')
@@ -146,10 +166,98 @@ service cloud.firestore {
         && (!('adSettings' in data) || isValidAdSettings(data.adSettings))
         && (!('paymentRules' in data) || isValidPaymentRules(data.paymentRules))
         && (!('appControl' in data) || isValidAppControl(data.appControl))
+        && (!('supportSettings' in data) || isValidSupportSettings(data.supportSettings))
+        && (!('referralSettings' in data) || isValidReferralSettings(data.referralSettings))
         && data.updatedAt == request.time
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
         && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$')
         && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidAdminUser(data) {
+      return data.guestId is string && data.guestId.size() >= 1 && data.guestId.size() <= 40 && data.guestId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.displayName is string && data.displayName.size() <= 80
+        && data.username is string && data.username.size() <= 60
+        && data.contactEmail is string && data.contactEmail.size() <= 120
+        && data.contactPhone is string && data.contactPhone.size() <= 24
+        && data.hasProfilePassword is bool
+        && data.walletBalance is number && data.walletBalance >= 0 && data.walletBalance <= 1000000000
+        && data.orderCount is number && data.orderCount >= 0 && data.orderCount <= 1000000
+        && data.pendingPayments is number && data.pendingPayments >= 0 && data.pendingPayments <= 1000000
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.syncedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidAdminOrder(data) {
+      return data.id is string && data.id.size() >= 1 && data.id.size() <= 80 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.guestId is string && data.guestId.size() >= 1 && data.guestId.size() <= 40 && data.guestId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.serviceId is string && data.serviceId.size() >= 1 && data.serviceId.size() <= 80 && data.serviceId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.serviceName is string && data.serviceName.size() >= 1 && data.serviceName.size() <= 120
+        && data.platform in ['instagram', 'facebook', 'youtube']
+        && data.serviceQuality in ['normal', 'best', 'premium']
+        && data.targetLink is string && data.targetLink.size() <= 600
+        && data.quantity is number && data.quantity >= 1 && data.quantity <= 10000000
+        && data.unitRatePer1000 is number && data.unitRatePer1000 > 0 && data.unitRatePer1000 <= 100000
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 1000000000
+        && data.status in ['pending', 'in_progress', 'completed', 'cancelled', 'refunded']
+        && data.adminNote is string && data.adminNote.size() <= 400
+        && data.refundedAmount is number && data.refundedAmount >= 0 && data.refundedAmount <= 1000000000
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40
+        && data.syncedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidAdminPayment(data) {
+      return data.id is string && data.id.size() >= 1 && data.id.size() <= 80 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.guestId is string && data.guestId.size() >= 1 && data.guestId.size() <= 40 && data.guestId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.amount is number && data.amount > 0 && data.amount <= 1000000000
+        && data.utrReference is string && data.utrReference.size() <= 100
+        && data.senderNote is string && data.senderNote.size() <= 300
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.adminNote is string && data.adminNote.size() <= 400
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.reviewedAt is string && data.reviewedAt.size() <= 40
+        && data.syncedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidAdminTicket(data) {
+      return data.id is string && data.id.size() >= 1 && data.id.size() <= 80 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.guestId is string && data.guestId.size() >= 1 && data.guestId.size() <= 40 && data.guestId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.subject is string && data.subject.size() <= 160
+        && data.message is string && data.message.size() <= 1600
+        && data.referenceId is string && data.referenceId.size() <= 80
+        && data.status in ['open', 'replied', 'resolved']
+        && data.adminReply is string && data.adminReply.size() <= 1600
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40
+        && data.syncedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidAdminReferral(data) {
+      return data.id is string && data.id.size() >= 1 && data.id.size() <= 80 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.referrerGuestId is string && data.referrerGuestId.size() >= 1 && data.referrerGuestId.size() <= 40 && data.referrerGuestId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.referredGuestId is string && data.referredGuestId.size() >= 1 && data.referredGuestId.size() <= 40 && data.referredGuestId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.bonusEarned is number && data.bonusEarned >= 0 && data.bonusEarned <= 1000000000
+        && data.qualifyingDeposits is number && data.qualifyingDeposits >= 0 && data.qualifyingDeposits <= 1000000
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.lastRewardAt is string && data.lastRewardAt.size() <= 40
+        && data.syncedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidAdminMeta(data) {
+      return data.totalUsers is number && data.totalUsers >= 0 && data.totalUsers <= 10000000
+        && data.totalOrders is number && data.totalOrders >= 0 && data.totalOrders <= 10000000
+        && data.totalPayments is number && data.totalPayments >= 0 && data.totalPayments <= 10000000
+        && data.totalServices is number && data.totalServices >= 0 && data.totalServices <= 1000
+        && data.totalTickets is number && data.totalTickets >= 0 && data.totalTickets <= 10000000
+        && data.totalReferrals is number && data.totalReferrals >= 0 && data.totalReferrals <= 10000000
+        && data.lastSyncedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
     }
 
     // ---- Connectivity probe (read-only single document) ----
@@ -181,6 +289,7 @@ service cloud.firestore {
           'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
           'bankDetails', 'offers', 'serviceRates',
           'adSettings', 'paymentRules', 'appControl',
+          'supportSettings', 'referralSettings',
           'updatedAt', 'updatedBy'
         ])
         && isValidAppSettings(incoming())
@@ -193,7 +302,192 @@ service cloud.firestore {
           'upiId', 'accountLabel', 'qrImageUrl', 'instructions',
           'bankDetails', 'offers', 'serviceRates',
           'adSettings', 'paymentRules', 'appControl',
+          'supportSettings', 'referralSettings',
           'updatedAt', 'updatedBy'
+        ])
+        && isAdmin();
+
+      allow delete: if false;
+    }
+
+    // ---- Admin-Only Customer Records (contains contact PII — strictly owner/admin only) ----
+    match /admin_users/{guestId} {
+      allow get: if isValidId(guestId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(guestId)
+        && incoming().guestId == guestId
+        && incoming().keys().hasAll([
+          'guestId', 'displayName', 'username', 'contactEmail', 'contactPhone',
+          'hasProfilePassword', 'walletBalance', 'orderCount', 'pendingPayments',
+          'createdAt', 'syncedAt', 'updatedBy'
+        ])
+        && incoming().keys().hasOnly([
+          'guestId', 'displayName', 'username', 'contactEmail', 'contactPhone',
+          'hasProfilePassword', 'walletBalance', 'orderCount', 'pendingPayments',
+          'createdAt', 'syncedAt', 'updatedBy'
+        ])
+        && isValidAdminUser(incoming())
+        && isAdmin();
+
+      allow update: if isValidId(guestId)
+        && incoming().guestId == guestId
+        && isValidAdminUser(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'username', 'contactEmail', 'contactPhone',
+          'hasProfilePassword', 'walletBalance', 'orderCount', 'pendingPayments',
+          'createdAt', 'syncedAt', 'updatedBy'
+        ])
+        && isAdmin();
+
+      allow delete: if isValidId(guestId) && isAdmin();
+    }
+
+    // ---- Admin-Only Orders ----
+    match /admin_orders/{orderId} {
+      allow get: if isValidId(orderId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(orderId)
+        && incoming().id == orderId
+        && incoming().keys().hasAll([
+          'id', 'guestId', 'serviceId', 'serviceName', 'platform', 'serviceQuality',
+          'targetLink', 'quantity', 'unitRatePer1000', 'totalAmount', 'status',
+          'adminNote', 'refundedAmount', 'createdAt', 'updatedAt', 'syncedAt', 'updatedBy'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'guestId', 'serviceId', 'serviceName', 'platform', 'serviceQuality',
+          'targetLink', 'quantity', 'unitRatePer1000', 'totalAmount', 'status',
+          'adminNote', 'refundedAmount', 'createdAt', 'updatedAt', 'syncedAt', 'updatedBy'
+        ])
+        && isValidAdminOrder(incoming())
+        && isAdmin();
+
+      allow update: if isValidId(orderId)
+        && incoming().id == orderId
+        && isValidAdminOrder(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'guestId', 'serviceId', 'serviceName', 'platform', 'serviceQuality',
+          'targetLink', 'quantity', 'unitRatePer1000', 'totalAmount', 'status',
+          'adminNote', 'refundedAmount', 'createdAt', 'updatedAt', 'syncedAt', 'updatedBy'
+        ])
+        && isAdmin();
+
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    // ---- Admin-Only Payments ----
+    match /admin_payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(paymentId)
+        && incoming().id == paymentId
+        && incoming().keys().hasAll([
+          'id', 'guestId', 'amount', 'utrReference', 'senderNote',
+          'status', 'adminNote', 'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'guestId', 'amount', 'utrReference', 'senderNote',
+          'status', 'adminNote', 'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
+        ])
+        && isValidAdminPayment(incoming())
+        && isAdmin();
+
+      allow update: if isValidId(paymentId)
+        && incoming().id == paymentId
+        && isValidAdminPayment(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'guestId', 'amount', 'utrReference', 'senderNote',
+          'status', 'adminNote', 'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
+        ])
+        && isAdmin();
+
+      allow delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    // ---- Admin-Only Support Tickets ----
+    match /admin_tickets/{ticketId} {
+      allow get: if isValidId(ticketId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(ticketId)
+        && incoming().id == ticketId
+        && incoming().keys().hasAll([
+          'id', 'guestId', 'subject', 'message', 'referenceId',
+          'status', 'adminReply', 'createdAt', 'updatedAt', 'syncedAt', 'updatedBy'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'guestId', 'subject', 'message', 'referenceId',
+          'status', 'adminReply', 'createdAt', 'updatedAt', 'syncedAt', 'updatedBy'
+        ])
+        && isValidAdminTicket(incoming())
+        && isAdmin();
+
+      allow update: if isValidId(ticketId)
+        && incoming().id == ticketId
+        && isValidAdminTicket(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'guestId', 'subject', 'message', 'referenceId',
+          'status', 'adminReply', 'createdAt', 'updatedAt', 'syncedAt', 'updatedBy'
+        ])
+        && isAdmin();
+
+      allow delete: if isValidId(ticketId) && isAdmin();
+    }
+
+    // ---- Admin-Only Referrals ----
+    match /admin_referrals/{referralId} {
+      allow get: if isValidId(referralId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(referralId)
+        && incoming().id == referralId
+        && incoming().keys().hasAll([
+          'id', 'referrerGuestId', 'referredGuestId', 'bonusEarned',
+          'qualifyingDeposits', 'createdAt', 'lastRewardAt', 'syncedAt', 'updatedBy'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'referrerGuestId', 'referredGuestId', 'bonusEarned',
+          'qualifyingDeposits', 'createdAt', 'lastRewardAt', 'syncedAt', 'updatedBy'
+        ])
+        && isValidAdminReferral(incoming())
+        && isAdmin();
+
+      allow update: if isValidId(referralId)
+        && incoming().id == referralId
+        && isValidAdminReferral(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'referrerGuestId', 'referredGuestId', 'bonusEarned',
+          'qualifyingDeposits', 'createdAt', 'lastRewardAt', 'syncedAt', 'updatedBy'
+        ])
+        && isAdmin();
+
+      allow delete: if isValidId(referralId) && isAdmin();
+    }
+
+    // ---- Admin Sync Metadata (admin_meta/snapshot) ----
+    match /admin_meta/{docId} {
+      allow get: if isValidId(docId) && docId == 'snapshot' && isAdmin();
+      allow list: if false;
+
+      allow create: if isValidId(docId) && docId == 'snapshot'
+        && incoming().keys().hasAll([
+          'totalUsers', 'totalOrders', 'totalPayments', 'totalServices',
+          'totalTickets', 'totalReferrals', 'lastSyncedAt', 'updatedBy'
+        ])
+        && incoming().keys().hasOnly([
+          'totalUsers', 'totalOrders', 'totalPayments', 'totalServices',
+          'totalTickets', 'totalReferrals', 'lastSyncedAt', 'updatedBy'
+        ])
+        && isValidAdminMeta(incoming())
+        && isAdmin();
+
+      allow update: if isValidId(docId) && docId == 'snapshot'
+        && isValidAdminMeta(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalUsers', 'totalOrders', 'totalPayments', 'totalServices',
+          'totalTickets', 'totalReferrals', 'lastSyncedAt', 'updatedBy'
         ])
         && isAdmin();
 
