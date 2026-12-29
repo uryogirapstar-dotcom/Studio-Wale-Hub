@@ -29,9 +29,6 @@ jobs:
             artifact_name: Final-Admin-APK
             apk_filename: SW-Admin-Final-Release.apk
 
-    env:
-      KEYSTORE_PATH: ${{ runner.temp }}/release-${{ matrix.target }}.keystore
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -98,6 +95,7 @@ jobs:
 
       - name: Sign and verify Final Release APK
         env:
+          TARGET_APP: ${{ matrix.target }}
           APK_FILENAME: ${{ matrix.apk_filename }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -105,6 +103,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/release-$TARGET_APP.keystore"
           BUILD_TOOLS_DIR="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
           ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
           APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
