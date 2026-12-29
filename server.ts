@@ -2123,8 +2123,16 @@ app.get('/api/admin/supabase-status', requireAdmin, async (_req, res) => {
 
 app.post('/api/admin/supabase-sync', requireAdmin, async (_req, res) => {
   try {
-    await syncDbToSupabase(db);
-    res.json({ ok: true, message: 'All data synchronized to Supabase successfully.' });
+    const result = await syncDbToSupabase(db);
+    if (result.skipped) {
+      res.json({
+        ok: true,
+        synced: false,
+        message: 'Saved safely on server. Add SUPABASE_SERVICE_ROLE_KEY in Secrets to enable cloud mirroring.',
+      });
+      return;
+    }
+    res.json({ ok: true, synced: true, message: 'All data synchronized to Supabase successfully.' });
   } catch (err) {
     res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
   }

@@ -339,12 +339,12 @@ export function AdminPanel({
           : supaApp?.qrImageUrl || '',
       );
       setBankDetails(
-        data.bankDetails && Object.keys(data.bankDetails).length > 0
-          ? data.bankDetails
+        data.bankDetails && typeof data.bankDetails === 'object'
+          ? { ...EMPTY_BANK_DETAILS, ...data.bankDetails }
           : supaApp?.bankDetails ?? EMPTY_BANK_DETAILS,
       );
       setOffers(
-        Array.isArray(data.offers) && data.offers.length > 0
+        Array.isArray(data.offers)
           ? data.offers
           : supaApp?.offers ?? [],
       );
@@ -362,7 +362,7 @@ export function AdminPanel({
       setBroadcast(
         data.broadcastNotification ?? supaApp?.broadcastNotification ?? DEFAULT_BROADCAST_NOTIFICATION,
       );
-      setCloudServices(data.services.length > 0 ? data.services : supaApp?.serviceRates ?? []);
+      setCloudServices(Array.isArray(data.services) ? data.services : supaApp?.serviceRates ?? []);
 
       setSupWhatsapp(data.supportSettings.whatsappNumber || supaApp?.supportSettings?.whatsappNumber || '');
       setSupTelegram(data.supportSettings.telegramHandle || supaApp?.supportSettings?.telegramHandle || '');
@@ -379,9 +379,9 @@ export function AdminPanel({
           `Supabase Live Sync: ${supaStat.totalUsers} users · ${supaStat.totalOrders} orders · ${supaStat.totalPayments} payments`,
         );
       } else {
-        setSupabaseConnected(true);
+        setSupabaseConnected(false);
         setCloudSyncInfo(
-          `Supabase Sync Active: ${data.customers.length} users · ${data.orders.length} orders · ${data.payments.length} payments`,
+          `Server Storage Active: ${data.customers.length} users · ${data.orders.length} orders · ${data.payments.length} payments`,
         );
       }
     } catch (err) {

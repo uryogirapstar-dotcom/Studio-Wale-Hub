@@ -23,7 +23,7 @@ function warnIfUnconfigured(): boolean {
   if (!warnedMissingServiceRole) {
     warnedMissingServiceRole = true;
     console.warn(
-      '[Supabase Server]: SUPABASE_SERVICE_ROLE_KEY is not set. Server-side Supabase sync is skipped until configured.',
+      '[Supabase Server]: SUPABASE_SERVICE_ROLE_KEY is not set; using persistent server storage until configured.',
     );
   }
   return true;
@@ -32,10 +32,11 @@ function warnIfUnconfigured(): boolean {
 let syncTimer: NodeJS.Timeout | null = null;
 
 export function queueSupabaseSync(db: any) {
+  if (!isServiceRoleConfigured || !supabaseServer) return;
   if (syncTimer) clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
     void syncDbToSupabase(db).catch((err) => {
-      console.error('[Supabase Sync Error]:', err?.message || err);
+      console.warn('[Supabase Sync Warning]:', err?.message || err);
     });
   }, 600);
 }
@@ -124,10 +125,16 @@ export async function syncOffersTable(offersList: any[]): Promise<void> {
   }
 }
 
-export async function syncDbToSupabase(db: any): Promise<void> {
-  if (!db) return;
+export async function syncDbToSupabase(
+  db: any,
+): Promise<{ synced: boolean; skipped?: boolean; reason?: string }> {
+  if (!db) return { synced: false, skipped: true, reason: 'Empty database object.' };
   if (warnIfUnconfigured() || !supabaseServer) {
-    throw new Error('SUPABASE_SERVICE_ROLE_KEY is not configured in server environment.');
+    return {
+      synced: false,
+      skipped: true,
+      reason: 'SUPABASE_SERVICE_ROLE_KEY is not configured in server environment.',
+    };
   }
 
   const normalizedAds = normalizeServerAdSettings(db.adSettings);
@@ -282,6 +289,7 @@ export async function syncDbToSupabase(db: any): Promise<void> {
     }));
     await supabaseServer.from('admin_referrals').upsert(refRows);
   }
+  return { synced: true };
 }
 
 let lastHydrateCheckMs = 0;
@@ -311,8 +319,7 @@ export async function hydrateDbFromSupabase(
     const localTs = db.paymentSettings?.updatedAt
       ? new Date(db.paymentSettings.updatedAt).getTime()
       : 0;
-    const localMissing =
-      !localTs || (!db.paymentSettings?.upiId && Boolean(settingsRow.upi_id));
+    const localMissing = !localTs;
 
     if (isFreshLocalDb || remoteTs > localTs || localMissing) {
       if (typeof settingsRow.upi_id === 'string') db.paymentSettings.upiId = settingsRow.upi_id;

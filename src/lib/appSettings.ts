@@ -17,7 +17,7 @@ import { supabase } from './supabase';
 
 export type Unsubscribe = () => void;
 
-export const APP_VERSION_CODE = 4;
+export const APP_VERSION_CODE = 1;
 export const APP_SETTINGS_COLLECTION = 'app_settings';
 export const APP_SETTINGS_DOC_ID = 'main';
 export const OFFERS_TABLE = 'offers';
@@ -58,7 +58,7 @@ export const DEFAULT_APP_CONTROL: AppControlSettings = {
   maintenanceMessage: 'App is temporarily under maintenance. We will be back shortly.',
   forceUpdateEnabled: false,
   minVersionCode: 1,
-  latestVersionName: '1.3.0',
+  latestVersionName: '1.0.0',
   updateUrl: '',
   privacyPolicyUrl: '',
   supportLink: '',
@@ -381,12 +381,11 @@ function mapSupabaseRowToAppSettings(
     admob_unit_id: row.admob_unit_id,
   });
 
-  const resolvedOffers =
-    dedicatedOffers && dedicatedOffers.length > 0
-      ? dedicatedOffers
-      : Array.isArray(row.offers)
-        ? row.offers
-        : [];
+  const resolvedOffers = Array.isArray(dedicatedOffers)
+    ? dedicatedOffers
+    : Array.isArray(row.offers)
+      ? row.offers
+      : [];
 
   return {
     upiId: clampStr(row.upi_id ?? row.upiId ?? '', 120),
