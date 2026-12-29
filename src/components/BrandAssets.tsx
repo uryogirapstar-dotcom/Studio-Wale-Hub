@@ -1,10 +1,13 @@
 import { useState } from 'react';
 import { Crown, Shield, Star } from 'lucide-react';
 import type { PlatformCategory, ServiceQuality } from '../types';
+import swLogoUrl from '../assets/images/sw_logo_v2_1798227971152.jpg';
+import swAdminLogoUrl from '../assets/images/sw_admin_logo_1798384179652.jpg';
+import heroBackdropUrl from '../assets/images/hero_studio_backdrop_1798225704444.jpg';
 
-export const SW_LOGO_SRC = '/src/assets/images/sw_logo_v2_1798227971152.jpg';
-export const SW_ADMIN_LOGO_SRC = '/src/assets/images/sw_admin_logo_1798384179652.jpg';
-export const HERO_BACKDROP_SRC = '/src/assets/images/hero_studio_backdrop_1798225704444.jpg';
+export const SW_LOGO_SRC = swLogoUrl;
+export const SW_ADMIN_LOGO_SRC = swAdminLogoUrl;
+export const HERO_BACKDROP_SRC = heroBackdropUrl;
 
 export function BrandLogo({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
   const [imgFailed, setImgFailed] = useState(false);
