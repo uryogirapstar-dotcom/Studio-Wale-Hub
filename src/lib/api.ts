@@ -47,6 +47,10 @@ export function loadStoredGuest(): StoredGuestCredentials | null {
       parsed.guestId.length > 0 &&
       parsed.guestKey.length > 0
     ) {
+      if (parsed.guestId.startsWith('SWH-')) {
+        window.localStorage.removeItem(GUEST_STORAGE_KEY);
+        return null;
+      }
       return {
         guestId: parsed.guestId,
         guestKey: parsed.guestKey,
