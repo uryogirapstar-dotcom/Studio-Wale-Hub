@@ -3170,6 +3170,23 @@ const sendManifestWithCors = (res: express.Response, fileName: string) => {
   res.status(404).json({ error: `${fileName} not found.` });
 };
 
+app.options(
+  [
+    '/manifest.webmanifest',
+    '/manifest.json',
+    '/admin-manifest.webmanifest',
+    '/admin-manifest.json',
+    '/admin/manifest.webmanifest',
+    '/admin/manifest.json',
+  ],
+  (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.sendStatus(204);
+  },
+);
+
 app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res) => {
   sendManifestWithCors(res, 'manifest.webmanifest');
 });
@@ -3252,6 +3269,10 @@ async function startServer(): Promise<void> {
         .replace(
           /<meta\s+name="apple-mobile-web-app-title"\s+content="[^"]*"\s*\/?>/i,
           '<meta name="apple-mobile-web-app-title" content="SW Admin" />',
+        )
+        .replace(
+          /<meta\s+name="application-name"\s+content="[^"]*"\s*\/?>/i,
+          '<meta name="application-name" content="SW Admin" />',
         );
 
     app.get(['/sw-admin', '/sw-admin/*', '/admin', '/admin/*'], async (req, res, next) => {
@@ -3304,6 +3325,10 @@ async function startServer(): Promise<void> {
         .replace(
           /<meta\s+name="apple-mobile-web-app-title"\s+content="[^"]*"\s*\/?>/i,
           '<meta name="apple-mobile-web-app-title" content="SW Admin" />',
+        )
+        .replace(
+          /<meta\s+name="application-name"\s+content="[^"]*"\s*\/?>/i,
+          '<meta name="application-name" content="SW Admin" />',
         );
     const computeBuildId = (): string => {
       try {
@@ -3322,17 +3347,21 @@ async function startServer(): Promise<void> {
 
     app.get('/api/version', (_req, res) => {
       setNoStoreHeaders(res);
-      res.json({ buildId: serverBuildId, version: '1.3.0', versionCode: 4 });
+      res.json({ buildId: serverBuildId, version: '1.0.0', versionCode: 1 });
     });
 
     app.use(
       express.static(distDir, {
         setHeaders(res, filePath) {
           const baseName = path.basename(filePath);
-          if (filePath.endsWith('.webmanifest')) {
+          if (filePath.endsWith('.webmanifest') || baseName === 'manifest.json' || baseName === 'admin-manifest.json') {
+            res.setHeader('Access-Control-Allow-Origin', '*');
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
             setNoStoreHeaders(res);
+          } else if (baseName.endsWith('.png') && (baseName.startsWith('pwa-') || baseName.startsWith('admin-pwa-') || baseName.includes('apple-touch-icon'))) {
+            res.setHeader('Access-Control-Allow-Origin', '*');
           } else if (baseName === 'assetlinks.json') {
+            res.setHeader('Access-Control-Allow-Origin', '*');
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
             setNoStoreHeaders(res);
           } else if (baseName === 'sw.js' || baseName === 'registerSW.js') {

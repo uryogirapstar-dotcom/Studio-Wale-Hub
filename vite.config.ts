@@ -60,6 +60,10 @@ export default defineConfig(() => {
                   .replace(
                     /<meta\s+name="apple-mobile-web-app-title"\s+content="[^"]*"\s*\/?>/i,
                     '<meta name="apple-mobile-web-app-title" content="SW Admin" />',
+                  )
+                  .replace(
+                    /<meta\s+name="application-name"\s+content="[^"]*"\s*\/?>/i,
+                    '<meta name="application-name" content="SW Admin" />',
                   );
               },
             },
@@ -83,76 +87,7 @@ export default defineConfig(() => {
               'pwa-512x512.png',
               'pwa-maskable-512x512.png',
             ],
-        manifestFilename: isAdminOnly ? 'admin-manifest.webmanifest' : 'manifest.webmanifest',
-        manifest: isAdminOnly
-          ? {
-              id: '/',
-              name: 'SW Admin',
-              short_name: 'SW Admin',
-              description: 'SW Admin Control Panel',
-              theme_color: '#030617',
-              background_color: '#030617',
-              display: 'standalone',
-              display_override: ['standalone'],
-              orientation: 'portrait',
-              start_url: '/',
-              scope: '/',
-              lang: 'en',
-              icons: [
-                {
-                  src: '/admin-pwa-192x192.png',
-                  sizes: '192x192',
-                  type: 'image/png',
-                  purpose: 'any',
-                },
-                {
-                  src: '/admin-pwa-512x512.png',
-                  sizes: '512x512',
-                  type: 'image/png',
-                  purpose: 'any',
-                },
-                {
-                  src: '/admin-pwa-maskable-512x512.png',
-                  sizes: '512x512',
-                  type: 'image/png',
-                  purpose: 'maskable',
-                },
-              ],
-            }
-          : {
-              id: '/',
-              name: 'STUDIO WALE HUB',
-              short_name: 'Studio Wale',
-              description: 'STUDIO WALE HUB — Social Media Growth & Wallet App',
-              theme_color: '#070917',
-              background_color: '#070917',
-              display: 'standalone',
-              display_override: ['standalone'],
-              orientation: 'portrait',
-              start_url: '/',
-              scope: '/',
-              lang: 'en',
-              icons: [
-                {
-                  src: '/pwa-192x192.png',
-                  sizes: '192x192',
-                  type: 'image/png',
-                  purpose: 'any',
-                },
-                {
-                  src: '/pwa-512x512.png',
-                  sizes: '512x512',
-                  type: 'image/png',
-                  purpose: 'any',
-                },
-                {
-                  src: '/pwa-maskable-512x512.png',
-                  sizes: '512x512',
-                  type: 'image/png',
-                  purpose: 'maskable',
-                },
-              ],
-            },
+        manifest: false,
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff,woff2}'],
@@ -283,6 +218,7 @@ export default defineConfig(() => {
           if (isAdminOnly && fs.existsSync(distDir)) {
             for (const file of [
               'manifest.webmanifest',
+              'manifest.json',
               'pwa-192x192.png',
               'pwa-512x512.png',
               'pwa-maskable-512x512.png',
@@ -291,6 +227,25 @@ export default defineConfig(() => {
               const target = path.join(distDir, file);
               if (fs.existsSync(target)) fs.rmSync(target, { force: true });
             }
+            // Standalone admin APK deploys at root "/", so align start_url/scope/id to "/"
+            for (const mFile of ['admin-manifest.webmanifest', 'admin-manifest.json']) {
+              const mPath = path.join(distDir, mFile);
+              if (fs.existsSync(mPath)) {
+                try {
+                  const parsed = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+                  parsed.id = '/';
+                  parsed.start_url = '/';
+                  parsed.scope = '/';
+                  fs.writeFileSync(mPath, JSON.stringify(parsed, null, 2));
+                } catch {
+                  // Ignore malformed manifest rewrite
+                }
+              }
+            }
+          }
+          if (isClientOnly && fs.existsSync(distDir)) {
+            const adminJson = path.join(distDir, 'admin-manifest.json');
+            if (fs.existsSync(adminJson)) fs.rmSync(adminJson, { force: true });
           }
         },
       },
