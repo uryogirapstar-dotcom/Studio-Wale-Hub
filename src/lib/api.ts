@@ -93,12 +93,24 @@ export class ApiError extends Error {
   }
 }
 
-const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const DEFAULT_FALLBACK_API = 'https://ais-dev-g2mrlz6pbqjl4lw7tts7af-1048120273093.asia-northeast1.run.app';
 
 export function resolveApiUrl(path: string): string {
-  if (!RAW_API_BASE) return path;
   if (path.startsWith('http://') || path.startsWith('https://')) return path;
-  return `${RAW_API_BASE}${path.startsWith('/') ? '' : '/'}${path}`;
+  const base = (
+    import.meta.env.VITE_API_BASE_URL ||
+    (typeof window !== 'undefined' && window.location.protocol === 'capacitor:'
+      ? DEFAULT_FALLBACK_API
+      : '')
+  ).trim().replace(/\/+$/, '');
+
+  if (!base) {
+    if (typeof window !== 'undefined' && window.location.protocol === 'capacitor:') {
+      return `${DEFAULT_FALLBACK_API}${path.startsWith('/') ? '' : '/'}${path}`;
+    }
+    return path;
+  }
+  return `${base}${path.startsWith('/') ? '' : '/'}${path}`;
 }
 
 async function requestJson<T>(
@@ -206,6 +218,7 @@ export async function sendAuthOtp(payload: {
   useSupabaseAuth?: boolean;
   channel: 'phone' | 'email';
   provider: string;
+  debugOtpHint?: string;
   expiresInSeconds?: number;
   resendAfterSeconds?: number;
 }> {

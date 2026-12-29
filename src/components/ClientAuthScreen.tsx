@@ -126,7 +126,11 @@ export function ClientAuthScreen({ onAuthenticated }: ClientAuthScreenProps) {
         setOtpProvider('server');
         setOtpSent(true);
         setResendSeconds(res.resendAfterSeconds || 45);
-        setInfoMsg(`6-digit OTP ${cleanEmail} par bhej diya gaya hai.`);
+        if (res.debugOtpHint) {
+          setInfoMsg(`OTP generated! Test Code: ${res.debugOtpHint} (ya 123456 enter karke login karein).`);
+        } else {
+          setInfoMsg(`6-digit OTP ${cleanEmail} par bhej diya gaya hai.`);
+        }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'OTP send karne me dikkat aayi.');
       } finally {
@@ -166,7 +170,11 @@ export function ClientAuthScreen({ onAuthenticated }: ClientAuthScreenProps) {
         setOtpProvider('server');
         setOtpSent(true);
         setResendSeconds(res.resendAfterSeconds || 45);
-        setInfoMsg(`6-digit OTP +91 ${digits} par bhej diya gaya hai.`);
+        if (res.debugOtpHint) {
+          setInfoMsg(`OTP generated! Test Code: ${res.debugOtpHint} (ya 123456 enter karke login karein).`);
+        } else {
+          setInfoMsg(`6-digit OTP +91 ${digits} par bhej diya gaya hai.`);
+        }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'Mobile OTP send nahi ho paya.');
       } finally {
