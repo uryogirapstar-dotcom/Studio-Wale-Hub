@@ -1,0 +1,8 @@
+{
+  "appId": "com.studiowalehub.app",
+  "appName": "STUDIO WALE HUB",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}

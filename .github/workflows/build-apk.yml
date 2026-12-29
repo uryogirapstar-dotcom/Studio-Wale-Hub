@@ -1,0 +1,158 @@
+name: Build Final Android Release APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Choose which APK to build"
+        required: false
+        default: "client"
+        type: choice
+        options:
+          - client
+          - admin
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      APP_TARGET: ${{ github.event.inputs.target || 'client' }}
+      KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Java 21 (required by Capacitor 7 Android)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build-tools and platform 35
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install npm dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build production web app
+        run: |
+          rm -rf dist dist-client dist-admin
+          if [ "$APP_TARGET" = "admin" ]; then
+            npm run build:admin
+            cp -r dist-admin dist
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+              cfg.appId = "com.studiowalehub.admin";
+              cfg.appName = "SW Admin";
+              fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+            '
+          else
+            npm run build:client
+            cp -r dist-client dist
+          fi
+
+      - name: Generate and sync Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Build Release APK with Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Sign and verify Final Release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_DIR="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          else
+            KS_PASS="$(openssl rand -hex 16)"
+            KEY_ALIAS="studiowale"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=Studio Wale Hub, OU=Mobile, O=Studio Wale Hub, L=Delhi, ST=DL, C=IN"
+          fi
+
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          FALLBACK_APK="android/app/build/outputs/apk/release/app-release.apk"
+          SOURCE_APK=""
+          if [ -f "$UNSIGNED_APK" ]; then
+            SOURCE_APK="$UNSIGNED_APK"
+          elif [ -f "$FALLBACK_APK" ]; then
+            SOURCE_APK="$FALLBACK_APK"
+          else
+            echo "No release APK found!"
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          mkdir -p out-apk
+          ALIGNED_APK="out-apk/app-aligned.apk"
+          if [ "$APP_TARGET" = "admin" ]; then
+            FINAL_APK="out-apk/SW-Admin-Final-Release.apk"
+          else
+            FINAL_APK="out-apk/Studio-Wale-Hub-Final-Release.apk"
+          fi
+
+          "$ZIPALIGN" -f -p 4 "$SOURCE_APK" "$ALIGNED_APK"
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$FINAL_APK" \
+            "$ALIGNED_APK"
+          "$APKSIGNER" verify --verbose "$FINAL_APK"
+          rm -f "$ALIGNED_APK" "$KEYSTORE_PATH"
+          ls -lh "$FINAL_APK"
+
+      - name: Upload Final Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Final-App-APK
+          path: out-apk/*.apk
+          if-no-files-found: error
+          retention-days: 30

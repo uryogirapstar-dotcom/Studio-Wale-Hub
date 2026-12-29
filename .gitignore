@@ -3,6 +3,12 @@ build/
 dist/
 dist-*/
 dev-dist/
+android/
+ios/
+*.apk
+*.aab
+*.jks
+*.keystore
 coverage/
 .DS_Store
 *.log
