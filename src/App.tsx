@@ -82,6 +82,7 @@ import {
 } from './lib/offlineCache';
 import {
   APP_VERSION_CODE,
+  APP_VERSION_NAME,
   DEFAULT_AD_SETTINGS,
   DEFAULT_APP_CONTROL,
   DEFAULT_BROADCAST_NOTIFICATION,
@@ -815,7 +816,7 @@ export default function App() {
   if (isAdminAppMode && LazyAdminPanel) {
     return (
       <div className="min-h-dvh w-full max-w-full overflow-x-clip overscroll-none flex flex-col bg-[#070a1b] text-slate-100">
-        <header className="sticky top-0 z-30 border-b border-purple-400/20 bg-[#070a1b]/95 backdrop-blur-xl pt-[env(safe-area-inset-top)]">
+        <header className="sticky top-0 z-30 border-b border-purple-400/20 bg-[#070a1b]/95 backdrop-blur-xl pt-[max(0.25rem,env(safe-area-inset-top,0px))]">
           <div className="w-full max-w-6xl mx-auto h-14 px-3.5 sm:px-6 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <AdminBrandLogo size="sm" />
@@ -824,7 +825,7 @@ export default function App() {
                   SW ADMIN
                 </span>
                 <span className="text-[10px] text-purple-300/90 block leading-tight">
-                  Owner Console · v1.3.0
+                  Owner Console · v{APP_VERSION_NAME} (v{APP_VERSION_CODE})
                 </span>
               </div>
             </div>
@@ -992,18 +993,18 @@ export default function App() {
   return (
     <div className="min-h-dvh flex flex-col text-slate-100">
       {/* Compact Top Bar with Brand Logo, Wallet Balance & Add Money */}
-      <header className="sticky top-0 z-30 h-16 border-b border-violet-300/14 bg-[#080b1d]/88 backdrop-blur-xl">
-        <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-30 border-b border-violet-300/14 bg-[#080b1d]/95 backdrop-blur-xl pt-[max(0.35rem,env(safe-area-inset-top,0px))]">
+        <div className="max-w-6xl mx-auto h-16 px-2.5 sm:px-6 flex items-center justify-between gap-2 sm:gap-3">
           <button
             type="button"
             onClick={() => {
               resetOverlays();
               setActiveTab('create');
             }}
-            className="flex items-center gap-2.5 min-w-0 cursor-pointer shrink-0"
+            className="flex items-center gap-2 min-w-0 cursor-pointer shrink"
           >
             <BrandLogo size="sm" />
-            <span className="font-display font-bold text-sm sm:text-base tracking-tight gold-text whitespace-nowrap truncate">
+            <span className="font-display font-bold text-[13px] sm:text-base tracking-tight gold-text whitespace-nowrap truncate">
               STUDIO WALE HUB
             </span>
           </button>
@@ -1013,25 +1014,25 @@ export default function App() {
               type="button"
               onClick={openCoinWallet}
               aria-label="Open Coin Wallet"
-              className="flex items-center gap-1.5 px-2.5 h-10 rounded-xl bg-amber-500/12 border border-amber-400/35 hover:border-amber-400/60 transition cursor-pointer"
+              className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 h-9 sm:h-10 rounded-xl bg-amber-500/12 border border-amber-400/35 hover:border-amber-400/60 transition cursor-pointer"
             >
               <Coins className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-              <span className="font-mono text-xs font-bold text-amber-200 tabular-nums whitespace-nowrap">
+              <span className="font-mono text-[11px] sm:text-xs font-bold text-amber-200 tabular-nums whitespace-nowrap">
                 {rewardState.coins.toLocaleString('en-IN')}
               </span>
             </button>
-            <div className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 h-10 rounded-xl bg-[#121636]/90 border border-violet-300/18">
+            <div className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3.5 h-9 sm:h-10 rounded-xl bg-[#121636]/90 border border-violet-300/18">
               <Wallet className="w-4 h-4 text-amber-300 shrink-0 hidden sm:block" />
-              <span className="font-mono text-xs sm:text-sm font-semibold text-white tabular-nums whitespace-nowrap">
+              <span className="font-mono text-[11px] sm:text-sm font-semibold text-white tabular-nums whitespace-nowrap">
                 {formatINR(walletBalance)}
               </span>
             </div>
             <button
               type="button"
               onClick={() => openAddMoney()}
-              className="gold-button h-10 px-2.5 sm:px-4 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+              className="gold-button h-9 sm:h-10 px-2.5 sm:px-4 rounded-xl text-[11px] sm:text-sm font-bold inline-flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
             >
-              <PlusCircle className="w-4 h-4 shrink-0" />
+              <PlusCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
               <span>
                 Add<span className="hidden sm:inline"> Money</span>
               </span>
@@ -1185,7 +1186,7 @@ export default function App() {
             onApplyUpdate={appUpdate.applyUpdate}
             privacyPolicyUrl={appControl.privacyPolicyUrl}
             supportLink={appControl.supportLink}
-            appVersionLabel={`${appControl.latestVersionName || '1.3.0'} (v${APP_VERSION_CODE})`}
+            appVersionLabel={`${appControl.latestVersionName || APP_VERSION_NAME} (v${APP_VERSION_CODE})`}
             coinBalance={rewardState.coins}
             totalAdsWatched={rewardState.totalAdsWatched}
             totalAdCoinsEarned={rewardState.totalAdCoinsEarned}

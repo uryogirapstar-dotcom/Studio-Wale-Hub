@@ -2,6 +2,7 @@
   "appId": "com.studiowalehub.app",
   "appName": "STUDIO WALE HUB",
   "webDir": "dist",
+  "backgroundColor": "#070917",
   "server": {
     "androidScheme": "https"
   }

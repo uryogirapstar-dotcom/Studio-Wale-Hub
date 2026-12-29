@@ -86,6 +86,7 @@ import {
 import type { Session } from '@supabase/supabase-js';
 import {
   APP_VERSION_CODE,
+  APP_VERSION_NAME,
   DEFAULT_AD_SETTINGS,
   DEFAULT_APP_CONTROL,
   DEFAULT_BROADCAST_NOTIFICATION,
@@ -188,6 +189,7 @@ export function AdminPanel({
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [unconfirmedEmail, setUnconfirmedEmail] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
   const [section, setSectionState] = useState<AdminSection>(() => loadSavedAdminSection());
@@ -494,9 +496,26 @@ export function AdminPanel({
     }
   }, [token, status?.authenticated, supaSession, loadOverview]);
 
+  function getAuthRedirectUrl(): string | undefined {
+    if (typeof window === 'undefined') return undefined;
+    const { protocol, hostname, origin, pathname } = window.location;
+    // Inside Capacitor Android APK, origin is https://localhost which cannot be opened from Gmail.
+    // Returning undefined lets Supabase use its configured Site URL cleanly.
+    if (
+      protocol !== 'https:' ||
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname.endsWith('.local')
+    ) {
+      return undefined;
+    }
+    return origin + (pathname.startsWith('/admin') ? '/admin' : '/');
+  }
+
   async function handleSupabaseSignIn(email: string, password: string): Promise<boolean> {
     setAuthError(null);
     setAuthNotice(null);
+    setUnconfirmedEmail(null);
     const cleanEmail = email.trim().toLowerCase();
     if (!isOwnerEmail(cleanEmail)) {
       setAuthError(`Only authorized owner email (${ADMIN_OWNER_EMAIL}) can sign in.`);
@@ -509,9 +528,23 @@ export function AdminPanel({
         password,
       });
       if (error) {
-        setAuthError(error.message || 'Sign in failed. Check email/password or use Forgot Password.');
+        const errCode = (error as { code?: string }).code || '';
+        const lowerMsg = (error.message || '').toLowerCase();
+        if (errCode === 'email_not_confirmed' || lowerMsg.includes('not confirmed')) {
+          setUnconfirmedEmail(cleanEmail);
+          setAuthError(
+            `Aapka email (${cleanEmail}) abhi verify nahi hua hai. Gmail inbox/Spam me Supabase confirmation link click karein, ya neeche "Resend Confirmation Email" dabayein.`,
+          );
+        } else if (errCode === 'invalid_credentials' || lowerMsg.includes('invalid login credentials')) {
+          setAuthError(
+            'Email ya password match nahi hua. Eye icon se password check karein (capital letter ya extra space), ya "Forgot Password?" se naya password set karein.',
+          );
+        } else {
+          setAuthError(error.message || 'Sign in failed. Check email/password or use Forgot Password.');
+        }
         return false;
       }
+      setUnconfirmedEmail(null);
       setSupaSession(data.session ?? null);
       setIsPasswordRecovery(false);
       return true;
@@ -527,46 +560,93 @@ export function AdminPanel({
     email: string,
     password: string,
     confirmPassword: string,
-  ): Promise<boolean> {
+  ): Promise<'signed_in' | 'confirm' | 'exists' | 'error'> {
     setAuthError(null);
     setAuthNotice(null);
+    setUnconfirmedEmail(null);
     const cleanEmail = email.trim().toLowerCase();
     if (!isOwnerEmail(cleanEmail)) {
       setAuthError(`Only authorized owner email (${ADMIN_OWNER_EMAIL}) can create the Admin account.`);
-      return false;
+      return 'error';
     }
     if (password.length < 8) {
       setAuthError('Password must be at least 8 characters.');
-      return false;
+      return 'error';
     }
     if (password !== confirmPassword) {
       setAuthError('Passwords do not match.');
-      return false;
+      return 'error';
     }
     setAuthBusy(true);
     try {
-      const redirectTo =
-        window.location.origin + (window.location.pathname.startsWith('/admin') ? '/admin' : '/');
+      const redirectTo = getAuthRedirectUrl();
       const { data, error } = await supabase.auth.signUp({
         email: cleanEmail,
         password,
-        options: { emailRedirectTo: redirectTo },
+        ...(redirectTo ? { options: { emailRedirectTo: redirectTo } } : {}),
       });
       if (error) {
+        const lowerMsg = (error.message || '').toLowerCase();
+        if (lowerMsg.includes('already registered') || lowerMsg.includes('already exists')) {
+          setAuthError(
+            'Ye email pehle se registered hai! Apne purane password se Sign In karein, ya "Forgot Password?" se naya password set karein.',
+          );
+          return 'exists';
+        }
         setAuthError(error.message || 'Account setup failed.');
-        return false;
+        return 'error';
+      }
+      // Supabase returns empty identities array when the account already exists (obfuscated signup)
+      if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        setAuthError(
+          'Ye email pehle se registered hai! Apne password se Sign In karein, ya "Forgot Password?" se reset link mangwayein.',
+        );
+        return 'exists';
       }
       if (data.session) {
         setSupaSession(data.session);
         setAuthNotice('Admin account created and signed in!');
-      } else {
-        setAuthNotice(
-          `Confirmation email sent to ${cleanEmail}. Check your inbox, verify your email, and then Sign In.`,
-        );
+        return 'signed_in';
       }
-      return true;
+      setUnconfirmedEmail(cleanEmail);
+      setAuthNotice(
+        `Account ban gaya! Login se pehle Gmail inbox (aur Spam) me Supabase ka Confirmation link click karein. Verify hote hi isi password se Sign In ho jayega.`,
+      );
+      return 'confirm';
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Account setup failed.');
+      return 'error';
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleSupabaseResendConfirmation(email: string): Promise<boolean> {
+    setAuthError(null);
+    setAuthNotice(null);
+    const cleanEmail = (email || ADMIN_OWNER_EMAIL).trim().toLowerCase();
+    if (!isOwnerEmail(cleanEmail)) {
+      setAuthError(`Only authorized owner email (${ADMIN_OWNER_EMAIL}) is allowed.`);
+      return false;
+    }
+    setAuthBusy(true);
+    try {
+      const redirectTo = getAuthRedirectUrl();
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: cleanEmail,
+        ...(redirectTo ? { options: { emailRedirectTo: redirectTo } } : {}),
+      });
+      if (error) {
+        setAuthError(error.message || 'Could not resend confirmation email.');
+        return false;
+      }
+      setAuthNotice(
+        `Confirmation email ${cleanEmail} par dubara bhej diya hai! Inbox aur Spam folder check karke link click karein.`,
+      );
+      return true;
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not resend confirmation email.');
       return false;
     } finally {
       setAuthBusy(false);
@@ -583,9 +663,11 @@ export function AdminPanel({
     }
     setAuthBusy(true);
     try {
-      const redirectTo =
-        window.location.origin + (window.location.pathname.startsWith('/admin') ? '/admin' : '/');
-      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, { redirectTo });
+      const redirectTo = getAuthRedirectUrl();
+      const { error } = await supabase.auth.resetPasswordForEmail(
+        cleanEmail,
+        redirectTo ? { redirectTo } : undefined,
+      );
       if (error) {
         setAuthError(error.message || 'Could not send password reset email.');
         return false;
@@ -650,6 +732,7 @@ export function AdminPanel({
     setCloudLoaded(false);
     setAuthError(null);
     setAuthNotice(null);
+    setUnconfirmedEmail(null);
     setIsPasswordRecovery(false);
     setSupaSession(null);
     onTokenChange(null);
@@ -1631,6 +1714,7 @@ export function AdminPanel({
         isPasswordRecovery={isPasswordRecovery}
         authError={authError}
         authNotice={authNotice}
+        unconfirmedEmail={unconfirmedEmail}
         authBusy={authBusy}
         onClearMessages={() => {
           setAuthError(null);
@@ -1639,6 +1723,7 @@ export function AdminPanel({
         onResetAllSessions={handleLogout}
         onSupabaseSignIn={handleSupabaseSignIn}
         onSupabaseSignUp={handleSupabaseSignUp}
+        onSupabaseResendConfirmation={handleSupabaseResendConfirmation}
         onSupabaseForgotPassword={handleSupabaseForgotPassword}
         onSupabaseUpdatePassword={handleSupabaseUpdatePassword}
         onCancelRecovery={() => setIsPasswordRecovery(false)}
@@ -1653,7 +1738,7 @@ export function AdminPanel({
         <div
           role="status"
           aria-live="polite"
-          className={`fixed top-4 right-4 z-50 max-w-sm rounded-2xl border px-4 py-3 shadow-2xl backdrop-blur-xl flex items-start gap-2.5 text-sm font-medium transition ${
+          className={`fixed top-[max(1rem,env(safe-area-inset-top,0px))] right-4 z-50 max-w-sm rounded-2xl border px-4 py-3 shadow-2xl backdrop-blur-xl flex items-start gap-2.5 text-sm font-medium transition ${
             toast.type === 'ok'
               ? 'border-emerald-400/50 bg-[#0b1f1c]/95 text-emerald-100'
               : 'border-rose-400/50 bg-[#250d16]/95 text-rose-100'
@@ -1786,7 +1871,7 @@ export function AdminPanel({
               </span>
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-white">
-                  SW Admin Update · v1.3.0 (v{APP_VERSION_CODE})
+                  SW Admin Update · v{APP_VERSION_NAME} (v{APP_VERSION_CODE})
                 </p>
                 <p className="text-xs text-slate-300 truncate">
                   {updateMessage ||
@@ -3540,7 +3625,7 @@ export function AdminPanel({
                   onChange={(e) =>
                     setAppControl((prev) => ({ ...prev, latestVersionName: e.target.value }))
                   }
-                  placeholder="1.3.0"
+                  placeholder={APP_VERSION_NAME}
                   className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
                 />
               </div>

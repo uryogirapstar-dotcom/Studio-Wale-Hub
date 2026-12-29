@@ -4,9 +4,12 @@ import {
   CheckCircle2,
   Database,
   ExternalLink,
+  Eye,
+  EyeOff,
   KeyRound,
   LogOut,
   Mail,
+  RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import type { AdminStatusResponse } from '../types';
@@ -23,11 +26,17 @@ interface AdminAuthScreenProps {
   isPasswordRecovery?: boolean;
   authError: string | null;
   authNotice?: string | null;
+  unconfirmedEmail?: string | null;
   authBusy: boolean;
   onClearMessages: () => void;
   onResetAllSessions: () => Promise<void>;
   onSupabaseSignIn: (email: string, password: string) => Promise<boolean>;
-  onSupabaseSignUp: (email: string, password: string, confirmPassword: string) => Promise<boolean>;
+  onSupabaseSignUp: (
+    email: string,
+    password: string,
+    confirmPassword: string,
+  ) => Promise<'signed_in' | 'confirm' | 'exists' | 'error'>;
+  onSupabaseResendConfirmation?: (email: string) => Promise<boolean>;
   onSupabaseForgotPassword: (email: string) => Promise<boolean>;
   onSupabaseUpdatePassword: (newPassword: string, confirmPassword: string) => Promise<boolean>;
   onCancelRecovery?: () => void;
@@ -45,11 +54,13 @@ export function AdminAuthScreen({
   isPasswordRecovery = false,
   authError,
   authNotice,
+  unconfirmedEmail,
   authBusy,
   onClearMessages,
   onResetAllSessions,
   onSupabaseSignIn,
   onSupabaseSignUp,
+  onSupabaseResendConfirmation,
   onSupabaseForgotPassword,
   onSupabaseUpdatePassword,
   onCancelRecovery,
@@ -58,6 +69,8 @@ export function AdminAuthScreen({
   const [email, setEmail] = useState(ADMIN_OWNER_EMAIL);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   useEffect(() => {
     if (isPasswordRecovery) {
@@ -89,10 +102,13 @@ export function AdminAuthScreen({
       return;
     }
     if (mode === 'setup') {
-      const ok = await onSupabaseSignUp(email.trim(), password, confirmPassword);
-      if (ok) {
+      const result = await onSupabaseSignUp(email.trim(), password, confirmPassword);
+      if (result === 'signed_in') {
         setPassword('');
         setConfirmPassword('');
+      } else if (result === 'confirm' || result === 'exists') {
+        setConfirmPassword('');
+        setMode('signin');
       }
       return;
     }
@@ -190,6 +206,18 @@ export function AdminAuthScreen({
           </div>
         )}
 
+        {unconfirmedEmail && onSupabaseResendConfirmation && mode !== 'recovery' && (
+          <button
+            type="button"
+            disabled={authBusy}
+            onClick={() => onSupabaseResendConfirmation(unconfirmedEmail)}
+            className="w-full min-h-[44px] px-4 rounded-2xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs sm:text-sm font-semibold text-amber-100 inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className="w-4 h-4" />
+            {authBusy ? 'Sending...' : 'Resend Confirmation Email'}
+          </button>
+        )}
+
         {authenticated && mode !== 'recovery' ? (
           <button
             type="button"
@@ -236,6 +264,9 @@ export function AdminAuthScreen({
                     type="email"
                     required
                     autoComplete="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     placeholder={ADMIN_OWNER_EMAIL}
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
@@ -268,19 +299,34 @@ export function AdminAuthScreen({
                     </button>
                   )}
                 </div>
-                <input
-                  id="admin-password"
-                  type="password"
-                  required
-                  minLength={mode === 'signin' ? 1 : 8}
-                  autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
-                  placeholder={
-                    mode === 'signin' ? 'Enter your admin password' : 'Enter strong password (8+ chars)'
-                  }
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
-                />
+                <div className="relative">
+                  <input
+                    id="admin-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={mode === 'signin' ? 1 : 8}
+                    autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    placeholder={
+                      mode === 'signin'
+                        ? 'Enter your admin password'
+                        : 'Enter strong password (8+ chars)'
+                    }
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="input-dark w-full min-h-[48px] pl-4 pr-12 rounded-2xl text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 h-9 w-9 rounded-xl flex items-center justify-center text-slate-400 hover:text-amber-200 cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -292,17 +338,34 @@ export function AdminAuthScreen({
                 >
                   Confirm Password
                 </label>
-                <input
-                  id="admin-password-confirm"
-                  type="password"
-                  required
-                  minLength={8}
-                  autoComplete="new-password"
-                  placeholder="Re-enter password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
-                />
+                <div className="relative">
+                  <input
+                    id="admin-password-confirm"
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    placeholder="Re-enter password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    className="input-dark w-full min-h-[48px] pl-4 pr-12 rounded-2xl text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword((prev) => !prev)}
+                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 h-9 w-9 rounded-xl flex items-center justify-center text-slate-400 hover:text-amber-200 cursor-pointer"
+                  >
+                    {showConfirmPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
               </div>
             )}
 

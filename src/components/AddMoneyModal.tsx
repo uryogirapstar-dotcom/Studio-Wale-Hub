@@ -298,12 +298,12 @@ export function AddMoneyModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm px-0 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="add-money-title"
     >
-      <div className="glossy-card w-full sm:max-w-lg max-h-[92dvh] overflow-y-auto rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 space-y-5">
+      <div className="glossy-card w-full sm:max-w-lg max-h-[calc(100dvh-max(1.25rem,env(safe-area-inset-top,0px)))] overflow-y-auto rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 pb-[max(1.5rem,env(safe-area-inset-bottom,0px))] space-y-5">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 id="add-money-title" className="text-xl sm:text-2xl font-bold text-white">

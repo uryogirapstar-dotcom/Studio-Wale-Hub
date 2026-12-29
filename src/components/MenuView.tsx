@@ -100,7 +100,7 @@ export function MenuView({
   onApplyUpdate,
   privacyPolicyUrl,
   supportLink,
-  appVersionLabel = '1.3.0 (v4)',
+  appVersionLabel = '1.0.1 (v2)',
   coinBalance = 0,
   totalAdsWatched = 0,
   totalAdCoinsEarned = 0,
