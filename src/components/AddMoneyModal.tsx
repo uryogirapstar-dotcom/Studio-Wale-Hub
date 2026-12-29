@@ -18,9 +18,9 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { BankDetails, PaymentRequestRecord, PaymentSettings } from '../types';
+import type { AppSettingsDoc, BankDetails, PaymentRequestRecord, PaymentSettings } from '../types';
 import { formatDateTime, formatINR } from '../lib/api';
-import { hasBankDetails, subscribeAppSettings } from '../lib/appSettings';
+import { fetchAppSettingsOnce, hasBankDetails, subscribeAppSettings } from '../lib/appSettings';
 
 interface AddMoneyModalProps {
   open: boolean;
@@ -129,11 +129,12 @@ export function AddMoneyModal({
     };
   }, []);
 
-  // Direct live Firestore subscription (app_settings/main) when modal is open
+  // Live Supabase fetch + realtime subscription (app_settings) whenever modal opens
   useEffect(() => {
     if (!open) return;
-    const unsubscribe = subscribeAppSettings((cloud) => {
-      if (!cloud) return;
+    let active = true;
+    const applyCloud = (cloud: AppSettingsDoc | null) => {
+      if (!active || !cloud) return;
       setLivePaymentOverride({
         qrImageAvailable: Boolean(cloud.qrImageUrl),
         qrImageUrl: cloud.qrImageUrl || null,
@@ -144,8 +145,14 @@ export function AddMoneyModal({
       });
       setLiveBankOverride(cloud.bankDetails);
       setQrFailed(false);
-    });
-    return unsubscribe;
+    };
+
+    void fetchAppSettingsOnce().then(applyCloud);
+    const unsubscribe = subscribeAppSettings(applyCloud);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [open]);
 
   if (!open) return null;
@@ -283,7 +290,7 @@ export function AddMoneyModal({
                     : 'Payment Status'}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-              {guestId ? `Account ${guestId}` : 'Offline preview'}
+              {guestId ? `Account ${guestId}` : 'Offline mode'}
               {step === 'verify' && isValidAmount ? ` · ${formatINR(parsedAmount)} · ${txnRef}` : ''}
             </p>
           </div>

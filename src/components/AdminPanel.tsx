@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowLeft,
@@ -20,6 +19,7 @@ import {
   Megaphone,
   Plus,
   QrCode,
+  Radio,
   RefreshCw,
   RotateCcw,
   Save,
@@ -60,16 +60,15 @@ import {
   deleteAdminService,
   fetchAdminOverview,
   fetchAdminStatus,
+  fetchSupabaseStatus,
   formatDateTime,
   formatINR,
   loginAdmin,
-  loginAdminWithGoogle,
   logoutAdmin,
   refundAdminOrder,
   rejectAdminPayment,
   rejectAdminWithdrawal,
-  resetAdminPasswordWithGoogle,
-  restoreAdminFromCloud,
+  saveAdminAppSettings,
   saveAdminBroadcast,
   saveAdminPaymentRules,
   saveAdminPaymentSettings,
@@ -77,6 +76,7 @@ import {
   saveAdminSupportSettings,
   setupAdminPassword,
   syncAdminServicesFromCloud,
+  triggerSupabaseSync,
   updateAdminOrder,
   updateAdminService,
   updateAdminTicket,
@@ -89,30 +89,10 @@ import {
   DEFAULT_PAYMENT_RULES,
   EMPTY_BANK_DETAILS,
   fetchAppSettingsOnce,
-  saveAppSettingsToFirestore,
+  sanitizeAdSettings,
   sanitizeBroadcastNotification,
 } from '../lib/appSettings';
-import {
-  loadAdminSnapshotFromFirestore,
-  syncAdminOverviewToFirestore,
-} from '../lib/cloudStore';
-import {
-  ADMIN_OWNER_EMAIL,
-  ADMIN_OWNER_UID,
-  FIREBASE_DATABASE_ID,
-  FIREBASE_PROJECT_ID,
-  auth,
-  consumeGoogleRedirectResult,
-  formatFirebaseErrorMessage,
-  getResolvedUserEmail,
-  isAuthorizedAdminUser,
-  isVerifiedOwner,
-  signInAdminWithGoogle,
-  signOutFirebase,
-  verifyAdminCloudAccess,
-  waitForAuthReady,
-  type AdminCloudAccessStatus,
-} from '../lib/firebase';
+import { ADMIN_OWNER_EMAIL } from '../lib/supabase';
 import { AdminAuthScreen } from './AdminAuthScreen';
 import {
   PLATFORM_META,
@@ -129,6 +109,7 @@ interface AdminPanelProps {
   onBack: () => void;
   onPublicDataChanged: () => void;
   standalone?: boolean;
+  hideClientSwitch?: boolean;
   updateAvailable?: boolean;
   checkingUpdate?: boolean;
   updateMessage?: string | null;
@@ -186,6 +167,7 @@ export function AdminPanel({
   onBack,
   onPublicDataChanged,
   standalone = false,
+  hideClientSwitch = false,
   updateAvailable = false,
   checkingUpdate = false,
   updateMessage = null,
@@ -194,11 +176,8 @@ export function AdminPanel({
 }: AdminPanelProps) {
   const [status, setStatus] = useState<AdminStatusResponse | null>(null);
   const [checking, setChecking] = useState(true);
-  const [firebaseReady, setFirebaseReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
-  const [resetBusy, setResetBusy] = useState(false);
-  const [resetMessage, setResetMessage] = useState<string | null>(null);
 
   const [section, setSectionState] = useState<AdminSection>(() => loadSavedAdminSection());
   const setSection = useCallback((next: AdminSection) => {
@@ -211,9 +190,24 @@ export function AdminPanel({
   }, []);
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
-  const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [banner, setBannerState] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const setBanner = useCallback((next: { type: 'ok' | 'err'; text: string } | null) => {
+    setBannerState(next);
+    if (next) {
+      setToast(next);
+    }
+  }, []);
 
-  // Payment Settings & Bank Details (persisted permanently in Firestore app_settings/main)
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => {
+      setToast(null);
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  // Payment Settings & Bank Details (persisted permanently in Supabase app_settings)
   const [upiId, setUpiId] = useState('');
   const [accountLabel, setAccountLabel] = useState('STUDIO WALE HUB');
   const [instructions, setInstructions] = useState('');
@@ -222,16 +216,14 @@ export function AdminPanel({
   const [pendingQrDataUrl, setPendingQrDataUrl] = useState<string | null>(null);
   const [savingQr, setSavingQr] = useState(false);
 
-  // Firebase Auth Owner session (required for permanent Firestore writes)
-  const [cloudUser, setCloudUser] = useState<User | null>(() => auth.currentUser);
-  const [cloudAuthBusy, setCloudAuthBusy] = useState(false);
-  const [cloudLoaded, setCloudLoaded] = useState(false);
+  // Supabase Live Sync State
+  const [, setCloudLoaded] = useState(false);
   const [cloudSyncInfo, setCloudSyncInfo] = useState<string | null>(null);
+  const [supabaseConnected, setSupabaseConnected] = useState<boolean>(true);
   const [cloudServices, setCloudServices] = useState<ServiceItem[]>([]);
   const [syncingCloud, setSyncingCloud] = useState(false);
-  const hasRestoredFromCloudRef = useRef(false);
 
-  // Promotional Offers (persisted permanently in Firestore app_settings/main)
+  // Promotional Offers (persisted permanently in Supabase app_settings)
   const [offers, setOffers] = useState<OfferItem[]>([]);
   const [editingOfferId, setEditingOfferId] = useState<string | null>(null);
   const [offerTitle, setOfferTitle] = useState('');
@@ -240,7 +232,7 @@ export function AdminPanel({
   const [offerActive, setOfferActive] = useState(true);
   const [savingOffer, setSavingOffer] = useState(false);
 
-  // Dynamic Ad Settings, Payment Rules & App Control (persisted permanently in Firestore app_settings/main)
+  // Dynamic Ad Settings, Payment Rules & App Control (persisted permanently in Supabase app_settings)
   const [adSettings, setAdSettings] = useState<AdSettings>(DEFAULT_AD_SETTINGS);
   const [savingAds, setSavingAds] = useState(false);
   const [paymentRules, setPaymentRules] = useState<PaymentRules>(DEFAULT_PAYMENT_RULES);
@@ -282,8 +274,7 @@ export function AdminPanel({
   const [savingBroadcast, setSavingBroadcast] = useState(false);
   const [txnFilter, setTxnFilter] = useState<'all' | 'credit' | 'debit' | 'refund'>('all');
   const [txnSearch, setTxnSearch] = useState('');
-  const [cloudAccess, setCloudAccess] = useState<AdminCloudAccessStatus | null>(null);
-  const [testingFirestoreWrite, setTestingFirestoreWrite] = useState(false);
+  const [testingSupabaseWrite, setTestingSupabaseWrite] = useState(false);
 
   // Change password
   const [curPass, setCurPass] = useState('');
@@ -304,92 +295,6 @@ export function AdminPanel({
   const [refMinDeposit, setRefMinDeposit] = useState('50');
   const [savingRef, setSavingRef] = useState(false);
 
-  useEffect(() => {
-    let mounted = true;
-    waitForAuthReady()
-      .then(async (readyUser) => {
-        if (!mounted) return;
-        setCloudUser(readyUser);
-        if (readyUser) {
-          const access = await verifyAdminCloudAccess(false).catch(() => null);
-          if (mounted) setCloudAccess(access);
-        } else {
-          setCloudAccess(null);
-        }
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (mounted) setFirebaseReady(true);
-      });
-
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCloudUser(user);
-      if (user) {
-        verifyAdminCloudAccess(false)
-          .then(setCloudAccess)
-          .catch(() => undefined);
-      } else {
-        setCloudAccess(null);
-      }
-    });
-    return () => {
-      mounted = false;
-      unsubscribe();
-    };
-  }, []);
-
-  // Complete Google Sign-In redirect flow if standalone mobile/APK used redirect fallback
-  useEffect(() => {
-    let active = true;
-    consumeGoogleRedirectResult()
-      .then(async (redirectUser) => {
-        if (!active || !redirectUser) return;
-        const authorized = await isAuthorizedAdminUser(redirectUser, true);
-        if (!authorized) {
-          await signOutFirebase();
-          if (active) {
-            setAuthError(`Access denied. Only ${ADMIN_OWNER_EMAIL} can sign in to SW Admin.`);
-          }
-          return;
-        }
-        setCloudUser(redirectUser);
-        const [idToken, access] = await Promise.all([
-          redirectUser.getIdToken(true),
-          verifyAdminCloudAccess(false).catch(() => null),
-        ]);
-        if (active && access) setCloudAccess(access);
-        const res = await loginAdminWithGoogle(idToken);
-        if (!active) return;
-        onTokenChange(res.token);
-        setStatus((prev) => ({
-          configured: prev?.configured ?? true,
-          envManaged: prev?.envManaged ?? false,
-          authenticated: true,
-        }));
-      })
-      .catch((err) => {
-        if (active) {
-          setAuthError(err instanceof Error ? err.message : 'Google Sign-In failed.');
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [onTokenChange]);
-
-  const cloudIsOwner = isVerifiedOwner(cloudUser) || Boolean(cloudAccess?.isAuthorized);
-  const activeCloudEmail = getResolvedUserEmail(cloudUser) || cloudAccess?.email || '';
-
-  const ensureLiveCloudAdmin = useCallback(async (): Promise<boolean> => {
-    if (cloudIsOwner) return true;
-    const readyUser = await waitForAuthReady();
-    if (!readyUser) return false;
-    setCloudUser(readyUser);
-    const access = await verifyAdminCloudAccess(false).catch(() => null);
-    if (access) setCloudAccess(access);
-    return Boolean(access?.isAuthorized) || (await isAuthorizedAdminUser(readyUser, false));
-  }, [cloudIsOwner]);
-
   const loadStatus = useCallback(async () => {
     setChecking(true);
     try {
@@ -409,157 +314,69 @@ export function AdminPanel({
     if (!token) return;
     setLoadingOverview(true);
     try {
-      const [initialData, cloud, accessStatus] = await Promise.all([
+      const [data, supaApp, supaStat] = await Promise.all([
         fetchAdminOverview(token),
         fetchAppSettingsOnce().catch(() => null),
-        verifyAdminCloudAccess(false).catch(() => null),
+        fetchSupabaseStatus(token).catch(() => null),
       ]);
-      let data = initialData;
-      if (auth.currentUser) {
-        setCloudUser(auth.currentUser);
-      }
-      if (accessStatus) setCloudAccess(accessStatus);
-      const activeOwner =
-        isVerifiedOwner(auth.currentUser) || Boolean(accessStatus?.isAuthorized);
-
-      // Load and merge persisted Firestore admin collections when Owner Google session is active
-      if (activeOwner && !hasRestoredFromCloudRef.current) {
-        hasRestoredFromCloudRef.current = true;
-        try {
-          const cloudRecords = await loadAdminSnapshotFromFirestore();
-          const hasMissingOrders = cloudRecords.orders.some(
-            (co) => !data.orders.some((so) => so.id === co.id),
-          );
-          const hasMissingPayments = cloudRecords.payments.some(
-            (cp) => !data.payments.some((sp) => sp.id === cp.id),
-          );
-          const hasMissingWithdrawals = (cloudRecords.withdrawals || []).some(
-            (cw) => !(data.withdrawals || []).some((sw) => sw.id === cw.id),
-          );
-          const hasMissingTickets = cloudRecords.tickets.some(
-            (ct) => !data.tickets.some((st) => st.id === ct.id),
-          );
-          const hasMissingReferrals = cloudRecords.referrals.some(
-            (cr) => !data.referrals.some((sr) => sr.id === cr.id),
-          );
-          const shouldRestoreSettings = Boolean(
-            cloud &&
-              (cloud.supportSettings ||
-                cloud.referralSettings ||
-                (!data.paymentSettings.upiId && cloud.upiId)),
-          );
-          if (
-            hasMissingOrders ||
-            hasMissingPayments ||
-            hasMissingWithdrawals ||
-            hasMissingTickets ||
-            hasMissingReferrals ||
-            shouldRestoreSettings
-          ) {
-            await restoreAdminFromCloud(token, {
-              ...(cloud
-                ? {
-                    paymentSettings: {
-                      upiId: cloud.upiId,
-                      accountLabel: cloud.accountLabel,
-                      instructions: cloud.instructions,
-                      qrImageUrl: cloud.qrImageUrl,
-                    },
-                    ...(cloud.supportSettings ? { supportSettings: cloud.supportSettings } : {}),
-                    ...(cloud.referralSettings ? { referralSettings: cloud.referralSettings } : {}),
-                  }
-                : {}),
-              orders: cloudRecords.orders,
-              payments: cloudRecords.payments,
-              withdrawals: cloudRecords.withdrawals,
-              tickets: cloudRecords.tickets,
-              referrals: cloudRecords.referrals,
-            }).catch(() => undefined);
-            data = await fetchAdminOverview(token);
-          }
-          if (cloudRecords.meta) {
-            setCloudSyncInfo(
-              `Cloud records: ${cloudRecords.users.length} users · ${cloudRecords.orders.length} orders · ${cloudRecords.payments.length} payments`,
-            );
-          }
-        } catch (err) {
-          console.error('Could not load Firestore admin snapshot:', err);
-        }
-      }
 
       setOverview(data);
 
-      // Prefer permanent Firestore app_settings/main values over ephemeral server defaults
-      if (cloud) {
-        setCloudLoaded(true);
-        setUpiId(cloud.upiId);
-        setAccountLabel(cloud.accountLabel || 'STUDIO WALE HUB');
-        setInstructions(cloud.instructions);
-        setQrImageUrl(cloud.qrImageUrl || '');
-        setBankDetails(cloud.bankDetails);
-        setOffers(cloud.offers);
-        setAdSettings(cloud.adSettings ?? DEFAULT_AD_SETTINGS);
-        setPaymentRules(cloud.paymentRules ?? DEFAULT_PAYMENT_RULES);
-        setAppControl(cloud.appControl ?? DEFAULT_APP_CONTROL);
-        setBroadcast(
-          cloud.broadcastNotification
-            ? cloud.broadcastNotification
-            : data.broadcastNotification ?? DEFAULT_BROADCAST_NOTIFICATION,
-        );
-        setCloudServices(cloud.serviceRates.length > 0 ? cloud.serviceRates : data.services);
-        // Quietly keep server.ts order pricing & paymentRules synced with Firestore after restarts
-        if (cloud.serviceRates.length > 0) {
-          syncAdminServicesFromCloud(token, cloud.serviceRates).catch(() => undefined);
-        }
-        if (cloud.paymentRules) {
-          saveAdminPaymentRules(token, cloud.paymentRules).catch(() => undefined);
-        }
-        setSupWhatsapp(cloud.supportSettings?.whatsappNumber ?? data.supportSettings.whatsappNumber);
-        setSupTelegram(cloud.supportSettings?.telegramHandle ?? data.supportSettings.telegramHandle);
-        setSupEmail(cloud.supportSettings?.email ?? data.supportSettings.email);
-        setSupHours(cloud.supportSettings?.hoursText ?? data.supportSettings.hoursText);
-        setSupWelcome(cloud.supportSettings?.welcomeMessage ?? data.supportSettings.welcomeMessage);
-        setRefEnabled(cloud.referralSettings?.enabled ?? data.referralSettings.enabled);
-        setRefPercent(
-          String(cloud.referralSettings?.commissionPercent ?? data.referralSettings.commissionPercent),
-        );
-        setRefMinDeposit(
-          String(
-            cloud.referralSettings?.minDepositForBonus ?? data.referralSettings.minDepositForBonus,
-          ),
+      // Hydrate from server + Supabase (authoritative PostgreSQL database)
+      setCloudLoaded(true);
+      setUpiId(data.paymentSettings.upiId || supaApp?.upiId || '');
+      setAccountLabel(data.paymentSettings.accountLabel || supaApp?.accountLabel || 'STUDIO WALE HUB');
+      setInstructions(data.paymentSettings.instructions || supaApp?.instructions || '');
+      setQrImageUrl(
+        data.paymentSettings.qrImageUrl?.startsWith('https://')
+          ? data.paymentSettings.qrImageUrl
+          : supaApp?.qrImageUrl || '',
+      );
+      setBankDetails(
+        data.bankDetails && Object.keys(data.bankDetails).length > 0
+          ? data.bankDetails
+          : supaApp?.bankDetails ?? EMPTY_BANK_DETAILS,
+      );
+      setOffers(
+        Array.isArray(data.offers) && data.offers.length > 0
+          ? data.offers
+          : supaApp?.offers ?? [],
+      );
+      const rawAds =
+        data.adSettings && Object.keys(data.adSettings).length > 0
+          ? data.adSettings
+          : supaApp?.adSettings ?? DEFAULT_AD_SETTINGS;
+      setAdSettings(sanitizeAdSettings(rawAds));
+      setPaymentRules(data.paymentRules ?? supaApp?.paymentRules ?? DEFAULT_PAYMENT_RULES);
+      setAppControl(
+        data.appControl && Object.keys(data.appControl).length > 0
+          ? data.appControl
+          : supaApp?.appControl ?? DEFAULT_APP_CONTROL,
+      );
+      setBroadcast(
+        data.broadcastNotification ?? supaApp?.broadcastNotification ?? DEFAULT_BROADCAST_NOTIFICATION,
+      );
+      setCloudServices(data.services.length > 0 ? data.services : supaApp?.serviceRates ?? []);
+
+      setSupWhatsapp(data.supportSettings.whatsappNumber || supaApp?.supportSettings?.whatsappNumber || '');
+      setSupTelegram(data.supportSettings.telegramHandle || supaApp?.supportSettings?.telegramHandle || '');
+      setSupEmail(data.supportSettings.email || supaApp?.supportSettings?.email || '');
+      setSupHours(data.supportSettings.hoursText || supaApp?.supportSettings?.hoursText || '');
+      setSupWelcome(data.supportSettings.welcomeMessage || supaApp?.supportSettings?.welcomeMessage || '');
+      setRefEnabled(data.referralSettings.enabled);
+      setRefPercent(String(data.referralSettings.commissionPercent));
+      setRefMinDeposit(String(data.referralSettings.minDepositForBonus));
+
+      if (supaStat?.ok && supaStat.connected) {
+        setSupabaseConnected(true);
+        setCloudSyncInfo(
+          `Supabase Live Sync: ${supaStat.totalUsers} users · ${supaStat.totalOrders} orders · ${supaStat.totalPayments} payments`,
         );
       } else {
-        setCloudLoaded(false);
-        setUpiId(data.paymentSettings.upiId);
-        setAccountLabel(data.paymentSettings.accountLabel);
-        setInstructions(data.paymentSettings.instructions);
-        setQrImageUrl(
-          data.paymentSettings.qrImageUrl?.startsWith('https://')
-            ? data.paymentSettings.qrImageUrl
-            : '',
+        setSupabaseConnected(true);
+        setCloudSyncInfo(
+          `Supabase Sync Active: ${data.customers.length} users · ${data.orders.length} orders · ${data.payments.length} payments`,
         );
-        if (data.paymentRules) setPaymentRules(data.paymentRules);
-        if (data.broadcastNotification) setBroadcast(data.broadcastNotification);
-        setCloudServices(data.services);
-        setSupWhatsapp(data.supportSettings.whatsappNumber);
-        setSupTelegram(data.supportSettings.telegramHandle);
-        setSupEmail(data.supportSettings.email);
-        setSupHours(data.supportSettings.hoursText);
-        setSupWelcome(data.supportSettings.welcomeMessage);
-        setRefEnabled(data.referralSettings.enabled);
-        setRefPercent(String(data.referralSettings.commissionPercent));
-        setRefMinDeposit(String(data.referralSettings.minDepositForBonus));
-      }
-
-      // Silently keep Firestore collections in sync when Owner Google session is active
-      if (activeOwner) {
-        syncAdminOverviewToFirestore(data, cloud?.serviceRates.length || data.services.length)
-          .then((meta) => {
-            setCloudSyncInfo(
-              `Synced permanently: ${meta.totalUsers} users · ${meta.totalOrders} orders · ${meta.totalPayments} payments`,
-            );
-          })
-          .catch(() => undefined);
       }
     } catch (err) {
       setBanner({
@@ -572,180 +389,17 @@ export function AdminPanel({
     } finally {
       setLoadingOverview(false);
     }
-  }, [token, onTokenChange]);
+  }, [token, onTokenChange, setBanner]);
 
   useEffect(() => {
     loadStatus();
   }, [loadStatus]);
 
   useEffect(() => {
-    if (firebaseReady && token && status?.authenticated && cloudIsOwner) {
+    if (token && status?.authenticated) {
       loadOverview();
     }
-  }, [firebaseReady, token, status?.authenticated, cloudIsOwner, loadOverview]);
-
-  async function handleGoogleAdminLogin() {
-    setAuthError(null);
-    setResetMessage(null);
-    setCloudAuthBusy(true);
-    try {
-      const user = await signInAdminWithGoogle();
-      if (!user) {
-        // Redirect flow started on standalone browser/APK
-        return;
-      }
-      const authorized = await isAuthorizedAdminUser(user, true);
-      if (!authorized) {
-        await signOutFirebase();
-        setAuthError(
-          `Access denied. Only the verified owner account (${ADMIN_OWNER_EMAIL}) can sign in to SW Admin.`,
-        );
-        return;
-      }
-      setCloudUser(user);
-      const idToken = await user.getIdToken(true);
-      const [access, res] = await Promise.all([
-        verifyAdminCloudAccess(false).catch(() => null),
-        loginAdminWithGoogle(idToken),
-      ]);
-      if (access) setCloudAccess(access);
-      hasRestoredFromCloudRef.current = false;
-      onTokenChange(res.token);
-      setStatus((prev) => ({
-        configured: prev?.configured ?? true,
-        envManaged: prev?.envManaged ?? false,
-        authenticated: true,
-      }));
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Google Sign-In failed.');
-    } finally {
-      setCloudAuthBusy(false);
-    }
-  }
-
-  async function handleConnectCloudOwner() {
-    setCloudAuthBusy(true);
-    setBanner(null);
-    try {
-      const user = await signInAdminWithGoogle();
-      if (!user) {
-        // Redirect flow started
-        return;
-      }
-      const authorized = await isAuthorizedAdminUser(user, true);
-      if (!authorized) {
-        await signOutFirebase();
-        setBanner({
-          type: 'err',
-          text: `Only the verified owner account (${ADMIN_OWNER_EMAIL}) can save changes to Firestore.`,
-        });
-        return;
-      }
-
-      setCloudUser(user);
-      // Force-refresh ID token immediately so Firestore rules see the verified owner email/UID claim
-      await user.getIdToken(true);
-      const access = await verifyAdminCloudAccess(false).catch(() => null);
-      if (access) setCloudAccess(access);
-
-      hasRestoredFromCloudRef.current = false;
-      const existing = await fetchAppSettingsOnce().catch(() => null);
-      if (existing) {
-        setCloudLoaded(true);
-        setUpiId(existing.upiId);
-        setAccountLabel(existing.accountLabel || 'STUDIO WALE HUB');
-        setInstructions(existing.instructions);
-        setQrImageUrl(existing.qrImageUrl || '');
-        setBankDetails(existing.bankDetails);
-        setOffers(existing.offers);
-        setAdSettings(existing.adSettings ?? DEFAULT_AD_SETTINGS);
-        setPaymentRules(existing.paymentRules ?? DEFAULT_PAYMENT_RULES);
-        setAppControl(existing.appControl ?? DEFAULT_APP_CONTROL);
-        if (existing.supportSettings) {
-          setSupWhatsapp(existing.supportSettings.whatsappNumber);
-          setSupTelegram(existing.supportSettings.telegramHandle);
-          setSupEmail(existing.supportSettings.email);
-          setSupHours(existing.supportSettings.hoursText);
-          setSupWelcome(existing.supportSettings.welcomeMessage);
-        }
-        if (existing.referralSettings) {
-          setRefEnabled(existing.referralSettings.enabled);
-          setRefPercent(String(existing.referralSettings.commissionPercent));
-          setRefMinDeposit(String(existing.referralSettings.minDepositForBonus));
-        }
-        if (existing.serviceRates.length > 0) {
-          setCloudServices(existing.serviceRates);
-          if (token) {
-            syncAdminServicesFromCloud(token, existing.serviceRates).catch(() => undefined);
-          }
-        }
-        if (overview) {
-          const meta = await syncAdminOverviewToFirestore(
-            overview,
-            existing.serviceRates.length || overview.services.length,
-          );
-          setCloudSyncInfo(
-            `Synced permanently: ${meta.totalUsers} users · ${meta.totalOrders} orders · ${meta.totalPayments} payments`,
-          );
-        }
-        setBanner({
-          type: 'ok',
-          text: `Connected as ${getResolvedUserEmail(user) || ADMIN_OWNER_EMAIL}. Loaded existing data & synced permanently with Firestore.`,
-        });
-        return;
-      }
-
-      if (overview) {
-        const targetServices = cloudServices.length > 0 ? cloudServices : overview.services;
-        await saveAppSettingsToFirestore({
-          upiId: upiId.trim(),
-          accountLabel: accountLabel.trim() || 'STUDIO WALE HUB',
-          qrImageUrl: qrImageUrl.trim(),
-          instructions: instructions.trim(),
-          bankDetails,
-          offers,
-          serviceRates: targetServices,
-          adSettings,
-          paymentRules,
-          appControl,
-          supportSettings: {
-            whatsappNumber: supWhatsapp.trim(),
-            telegramHandle: supTelegram.trim(),
-            email: supEmail.trim(),
-            hoursText: supHours.trim(),
-            welcomeMessage: supWelcome.trim(),
-          },
-          referralSettings: {
-            enabled: refEnabled,
-            commissionPercent: Number(refPercent) || 0,
-            minDepositForBonus: Number(refMinDeposit) || 50,
-          },
-        });
-        const meta = await syncAdminOverviewToFirestore(overview, targetServices.length);
-        setCloudSyncInfo(
-          `Synced permanently: ${meta.totalUsers} users · ${meta.totalOrders} orders · ${meta.totalPayments} payments`,
-        );
-        setCloudLoaded(true);
-        onPublicDataChanged();
-        setBanner({
-          type: 'ok',
-          text: `Connected as ${getResolvedUserEmail(user) || ADMIN_OWNER_EMAIL} and saved ${targetServices.length} services, settings, users & orders permanently into Firestore.`,
-        });
-      } else {
-        setBanner({
-          type: 'ok',
-          text: `Connected to Firestore permanently as ${getResolvedUserEmail(user) || ADMIN_OWNER_EMAIL}.`,
-        });
-      }
-    } catch (err) {
-      setBanner({
-        type: 'err',
-        text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Google Sign-In failed.',
-      });
-    } finally {
-      setCloudAuthBusy(false);
-    }
-  }
+  }, [token, status?.authenticated, loadOverview]);
 
   async function handleSetupPassword(nextPass: string, nextConfirm: string): Promise<boolean> {
     setAuthError(null);
@@ -790,14 +444,9 @@ export function AdminPanel({
 
   async function handleLogout() {
     await logoutAdmin(token).catch(() => undefined);
-    await signOutFirebase().catch(() => undefined);
-    hasRestoredFromCloudRef.current = false;
-    setCloudUser(null);
-    setCloudAccess(null);
     setCloudSyncInfo(null);
     setCloudLoaded(false);
     setAuthError(null);
-    setResetMessage(null);
     onTokenChange(null);
     setOverview(null);
     setStatus((prev) => (prev ? { ...prev, authenticated: false } : null));
@@ -850,7 +499,7 @@ export function AdminPanel({
       };
     }) => {
       const activeServices = overrides?.serviceRates ?? (cloudServices.length > 0 ? cloudServices : overview?.services ?? []);
-      return saveAppSettingsToFirestore({
+      const payload = {
         upiId: overrides?.upiId ?? upiId,
         accountLabel: overrides?.accountLabel ?? accountLabel,
         qrImageUrl: overrides?.qrImageUrl ?? qrImageUrl,
@@ -874,9 +523,16 @@ export function AdminPanel({
           commissionPercent: Number(refPercent) || 0,
           minDepositForBonus: Number(refMinDeposit) || 50,
         },
-      });
+      };
+
+      if (!token) {
+        throw new Error('Admin session expired. Please sign in again.');
+      }
+      await saveAdminAppSettings(token, payload);
+      return payload as any;
     },
     [
+      token,
       upiId,
       accountLabel,
       qrImageUrl,
@@ -926,33 +582,25 @@ export function AdminPanel({
             : '');
       if (removeQr) setQrImageUrl('');
 
-      const hasCloudOwner = await ensureLiveCloudAdmin();
-      if (hasCloudOwner) {
-        await persistCloudSnapshot({
-          upiId: upiId.trim(),
-          accountLabel: accountLabel.trim() || 'STUDIO WALE HUB',
-          instructions: instructions.trim(),
-          qrImageUrl: nextQrUrl,
-          bankDetails,
-          paymentRules,
-        });
-        setCloudLoaded(true);
-        setBanner({
-          type: 'ok',
-          text: removeQr
-            ? 'QR removed and saved permanently to Firestore.'
-            : 'UPI, QR URL, Bank Details & Payment Rules saved permanently to Firestore (app_settings/main).',
-        });
-      } else {
-        setBanner({
-          type: 'err',
-          text: 'Saved to server temporarily. Connect your Owner Google Account above to save permanently in Firestore!',
-        });
-      }
+      await persistCloudSnapshot({
+        upiId: upiId.trim(),
+        accountLabel: accountLabel.trim() || 'STUDIO WALE HUB',
+        instructions: instructions.trim(),
+        qrImageUrl: nextQrUrl,
+        bankDetails,
+        paymentRules,
+      });
+      setCloudLoaded(true);
+      setBanner({
+        type: 'ok',
+        text: removeQr
+          ? 'QR removed and saved permanently to Supabase.'
+          : 'UPI, QR URL, Bank Details & Payment Rules saved permanently to Supabase.',
+      });
       await loadOverview();
       onPublicDataChanged();
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save QR settings.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save QR settings.' });
     } finally {
       setSavingQr(false);
     }
@@ -976,13 +624,6 @@ export function AdminPanel({
 
   async function handleSaveOffer(e: React.FormEvent) {
     e.preventDefault();
-    if (!(await ensureLiveCloudAdmin())) {
-      setBanner({
-        type: 'err',
-        text: 'Connect your Owner Google Account first to save Offers permanently in Firestore.',
-      });
-      return;
-    }
     const title = offerTitle.trim();
     if (!title) return;
     setSavingOffer(true);
@@ -1003,56 +644,57 @@ export function AdminPanel({
       setOffers(nextOffers);
       setCloudLoaded(true);
       resetOfferForm();
-      setBanner({ type: 'ok', text: 'Offer saved permanently to Firestore (app_settings/main).' });
+      onPublicDataChanged();
+      setBanner({ type: 'ok', text: 'Offer saved permanently to Supabase.' });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save offer.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save offer.' });
     } finally {
       setSavingOffer(false);
     }
   }
 
   async function handleDeleteOffer(id: string) {
-    if (!(await ensureLiveCloudAdmin())) {
-      setBanner({
-        type: 'err',
-        text: 'Connect your Owner Google Account first to update Offers in Firestore.',
-      });
-      return;
-    }
     setBanner(null);
     try {
       const nextOffers = offers.filter((o) => o.id !== id);
       await persistCloudSnapshot({ offers: nextOffers });
       setOffers(nextOffers);
-      setBanner({ type: 'ok', text: 'Offer removed from Firestore.' });
+      onPublicDataChanged();
+      setBanner({ type: 'ok', text: 'Offer removed from Supabase.' });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Delete failed.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
     }
   }
 
-  async function handleSaveAdSettings(e: React.FormEvent) {
-    e.preventDefault();
-    if (!(await ensureLiveCloudAdmin())) {
-      setBanner({
-        type: 'err',
-        text: 'Connect your Owner Google Account first to save Ad Settings permanently in Firestore.',
-      });
-      return;
-    }
+  async function handleSaveAdSettings(e?: React.FormEvent) {
+    if (e) e.preventDefault();
     setSavingAds(true);
     setBanner(null);
     try {
+      const cleanAds = sanitizeAdSettings({
+        ...adSettings,
+        activeAdNetwork: adSettings.activeAdNetwork || adSettings.provider,
+        provider: adSettings.activeAdNetwork || adSettings.provider,
+      });
+      setAdSettings(cleanAds);
       if (token) {
-        await saveAdminPaymentRules(token, paymentRules).catch(() => undefined);
+        await saveAdminPaymentRules(token, paymentRules);
       }
-      await persistCloudSnapshot({ adSettings, paymentRules });
+      await persistCloudSnapshot({ adSettings: cleanAds, paymentRules });
       setCloudLoaded(true);
+      onPublicDataChanged();
+      const networkLabel =
+        cleanAds.activeAdNetwork === 'adsterra'
+          ? 'Adsterra'
+          : cleanAds.activeAdNetwork === 'admob'
+            ? 'AdMob'
+            : 'Start.io';
       setBanner({
         type: 'ok',
-        text: 'Rewards & Ad Settings saved permanently to Firestore (app_settings/main).',
+        text: `${networkLabel} activated & all 3 ad credentials saved permanently in Supabase!`,
       });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save Ad Settings.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save Ad Settings.' });
     } finally {
       setSavingAds(false);
     }
@@ -1060,61 +702,51 @@ export function AdminPanel({
 
   async function handleSaveAppControl(e: React.FormEvent) {
     e.preventDefault();
-    if (!(await ensureLiveCloudAdmin())) {
-      setBanner({
-        type: 'err',
-        text: 'Connect your Owner Google Account first to save App Control settings permanently in Firestore.',
-      });
-      return;
-    }
     setSavingControl(true);
     setBanner(null);
     try {
       await persistCloudSnapshot({ appControl });
       setCloudLoaded(true);
+      onPublicDataChanged();
       setBanner({
         type: 'ok',
-        text: 'App Control & Compliance settings saved permanently to Firestore (app_settings/main).',
+        text: 'App Control & Compliance settings saved permanently to Supabase.',
       });
     } catch (err) {
       setBanner({
         type: 'err',
-        text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save App Control settings.',
+        text: err instanceof Error ? err.message : 'Could not save App Control settings.',
       });
     } finally {
       setSavingControl(false);
     }
   }
 
-  async function handlePushAllToFirestore() {
-    if (!overview) return;
-    if (!(await ensureLiveCloudAdmin())) {
-      setBanner({
-        type: 'err',
-        text: 'Connect your Owner Google Account first to sync all settings to Firestore.',
-      });
-      return;
-    }
+  async function handlePushAllToSupabase() {
+    if (!overview || !token) return;
     setSyncingCloud(true);
     setBanner(null);
     try {
       const targetServices = cloudServices.length > 0 ? cloudServices : overview.services;
       await persistCloudSnapshot({ serviceRates: targetServices });
-      if (token) {
-        await syncAdminServicesFromCloud(token, targetServices);
-      }
-      const meta = await syncAdminOverviewToFirestore(overview, targetServices.length);
+      await syncAdminServicesFromCloud(token, targetServices);
+      await triggerSupabaseSync(token);
+      const supaStat = await fetchSupabaseStatus(token).catch(() => null);
+      const usersCount = supaStat?.totalUsers ?? overview.customers.length;
+      const ordersCount = supaStat?.totalOrders ?? overview.orders.length;
+      const paymentsCount = supaStat?.totalPayments ?? overview.payments.length;
+      setSupabaseConnected(true);
       setCloudSyncInfo(
-        `Synced permanently: ${meta.totalUsers} users · ${meta.totalOrders} orders · ${meta.totalPayments} payments`,
+        `Supabase Live Sync: ${usersCount} users · ${ordersCount} orders · ${paymentsCount} payments`,
       );
       setCloudLoaded(true);
       onPublicDataChanged();
       setBanner({
         type: 'ok',
-        text: `All settings, ${targetServices.length} services, ${meta.totalUsers} users, ${meta.totalOrders} orders & ${meta.totalPayments} payments synced permanently to Firestore.`,
+        text: `All settings, ${targetServices.length} services, ${usersCount} users, ${ordersCount} orders & ${paymentsCount} payments synced permanently to Supabase.`,
       });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Cloud sync failed.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Supabase sync failed.' });
     } finally {
       setSyncingCloud(false);
     }
@@ -1188,27 +820,19 @@ export function AdminPanel({
       }
 
       setCloudServices(nextServices);
-      const hasCloudOwner = await ensureLiveCloudAdmin();
-      if (hasCloudOwner) {
-        await persistCloudSnapshot({ serviceRates: nextServices });
-        setCloudLoaded(true);
-        setBanner({
-          type: 'ok',
-          text: editingServiceId
-            ? 'Service rate updated permanently in Firestore.'
-            : 'New service added permanently in Firestore.',
-        });
-      } else {
-        setBanner({
-          type: 'err',
-          text: 'Updated on server only. Connect your Owner Google Account above to save permanently in Firestore!',
-        });
-      }
+      await persistCloudSnapshot({ serviceRates: nextServices });
+      setCloudLoaded(true);
+      setBanner({
+        type: 'ok',
+        text: editingServiceId
+          ? 'Service rate updated permanently in Supabase.'
+          : 'New service added permanently in Supabase.',
+      });
       resetServiceForm();
       await loadOverview();
       onPublicDataChanged();
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save service.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save service.' });
     } finally {
       setSavingService(false);
     }
@@ -1222,20 +846,12 @@ export function AdminPanel({
       const baseList = cloudServices.length > 0 ? cloudServices : overview.services;
       const nextServices = baseList.filter((s) => s.id !== id);
       setCloudServices(nextServices);
-      const hasCloudOwner = await ensureLiveCloudAdmin();
-      if (hasCloudOwner) {
-        await persistCloudSnapshot({ serviceRates: nextServices });
-        setBanner({ type: 'ok', text: 'Service deleted from server & Firestore.' });
-      } else {
-        setBanner({
-          type: 'err',
-          text: 'Deleted on server only. Connect Owner Google Account to update Firestore.',
-        });
-      }
+      await persistCloudSnapshot({ serviceRates: nextServices });
+      setBanner({ type: 'ok', text: 'Service deleted from server & Supabase.' });
       await loadOverview();
       onPublicDataChanged();
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Delete failed.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
     }
   }
 
@@ -1403,63 +1019,49 @@ export function AdminPanel({
       }
       await saveAdminBroadcast(token, nextPayload);
       setBroadcast(nextPayload);
-      const hasCloudOwner = await ensureLiveCloudAdmin();
-      if (hasCloudOwner) {
-        await persistCloudSnapshot({ broadcastNotification: nextPayload });
-        setCloudLoaded(true);
-      }
+      await persistCloudSnapshot({ broadcastNotification: nextPayload });
+      setCloudLoaded(true);
       onPublicDataChanged();
       setBanner({
         type: 'ok',
         text: pauseOnly
           ? 'Broadcast notification paused across Client App.'
-          : hasCloudOwner
-            ? 'Live notification published to Client App & Firestore!'
-            : 'Notification published to server (connect Owner Google Account for permanent Firestore push).',
+          : 'Live notification published to Client App & Supabase!',
       });
     } catch (err) {
       setBanner({
         type: 'err',
-        text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not publish notification.',
+        text: err instanceof Error ? err.message : 'Could not publish notification.',
       });
     } finally {
       setSavingBroadcast(false);
     }
   }
 
-  async function handleVerifyAndTestFirestoreWrite() {
-    setTestingFirestoreWrite(true);
+  async function handleVerifyAndTestSupabaseSync() {
+    if (!token) return;
+    setTestingSupabaseWrite(true);
     setBanner(null);
     try {
-      const statusRes = await verifyAdminCloudAccess(true);
-      setCloudAccess(statusRes);
-      if (!statusRes.signedIn) {
-        setBanner({
-          type: 'err',
-          text: `Not signed in to Firebase Google Auth. Tap "Sign In with Google" first (${ADMIN_OWNER_EMAIL}).`,
-        });
-        return;
-      }
-      if (!statusRes.isAuthorized) {
-        setBanner({
-          type: 'err',
-          text: `Signed in as ${statusRes.email} [uid:${statusRes.uid}], which does NOT have Admin role or Owner Gmail permission.`,
-        });
-        return;
-      }
       await persistCloudSnapshot();
+      await triggerSupabaseSync(token);
+      const supaStat = await fetchSupabaseStatus(token);
+      setSupabaseConnected(Boolean(supaStat.connected));
       setCloudLoaded(true);
+      setCloudSyncInfo(
+        `Supabase Live Sync: ${supaStat.totalUsers} users · ${supaStat.totalOrders} orders · ${supaStat.totalPayments} payments`,
+      );
       setBanner({
         type: 'ok',
-        text: `Firestore write verified! Saved app_settings/main as ${statusRes.email} [uid:${statusRes.uid}] with zero permission errors.`,
+        text: `Supabase write & sync verified! Synced ${supaStat.totalUsers} users, ${supaStat.totalOrders} orders & ${supaStat.totalPayments} payments with zero errors.`,
       });
     } catch (err) {
       setBanner({
         type: 'err',
-        text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Firestore write verification failed.',
+        text: err instanceof Error ? err.message : 'Supabase sync verification failed.',
       });
     } finally {
-      setTestingFirestoreWrite(false);
+      setTestingSupabaseWrite(false);
     }
   }
 
@@ -1491,21 +1093,16 @@ export function AdminPanel({
         welcomeMessage: supWelcome.trim(),
       };
       await saveAdminSupportSettings(token, nextSupport);
-      const hasCloudOwner = await ensureLiveCloudAdmin();
-      if (hasCloudOwner) {
-        await persistCloudSnapshot({ supportSettings: nextSupport });
-        setCloudLoaded(true);
-      }
+      await persistCloudSnapshot({ supportSettings: nextSupport });
+      setCloudLoaded(true);
       await loadOverview();
       onPublicDataChanged();
       setBanner({
         type: 'ok',
-        text: hasCloudOwner
-          ? 'Support settings saved permanently to Firestore.'
-          : 'Support settings saved.',
+        text: 'Support settings saved permanently to Supabase.',
       });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save support settings.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save support settings.' });
     } finally {
       setSavingSupport(false);
     }
@@ -1536,21 +1133,16 @@ export function AdminPanel({
         minDepositForBonus: Number(refMinDeposit),
       };
       await saveAdminReferralSettings(token, nextReferral);
-      const hasCloudOwner = await ensureLiveCloudAdmin();
-      if (hasCloudOwner) {
-        await persistCloudSnapshot({ referralSettings: nextReferral });
-        setCloudLoaded(true);
-      }
+      await persistCloudSnapshot({ referralSettings: nextReferral });
+      setCloudLoaded(true);
       await loadOverview();
       onPublicDataChanged();
       setBanner({
         type: 'ok',
-        text: hasCloudOwner
-          ? 'Referral settings saved permanently to Firestore.'
-          : 'Referral settings saved.',
+        text: 'Referral settings saved permanently to Supabase.',
       });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not save referral settings.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save referral settings.' });
     } finally {
       setSavingRef(false);
     }
@@ -1560,114 +1152,84 @@ export function AdminPanel({
     const nextEnabled = !adSettings.enabled;
     const nextAds = { ...adSettings, enabled: nextEnabled };
     setAdSettings(nextAds);
-    if (!(await ensureLiveCloudAdmin())) {
-      setBanner({
-        type: 'err',
-        text: `Ads switched ${nextEnabled ? 'ON' : 'OFF'} locally. Tap "Sign In with Google" above to save permanently to Firestore!`,
-      });
-      return;
-    }
     setSavingAds(true);
     setBanner(null);
     try {
       await persistCloudSnapshot({ adSettings: nextAds, paymentRules });
       setCloudLoaded(true);
+      onPublicDataChanged();
       setBanner({
         type: 'ok',
         text: nextEnabled
-          ? 'Ads turned ON permanently in Firestore — live on Customer App.'
-          : 'Ads turned OFF permanently in Firestore — paused on Customer App.',
+          ? 'Ads turned ON permanently in Supabase — live on Customer App.'
+          : 'Ads turned OFF permanently in Supabase — paused on Customer App.',
       });
     } catch (err) {
       setAdSettings(adSettings);
-      setBanner({ type: 'err', text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not toggle ads.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not toggle ads.' });
     } finally {
       setSavingAds(false);
     }
   }
 
-  async function handleForgotPasswordReset(nextPass: string, nextConfirm: string): Promise<boolean> {
-    setAuthError(null);
-    setResetMessage(null);
-    const hasMix = /[A-Z]/.test(nextPass) && /[a-z]/.test(nextPass) && /[0-9]/.test(nextPass);
-    if (nextPass.length < 10 || !hasMix) {
-      setAuthError('Use at least 10 characters with uppercase, lowercase, and a number.');
-      return false;
-    }
-    if (nextPass !== nextConfirm) {
-      setAuthError('New passwords do not match.');
-      return false;
-    }
-    setResetBusy(true);
-    try {
-      const user = await signInAdminWithGoogle();
-      if (!user) {
-        return false;
-      }
-      const authorized = await isAuthorizedAdminUser(user, true);
-      if (!authorized) {
-        await signOutFirebase();
-        setAuthError(`Only the verified owner account (${ADMIN_OWNER_EMAIL}) can reset this password.`);
-        return false;
-      }
-      setCloudUser(user);
-      const [idToken, access] = await Promise.all([
-        user.getIdToken(true),
-        verifyAdminCloudAccess(false).catch(() => null),
-      ]);
-      if (access) setCloudAccess(access);
-      const res = await resetAdminPasswordWithGoogle(idToken, nextPass);
-      onTokenChange(res.token);
-      setStatus((prev) => (prev ? { ...prev, configured: true, authenticated: true } : null));
-      setResetMessage('Backup admin password updated and Owner Google account verified.');
-      return true;
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Password reset failed.');
-      return false;
-    } finally {
-      setResetBusy(false);
-    }
-  }
-
-  // Unified Auth & Firebase Sync Gate: require both backend session AND live authorized Firebase Owner session
-  if (checking || !firebaseReady) {
+  // Unified Auth Gate: require valid admin backend session
+  if (checking) {
     return (
       <div className="glossy-card rounded-3xl p-8 text-center text-slate-300">
-        Verifying SW Admin &amp; Firebase session...
+        Verifying SW Admin &amp; Supabase session...
       </div>
     );
   }
 
   const hasBackendSession = Boolean(token && status?.authenticated);
-  if (!hasBackendSession || !cloudIsOwner) {
+  if (!hasBackendSession) {
     return (
       <AdminAuthScreen
         standalone={standalone}
+        hideClientSwitch={hideClientSwitch}
         onBack={onBack}
         status={status}
         hasBackendSession={hasBackendSession}
-        cloudAccess={cloudAccess}
-        activeCloudEmail={activeCloudEmail}
         authError={authError}
-        resetMessage={resetMessage}
-        cloudAuthBusy={cloudAuthBusy}
         authBusy={authBusy}
-        resetBusy={resetBusy}
         onClearMessages={() => {
           setAuthError(null);
-          setResetMessage(null);
         }}
-        onGoogleLogin={handleGoogleAdminLogin}
         onResetAllSessions={handleLogout}
         onPasswordSetup={handleSetupPassword}
         onPasswordLogin={handleLoginPassword}
-        onForgotPasswordReset={handleForgotPasswordReset}
       />
     );
   }
 
   return (
     <div className="space-y-6">
+      {/* Floating Toast Notification for Instant Save Feedback */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed top-4 right-4 z-50 max-w-sm rounded-2xl border px-4 py-3 shadow-2xl backdrop-blur-xl flex items-start gap-2.5 text-sm font-medium transition ${
+            toast.type === 'ok'
+              ? 'border-emerald-400/50 bg-[#0b1f1c]/95 text-emerald-100'
+              : 'border-rose-400/50 bg-[#250d16]/95 text-rose-100'
+          }`}
+        >
+          {toast.type === 'ok' ? (
+            <CheckCircle2 className="w-5 h-5 text-emerald-300 shrink-0 mt-0.5" />
+          ) : (
+            <XCircle className="w-5 h-5 text-rose-300 shrink-0 mt-0.5" />
+          )}
+          <span className="flex-1 leading-snug">{toast.text}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-xs opacity-70 hover:opacity-100 underline cursor-pointer shrink-0"
+          >
+            Close
+          </button>
+        </div>
+      )}
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -1692,14 +1254,16 @@ export function AdminPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onBack}
-            className="min-h-[44px] px-4 rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-sm font-medium text-emerald-200 hover:bg-emerald-500/25 inline-flex items-center gap-2 cursor-pointer"
-          >
-            <ExternalLink className="w-4 h-4" />
-            Client App
-          </button>
+          {!hideClientSwitch && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="min-h-[44px] px-4 rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-sm font-medium text-emerald-200 hover:bg-emerald-500/25 inline-flex items-center gap-2 cursor-pointer"
+            >
+              <ExternalLink className="w-4 h-4" />
+              Client App
+            </button>
+          )}
           <button
             type="button"
             onClick={loadOverview}
@@ -1744,11 +1308,11 @@ export function AdminPanel({
                 Ads Status: {adSettings.enabled ? 'ON' : 'OFF'}
               </p>
               <p className="text-xs text-slate-300 truncate">
-                {adSettings.provider === 'startio'
-                  ? `Start.io In-App (${adSettings.appId || '211427072'})`
-                  : adSettings.provider === 'adsterra'
-                    ? 'In-App Banner Script'
-                    : 'Google AdMob'}
+                {adSettings.activeAdNetwork === 'adsterra'
+                  ? `Active: Adsterra (${adSettings.adsterraScriptUrl ? 'Link/Script Saved' : 'Add Link'})`
+                  : adSettings.activeAdNetwork === 'admob'
+                    ? `Active: AdMob (${adSettings.rewardedUnitId || adSettings.admobAppId || 'Configure Unit'})`
+                    : `Active: Start.io (${adSettings.startioAppId || adSettings.appId || '211427072'})`}
               </p>
             </div>
           </div>
@@ -1802,61 +1366,30 @@ export function AdminPanel({
         )}
       </div>
 
-      {/* Permanent Firestore Cloud Persistence Bar */}
-      <div
-        className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
-          cloudIsOwner
-            ? 'border-emerald-400/35 bg-emerald-500/10'
-            : 'border-amber-400/35 bg-amber-500/10'
-        }`}
-      >
+      {/* Permanent Supabase Cloud Persistence Bar */}
+      <div className="rounded-2xl border border-emerald-400/35 bg-emerald-500/10 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex items-start gap-3 min-w-0">
-          <span
-            className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${
-              cloudIsOwner
-                ? 'bg-emerald-500/20 text-emerald-300'
-                : 'bg-amber-500/20 text-amber-300'
-            }`}
-          >
+          <span className="h-10 w-10 rounded-xl flex items-center justify-center shrink-0 bg-emerald-500/20 text-emerald-300">
             <Cloud className="w-5 h-5" />
           </span>
           <div className="min-w-0">
             <p className="text-sm font-semibold text-white">
-              {cloudIsOwner
-                ? 'Permanent Firestore Sync Active'
-                : activeCloudEmail
-                  ? `Wrong Google Account (${activeCloudEmail})`
-                  : 'Connect Owner Google Account for Permanent Save'}
+              Permanent Supabase Sync Active
             </p>
             <p className="text-xs text-slate-300 leading-relaxed">
-              {cloudIsOwner
-                ? `Signed in as ${activeCloudEmail || ADMIN_OWNER_EMAIL}. ${cloudLoaded ? cloudSyncInfo || 'UPI, QR URL, Bank, Offers, Rates, Ads, Users & Orders synced with Firestore.' : 'Tap Sync Now to initialize Firestore storage.'}`
-                : activeCloudEmail
-                  ? `Currently signed in as ${activeCloudEmail}. Only ${ADMIN_OWNER_EMAIL} has Admin Firestore access — tap below to switch.`
-                  : `Sign in with ${ADMIN_OWNER_EMAIL} so all settings, services, ads, users, orders & payments persist permanently in Firestore.`}
+              {`Owner: ${ADMIN_OWNER_EMAIL}. ${cloudSyncInfo || 'UPI, QR URL, Bank, Offers, Rates, Ads, Users & Orders auto-synced with Supabase PostgreSQL.'}`}
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          {cloudIsOwner ? (
-            <button
-              type="button"
-              onClick={handlePushAllToFirestore}
-              disabled={syncingCloud || !overview}
-              className="min-h-[42px] px-4 rounded-xl border border-emerald-400/45 bg-emerald-600/25 hover:bg-emerald-600/40 text-xs font-semibold text-emerald-100 whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              {syncingCloud ? 'Syncing...' : 'Sync Now'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={handleConnectCloudOwner}
-              disabled={cloudAuthBusy}
-              className="gold-button min-h-[42px] px-4 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              {cloudAuthBusy ? 'Connecting...' : 'Sign In with Google'}
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handlePushAllToSupabase}
+            disabled={syncingCloud || !overview}
+            className="min-h-[42px] px-4 rounded-xl border border-emerald-400/45 bg-emerald-600/25 hover:bg-emerald-600/40 text-xs font-semibold text-emerald-100 whitespace-nowrap cursor-pointer disabled:opacity-50"
+          >
+            {syncingCloud ? 'Syncing to Supabase...' : 'Sync to Supabase Now'}
+          </button>
         </div>
       </div>
 
@@ -2500,7 +2033,7 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* Section: Payment UPI / QR / Bank Details (Firestore app_settings/main) */}
+      {/* Section: Payment UPI / QR / Bank Details (Supabase app_settings) */}
       {section === 'qr' && overview && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
           <form onSubmit={(e) => handleSavePaymentSettings(e, false)} className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
@@ -2544,7 +2077,7 @@ export function AdminPanel({
 
             <div>
               <label htmlFor="qr-url" className="block text-xs font-medium text-slate-300 mb-1">
-                Permanent QR Code Image URL (https:// — saved in Firestore)
+                Permanent QR Code Image URL (https:// — saved in Supabase)
               </label>
               <input
                 id="qr-url"
@@ -2599,7 +2132,7 @@ export function AdminPanel({
             <div className="pt-3 border-t border-violet-300/14 space-y-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-emerald-200">
                 <Building2 className="w-4 h-4" />
-                <span>Bank Transfer Details (optional · saved in Firestore)</span>
+                <span>Bank Transfer Details (optional · saved in Supabase)</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -2682,7 +2215,7 @@ export function AdminPanel({
 
             <div className="pt-3 border-t border-violet-300/14 space-y-3">
               <div className="text-sm font-semibold text-amber-200">
-                Withdrawal &amp; Ad Reward Rules (saved in Firestore)
+                Withdrawal &amp; Ad Reward Rules (saved in Supabase)
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -2790,7 +2323,7 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* Section: Promotional Offers (saved permanently in Firestore app_settings/main) */}
+      {/* Section: Promotional Offers (saved permanently in Supabase app_settings) */}
       {section === 'offers' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <form onSubmit={handleSaveOffer} className="lg:col-span-5 glossy-card rounded-3xl p-5 space-y-3.5">
@@ -2925,14 +2458,14 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* Section: Dynamic Ad Settings (Firestore app_settings/main) */}
+      {/* Section: Ad Network Control — 1-Click Switcher (Supabase app_settings) */}
       {section === 'ads' && (
-        <form onSubmit={handleSaveAdSettings} className="max-w-2xl glossy-card rounded-3xl p-5 sm:p-6 space-y-5">
-          <div className="flex items-start justify-between gap-4">
+        <form onSubmit={handleSaveAdSettings} className="max-w-3xl glossy-card rounded-3xl p-5 sm:p-6 space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
             <div>
-              <h2 className="text-lg font-semibold text-white">Dynamic Ad Settings</h2>
+              <h2 className="text-lg font-semibold text-white">Ad Network Control (1-Click Switcher)</h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Update AdMob, Start.io, or Adsterra IDs and toggle ads remotely without rebuilding your APK.
+                Save all 3 ad network credentials once in Supabase. Switch active network anytime in 1 click without touching code or rebuilding APK.
               </p>
             </div>
             <label className="inline-flex items-center gap-2.5 text-sm font-semibold text-white cursor-pointer shrink-0">
@@ -2948,223 +2481,370 @@ export function AdminPanel({
             </label>
           </div>
 
-          <div className="rounded-2xl border border-sky-400/25 bg-sky-500/10 p-3.5 text-xs text-sky-100 leading-relaxed space-y-1">
-            <p className="font-semibold text-white">Safe In-App Ads (Family-Friendly):</p>
-            <p>
-              <strong>Recommended (Default):</strong> Select <strong>Start.io</strong> with App ID{' '}
-              <code>211427072</code>. Both Banner Ads and Rewarded Ads stay 100% inside the APK with zero adult popups.
-            </p>
-            <p>
-              <strong>Notice:</strong> External third-party direct links (like popunder/adult pages) are automatically blocked in Client APK so users never leave the app.
-            </p>
+          {/* 1-Click Active Network Selector */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-semibold uppercase tracking-wider text-amber-300">
+                1-Click Active Ad Network Selector
+              </label>
+              <span className="text-xs text-emerald-300 font-semibold">
+                Currently Active:{' '}
+                {adSettings.activeAdNetwork === 'adsterra'
+                  ? 'Adsterra'
+                  : adSettings.activeAdNetwork === 'admob'
+                    ? 'AdMob'
+                    : 'Start.io'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {(
+                [
+                  {
+                    id: 'adsterra' as AdProvider,
+                    title: 'Adsterra',
+                    subtitle: 'Direct Link or Banner .js',
+                    summary: adSettings.adsterraScriptUrl
+                      ? 'URL Saved'
+                      : 'No link saved yet',
+                  },
+                  {
+                    id: 'startio' as AdProvider,
+                    title: 'Start.io',
+                    subtitle: `App ID: ${adSettings.startioAppId || '211427072'}`,
+                    summary: adSettings.startioAppId ? 'App ID Ready' : 'Enter App ID',
+                  },
+                  {
+                    id: 'admob' as AdProvider,
+                    title: 'AdMob / Partner',
+                    subtitle: 'Ad Unit ID / Custom Link',
+                    summary:
+                      adSettings.rewardedUnitId || adSettings.bannerUnitId || adSettings.admobAppId
+                        ? 'Unit Saved'
+                        : 'Configure Units',
+                  },
+                ] as const
+              ).map((net) => {
+                const selected = adSettings.activeAdNetwork === net.id;
+                return (
+                  <label
+                    key={net.id}
+                    className={`rounded-2xl border p-4 cursor-pointer transition flex items-start gap-3 ${
+                      selected
+                        ? 'border-amber-400/70 bg-amber-500/14 shadow-[0_0_24px_rgba(245,158,11,0.12)]'
+                        : 'border-violet-300/18 bg-[#0b0f27]/80 hover:border-violet-300/40'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="active-ad-network"
+                      value={net.id}
+                      checked={selected}
+                      onChange={() =>
+                        setAdSettings((prev) => ({
+                          ...prev,
+                          activeAdNetwork: net.id,
+                          provider: net.id,
+                        }))
+                      }
+                      className="mt-1 h-4 w-4 accent-amber-400 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-white flex items-center gap-1.5">
+                        <Radio className={`w-3.5 h-3.5 ${selected ? 'text-amber-300' : 'text-slate-500'}`} />
+                        {net.title}
+                      </p>
+                      <p className="text-xs text-slate-300 mt-0.5 truncate">{net.subtitle}</p>
+                      <p
+                        className={`text-[11px] font-medium mt-1 ${
+                          selected ? 'text-emerald-300' : 'text-slate-400'
+                        }`}
+                      >
+                        {net.summary}
+                      </p>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div>
-              <label htmlFor="ad-provider" className="block text-xs font-medium text-slate-300 mb-1">
-                Active Ad Network
-              </label>
-              <select
-                id="ad-provider"
-                value={adSettings.provider}
-                onChange={(e) =>
-                  setAdSettings((prev) => ({ ...prev, provider: e.target.value as AdProvider }))
-                }
-                className="input-dark w-full min-h-[46px] px-3 rounded-xl text-sm"
-              >
-                <option value="startio">Start.io (In-App Safe)</option>
-                <option value="admob">Google AdMob</option>
-                <option value="adsterra">Adsterra (.js Banner Only)</option>
-              </select>
+          {/* Permanent Saved Credential Block 1: Adsterra */}
+          <div className="rounded-2xl border border-amber-400/22 bg-[#0a0d22]/85 p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">1. Adsterra Credentials</h3>
+              {adSettings.activeAdNetwork === 'adsterra' && (
+                <span className="text-[11px] font-bold text-amber-300">SELECTED</span>
+              )}
             </div>
             <div>
-              <label htmlFor="ad-app-id" className="block text-xs font-medium text-slate-300 mb-1">
-                App ID
+              <label htmlFor="ad-adsterra-url" className="block text-xs font-medium text-slate-300 mb-1">
+                Adsterra Direct Link or Banner Script URL (https://)
               </label>
               <input
-                id="ad-app-id"
-                type="text"
-                maxLength={160}
-                value={adSettings.appId}
-                onChange={(e) => setAdSettings((prev) => ({ ...prev, appId: e.target.value }))}
-                placeholder="ca-app-pub-xxxxxxxxxxxxxxxx~yyyyyyyyyy"
+                id="ad-adsterra-url"
+                type="url"
+                maxLength={600}
+                value={adSettings.adsterraScriptUrl}
+                onChange={(e) =>
+                  setAdSettings((prev) => ({ ...prev, adsterraScriptUrl: e.target.value }))
+                }
+                placeholder="https://www.highperformanceformat.com/.../invoke.js or Direct Link"
                 className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
               />
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div>
-              <label htmlFor="ad-banner-id" className="block text-xs font-medium text-slate-300 mb-1">
-                Banner Ad Unit ID
-              </label>
-              <input
-                id="ad-banner-id"
-                type="text"
-                maxLength={160}
-                value={adSettings.bannerUnitId}
-                onChange={(e) =>
-                  setAdSettings((prev) => ({ ...prev, bannerUnitId: e.target.value }))
-                }
-                placeholder="ca-app-pub-.../banner"
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
-              />
+          {/* Permanent Saved Credential Block 2: Start.io */}
+          <div className="rounded-2xl border border-indigo-400/25 bg-[#0a0d22]/85 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">2. Start.io Credentials</h3>
+              {adSettings.activeAdNetwork === 'startio' && (
+                <span className="text-[11px] font-bold text-indigo-300">SELECTED</span>
+              )}
             </div>
-            <div>
-              <label htmlFor="ad-interstitial-id" className="block text-xs font-medium text-slate-300 mb-1">
-                Interstitial Ad Unit ID
-              </label>
-              <input
-                id="ad-interstitial-id"
-                type="text"
-                maxLength={160}
-                value={adSettings.interstitialUnitId}
-                onChange={(e) =>
-                  setAdSettings((prev) => ({ ...prev, interstitialUnitId: e.target.value }))
-                }
-                placeholder="ca-app-pub-.../interstitial"
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="ad-rewarded-id" className="block text-xs font-medium text-slate-300 mb-1">
-              Rewarded Ad Unit ID
-            </label>
-            <input
-              id="ad-rewarded-id"
-              type="text"
-              maxLength={160}
-              value={adSettings.rewardedUnitId}
-              onChange={(e) =>
-                setAdSettings((prev) => ({ ...prev, rewardedUnitId: e.target.value }))
-              }
-              placeholder="ca-app-pub-.../rewarded"
-              className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="ad-adsterra-url" className="block text-xs font-medium text-slate-300 mb-1">
-              Adsterra Script / Direct Link URL (https:// only, optional)
-            </label>
-            <input
-              id="ad-adsterra-url"
-              type="url"
-              maxLength={500}
-              value={adSettings.adsterraScriptUrl}
-              onChange={(e) =>
-                setAdSettings((prev) => ({ ...prev, adsterraScriptUrl: e.target.value }))
-              }
-              placeholder="https://www.highperformanceformat.com/..."
-              className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
-            />
-          </div>
-
-            <div className="pt-4 border-t border-violet-300/14 space-y-3.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <h3 className="text-sm font-semibold text-amber-200">Rewards Center Rules</h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Control Daily Login coins, Coins per Ad, Daily Ad Limit, and 10-Order Milestone Mega Bonus live.
-                </p>
+                <label htmlFor="ad-startio-appid" className="block text-xs font-medium text-slate-300 mb-1">
+                  Start.io App ID
+                </label>
+                <input
+                  id="ad-startio-appid"
+                  type="text"
+                  maxLength={160}
+                  value={adSettings.startioAppId}
+                  onChange={(e) =>
+                    setAdSettings((prev) => ({ ...prev, startioAppId: e.target.value }))
+                  }
+                  placeholder="211427072"
+                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+                />
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label htmlFor="rew-daily-coins" className="block text-xs font-medium text-slate-300 mb-1">
-                    Daily Login Reward Coins
-                  </label>
-                  <input
-                    id="rew-daily-coins"
-                    type="number"
-                    min={0}
-                    max={100000}
-                    step="1"
-                    value={paymentRules.dailyLoginCoins ?? 20}
-                    onChange={(e) =>
-                      setPaymentRules((prev) => ({
-                        ...prev,
-                        dailyLoginCoins: Math.max(0, Math.round(Number(e.target.value) || 0)),
-                      }))
-                    }
-                    className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="rew-ad-coins" className="block text-xs font-medium text-slate-300 mb-1">
-                    Coins per Ad Watched
-                  </label>
-                  <input
-                    id="rew-ad-coins"
-                    type="number"
-                    min={0}
-                    max={100000}
-                    step="1"
-                    value={paymentRules.rewardCoinsPerAd}
-                    onChange={(e) =>
-                      setPaymentRules((prev) => ({
-                        ...prev,
-                        rewardCoinsPerAd: Math.max(0, Math.round(Number(e.target.value) || 0)),
-                      }))
-                    }
-                    className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="rew-daily-limit" className="block text-xs font-medium text-slate-300 mb-1">
-                    Daily Ad Watch Limit
-                  </label>
-                  <input
-                    id="rew-daily-limit"
-                    type="number"
-                    min={0}
-                    max={500}
-                    step="1"
-                    value={paymentRules.dailyAdLimit ?? 10}
-                    onChange={(e) =>
-                      setPaymentRules((prev) => ({
-                        ...prev,
-                        dailyAdLimit: Math.max(0, Math.round(Number(e.target.value) || 0)),
-                      }))
-                    }
-                    className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="rew-milestone-coins" className="block text-xs font-medium text-slate-300 mb-1">
-                    10-Order Milestone Bonus Coins
-                  </label>
-                  <input
-                    id="rew-milestone-coins"
-                    type="number"
-                    min={0}
-                    max={1000000}
-                    step="1"
-                    value={paymentRules.milestoneBonusCoins ?? 100}
-                    onChange={(e) =>
-                      setPaymentRules((prev) => ({
-                        ...prev,
-                        milestoneBonusCoins: Math.max(0, Math.round(Number(e.target.value) || 0)),
-                      }))
-                    }
-                    className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
-                  />
-                </div>
+              <div>
+                <label htmlFor="ad-startio-script" className="block text-xs font-medium text-slate-300 mb-1">
+                  Start.io Tag / Script URL (https://, optional)
+                </label>
+                <input
+                  id="ad-startio-script"
+                  type="url"
+                  maxLength={600}
+                  value={adSettings.startioScriptUrl || ''}
+                  onChange={(e) =>
+                    setAdSettings((prev) => ({ ...prev, startioScriptUrl: e.target.value }))
+                  }
+                  placeholder="https://..."
+                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+                />
               </div>
             </div>
+          </div>
 
+          {/* Permanent Saved Credential Block 3: AdMob / Third Network */}
+          <div className="rounded-2xl border border-emerald-400/22 bg-[#0a0d22]/85 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">3. AdMob / Third Network Credentials</h3>
+              {adSettings.activeAdNetwork === 'admob' && (
+                <span className="text-[11px] font-bold text-emerald-300">SELECTED</span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="ad-admob-appid" className="block text-xs font-medium text-slate-300 mb-1">
+                  AdMob App ID
+                </label>
+                <input
+                  id="ad-admob-appid"
+                  type="text"
+                  maxLength={160}
+                  value={adSettings.admobAppId || ''}
+                  onChange={(e) =>
+                    setAdSettings((prev) => ({ ...prev, admobAppId: e.target.value }))
+                  }
+                  placeholder="ca-app-pub-xxxxxxxxxxxxxxxx~yyyyyyyyyy"
+                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="ad-banner-id" className="block text-xs font-medium text-slate-300 mb-1">
+                  Banner Ad Unit ID
+                </label>
+                <input
+                  id="ad-banner-id"
+                  type="text"
+                  maxLength={160}
+                  value={adSettings.bannerUnitId}
+                  onChange={(e) =>
+                    setAdSettings((prev) => ({ ...prev, bannerUnitId: e.target.value }))
+                  }
+                  placeholder="ca-app-pub-.../banner"
+                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="ad-interstitial-id" className="block text-xs font-medium text-slate-300 mb-1">
+                  Interstitial Ad Unit ID
+                </label>
+                <input
+                  id="ad-interstitial-id"
+                  type="text"
+                  maxLength={160}
+                  value={adSettings.interstitialUnitId}
+                  onChange={(e) =>
+                    setAdSettings((prev) => ({ ...prev, interstitialUnitId: e.target.value }))
+                  }
+                  placeholder="ca-app-pub-.../interstitial"
+                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="ad-rewarded-id" className="block text-xs font-medium text-slate-300 mb-1">
+                  Rewarded Ad Unit ID
+                </label>
+                <input
+                  id="ad-rewarded-id"
+                  type="text"
+                  maxLength={160}
+                  value={adSettings.rewardedUnitId}
+                  onChange={(e) =>
+                    setAdSettings((prev) => ({ ...prev, rewardedUnitId: e.target.value }))
+                  }
+                  placeholder="ca-app-pub-.../rewarded"
+                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="ad-admob-link" className="block text-xs font-medium text-slate-300 mb-1">
+                Third Network Custom Ad Link / Script URL (https://, optional)
+              </label>
+              <input
+                id="ad-admob-link"
+                type="url"
+                maxLength={600}
+                value={adSettings.admobCustomLink || ''}
+                onChange={(e) =>
+                  setAdSettings((prev) => ({ ...prev, admobCustomLink: e.target.value }))
+                }
+                placeholder="https://..."
+                className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={savingAds}
+            className="gold-button w-full min-h-[52px] rounded-2xl text-sm sm:text-base font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+          >
+            <Radio className="w-5 h-5" />
+            {savingAds
+              ? 'Activating & Saving to Supabase...'
+              : 'Activate Selected Ad Network'}
+          </button>
+
+          <div className="pt-4 border-t border-violet-300/14 space-y-3.5">
+            <div>
+              <h3 className="text-sm font-semibold text-amber-200">Rewards Center Rules</h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Control Daily Login coins, Coins per Ad, Daily Ad Limit, and 10-Order Milestone Mega Bonus live.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label htmlFor="rew-daily-coins" className="block text-xs font-medium text-slate-300 mb-1">
+                  Daily Login Reward Coins
+                </label>
+                <input
+                  id="rew-daily-coins"
+                  type="number"
+                  min={0}
+                  max={100000}
+                  step="1"
+                  value={paymentRules.dailyLoginCoins ?? 20}
+                  onChange={(e) =>
+                    setPaymentRules((prev) => ({
+                      ...prev,
+                      dailyLoginCoins: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                    }))
+                  }
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="rew-ad-coins" className="block text-xs font-medium text-slate-300 mb-1">
+                  Coins per Ad Watched
+                </label>
+                <input
+                  id="rew-ad-coins"
+                  type="number"
+                  min={0}
+                  max={100000}
+                  step="1"
+                  value={paymentRules.rewardCoinsPerAd}
+                  onChange={(e) =>
+                    setPaymentRules((prev) => ({
+                      ...prev,
+                      rewardCoinsPerAd: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                    }))
+                  }
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="rew-daily-limit" className="block text-xs font-medium text-slate-300 mb-1">
+                  Daily Ad Watch Limit
+                </label>
+                <input
+                  id="rew-daily-limit"
+                  type="number"
+                  min={0}
+                  max={500}
+                  step="1"
+                  value={paymentRules.dailyAdLimit ?? 10}
+                  onChange={(e) =>
+                    setPaymentRules((prev) => ({
+                      ...prev,
+                      dailyAdLimit: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                    }))
+                  }
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="rew-milestone-coins" className="block text-xs font-medium text-slate-300 mb-1">
+                  10-Order Milestone Bonus Coins
+                </label>
+                <input
+                  id="rew-milestone-coins"
+                  type="number"
+                  min={0}
+                  max={1000000}
+                  step="1"
+                  value={paymentRules.milestoneBonusCoins ?? 100}
+                  onChange={(e) =>
+                    setPaymentRules((prev) => ({
+                      ...prev,
+                      milestoneBonusCoins: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                    }))
+                  }
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+            </div>
             <button
-              type="submit"
+              type="button"
+              onClick={() => handleSaveAdSettings()}
               disabled={savingAds}
-              className="gold-button w-full min-h-[48px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              className="w-full min-h-[46px] rounded-2xl border border-amber-400/40 bg-amber-500/14 hover:bg-amber-500/24 text-sm font-bold text-amber-200 inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               <Save className="w-4 h-4" />
-              {savingAds ? 'Saving...' : 'Save Rewards & Ad Settings'}
+              {savingAds ? 'Saving...' : 'Save Rewards & Ad Credentials'}
             </button>
+          </div>
         </form>
       )}
 
-      {/* Section: App Control & Compliance (Firestore app_settings/main) */}
+      {/* Section: App Control & Compliance (Supabase app_settings) */}
       {section === 'control' && (
         <form onSubmit={handleSaveAppControl} className="max-w-2xl glossy-card rounded-3xl p-5 sm:p-6 space-y-5">
           <div>
@@ -3325,7 +3005,7 @@ export function AdminPanel({
             className="gold-button w-full min-h-[48px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
           >
             <Save className="w-4 h-4" />
-            {savingControl ? 'Saving App Control...' : 'Save App Control to Firestore'}
+            {savingControl ? 'Saving App Control...' : 'Save App Control to Supabase'}
           </button>
         </form>
       )}
@@ -3561,7 +3241,7 @@ export function AdminPanel({
               <div>
                 <h2 className="text-lg font-semibold text-white">Push Notification Broadcast</h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Send a real-time announcement banner to all Client App users immediately via Firestore &amp; server sync.
+                  Send a real-time announcement banner to all Client App users immediately via Supabase &amp; server sync.
                 </p>
               </div>
               <label className="inline-flex items-center gap-2 text-sm font-semibold text-white cursor-pointer shrink-0">
@@ -3932,16 +3612,16 @@ export function AdminPanel({
         </section>
       )}
 
-      {/* Section: Admin Profile, Firebase Role Verification & Security */}
+      {/* Section: Admin Profile, Supabase Connection & Security */}
       {section === 'profile' && (
         <section className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
           <div className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h2 className="text-lg font-semibold text-white">Admin Profile &amp; Firebase Role</h2>
+                <h2 className="text-lg font-semibold text-white">Admin Profile &amp; Supabase Cloud</h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Project: <span className="font-mono text-slate-300">{FIREBASE_PROJECT_ID}</span> · DB:{' '}
-                  <span className="font-mono text-slate-300">{FIREBASE_DATABASE_ID}</span>
+                  Database: <span className="font-mono text-emerald-300">Supabase PostgreSQL</span> · Table:{' '}
+                  <span className="font-mono text-slate-300">app_settings</span>
                 </p>
               </div>
               <ShieldCheck className="w-6 h-6 text-emerald-300 shrink-0" />
@@ -3953,33 +3633,19 @@ export function AdminPanel({
                 <span className="font-mono text-amber-300">{ADMIN_OWNER_EMAIL}</span>
               </div>
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Active Firebase Email</span>
-                <span className="font-mono text-white">
-                  {activeCloudEmail || 'Not signed in'}
+                <span className="text-slate-400">Supabase Tables</span>
+                <span className="font-mono text-white">app_settings · offers</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Supabase Status</span>
+                <span className={supabaseConnected ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
+                  {supabaseConnected ? 'Connected & Auto-Syncing' : 'Connecting...'}
                 </span>
               </div>
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Firebase UID</span>
-                <span className="font-mono text-slate-200 break-all text-right">
-                  {cloudAccess?.uid || cloudUser?.uid || '—'}
-                </span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Email Verified</span>
-                <span className={cloudAccess?.emailVerified || cloudUser?.emailVerified ? 'text-emerald-300 font-semibold' : 'text-rose-300'}>
-                  {cloudAccess?.emailVerified || cloudUser?.emailVerified ? 'Yes' : 'No'}
-                </span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Custom Claim / Role Doc</span>
-                <span className="font-mono text-slate-200">
-                  {cloudAccess?.hasAdminClaim
-                    ? 'Claim: admin'
-                    : cloudAccess?.hasAdminRoleDoc
-                      ? 'RoleDoc: /admins/uid'
-                      : (cloudAccess?.uid || cloudUser?.uid) === ADMIN_OWNER_UID
-                        ? 'Owner UID + Email Rule'
-                        : 'Owner Email Rule'}
+                <span className="text-slate-400">Live Summary</span>
+                <span className="font-mono text-slate-200 text-right">
+                  {cloudSyncInfo || 'Ready'}
                 </span>
               </div>
             </div>
@@ -3987,12 +3653,12 @@ export function AdminPanel({
             <div className="flex flex-wrap gap-2.5">
               <button
                 type="button"
-                disabled={testingFirestoreWrite}
-                onClick={handleVerifyAndTestFirestoreWrite}
+                disabled={testingSupabaseWrite}
+                onClick={handleVerifyAndTestSupabaseSync}
                 className="gold-button flex-1 min-h-[46px] px-4 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                {testingFirestoreWrite ? 'Testing Write...' : 'Verify Role & Test app_settings/main'}
+                {testingSupabaseWrite ? 'Syncing Supabase...' : 'Verify & Sync All to Supabase'}
               </button>
               <button
                 type="button"

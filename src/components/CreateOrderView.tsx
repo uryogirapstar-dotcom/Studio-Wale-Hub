@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, Coins, Info, PlayCircle, PlusCircle, RefreshCw, Sparkles } from 'lucide-react';
-import type { OfferItem, PlatformCategory, ServiceItem, ServiceQuality } from '../types';
+import type { AdSettings, OfferItem, PlatformCategory, ServiceItem, ServiceQuality } from '../types';
 import { formatINR } from '../lib/api';
-import { subscribeAppSettings } from '../lib/appSettings';
+import {
+  DEFAULT_AD_SETTINGS,
+  fetchAppSettingsOnce,
+  subscribeAppSettings,
+} from '../lib/appSettings';
+import { getActiveNetworkMeta } from '../lib/adLoader';
 import {
   HERO_BACKDROP_SRC,
   PLATFORM_META,
@@ -15,6 +20,7 @@ import {
 interface CreateOrderViewProps {
   services: ServiceItem[];
   offers?: OfferItem[];
+  adSettings?: AdSettings;
   walletBalance: number;
   guestId: string;
   displayName?: string;
@@ -41,6 +47,7 @@ const PLATFORMS: PlatformCategory[] = ['instagram', 'facebook', 'youtube'];
 export function CreateOrderView({
   services,
   offers = [],
+  adSettings,
   walletBalance,
   guestId,
   displayName,
@@ -66,6 +73,7 @@ export function CreateOrderView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [cloudServices, setCloudServices] = useState<ServiceItem[] | null>(null);
   const [cloudOffers, setCloudOffers] = useState<OfferItem[] | null>(null);
+  const [cloudAdSettings, setCloudAdSettings] = useState<AdSettings | null>(null);
   const [successOrder, setSuccessOrder] = useState<{
     id: string;
     serviceName: string;
@@ -75,16 +83,26 @@ export function CreateOrderView({
 
   const formRef = useRef<HTMLDivElement | null>(null);
 
-  // Direct live Firestore sync from app_settings/main for offers and service rates
+  // Live Supabase fetch + realtime subscription from app_settings & offers
   useEffect(() => {
-    const unsubscribe = subscribeAppSettings((cloud) => {
-      if (!cloud) return;
+    let active = true;
+    const applyCloud = (cloud: Awaited<ReturnType<typeof fetchAppSettingsOnce>>) => {
+      if (!active || !cloud) return;
       if (cloud.serviceRates.length > 0) {
         setCloudServices(cloud.serviceRates);
       }
       setCloudOffers(cloud.offers);
-    });
-    return unsubscribe;
+      if (cloud.adSettings) {
+        setCloudAdSettings(cloud.adSettings);
+      }
+    };
+
+    void fetchAppSettingsOnce().then(applyCloud);
+    const unsubscribe = subscribeAppSettings(applyCloud);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   const effectiveServices =
@@ -93,6 +111,9 @@ export function CreateOrderView({
     () => (cloudOffers ?? offers).filter((o) => o.active),
     [cloudOffers, offers],
   );
+  const effectiveAdSettings = cloudAdSettings ?? adSettings ?? DEFAULT_AD_SETTINGS;
+  const effectiveAdsEnabled = effectiveAdSettings.enabled && adsEnabled;
+  const activeAdMeta = getActiveNetworkMeta(effectiveAdSettings);
 
   const allPlatformServices = useMemo(
     () => effectiveServices.filter((s) => s.platform === selectedPlatform && s.active),
@@ -229,29 +250,29 @@ export function CreateOrderView({
                 {coinBalance.toLocaleString('en-IN')} Coins
               </p>
               <p className="text-xs text-slate-300/85 mt-0.5">
-                {!adsEnabled
+                {!effectiveAdsEnabled
                   ? 'Ads paused by admin right now.'
                   : adsRemainingToday <= 0
                     ? 'Daily ad limit reached. Come back tomorrow!'
-                    : `${adsRemainingToday} in-app ads left today · +${coinsPerAd} coins each`}
+                    : `${adsRemainingToday} ads left today · +${coinsPerAd} coins · Network: ${activeAdMeta.label}`}
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onWatchAd}
-            disabled={!adsEnabled || adsRemainingToday <= 0 || adCooldownSeconds > 0}
+            disabled={!effectiveAdsEnabled || adsRemainingToday <= 0 || adCooldownSeconds > 0}
             className="gold-button min-h-[48px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
           >
             <PlayCircle className="w-4 h-4 shrink-0" />
             <span>
               {adCooldownSeconds > 0
                 ? `Wait ${adCooldownSeconds}s...`
-                : !adsEnabled
+                : !effectiveAdsEnabled
                   ? 'Ads Paused'
                   : adsRemainingToday <= 0
                     ? 'Limit Reached'
-                    : `Watch In-App Ad (+${coinsPerAd} Coins)`}
+                    : `Watch Ad (${activeAdMeta.label}) +${coinsPerAd}`}
             </span>
           </button>
         </section>
@@ -315,7 +336,7 @@ export function CreateOrderView({
         </div>
       </section>
 
-      {/* Live Offers Banner (managed permanently in Admin Panel -> Firestore app_settings/main) */}
+      {/* Live Offers Banner (managed permanently in Supabase app_settings & offers) */}
       {activeOffers.length > 0 && (
         <section aria-label="Special offers" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {activeOffers.map((offer) => (

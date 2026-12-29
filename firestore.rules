@@ -55,7 +55,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn()
-        && (hasAdminClaim() || hasAdminRoleDoc() || isVerifiedOwnerEmail() || isOwnerUid());
+        && (isOwnerUid() || hasAdminClaim() || hasAdminRoleDoc() || isVerifiedOwnerEmail());
     }
 
     function isValidBankDetails(bank) {

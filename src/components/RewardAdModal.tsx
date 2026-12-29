@@ -1,6 +1,15 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, Coins, PlayCircle, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Coins,
+  ExternalLink,
+  PlayCircle,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import type { AdSettings } from '../types';
+import { getActiveNetworkMeta, triggerExternalAdLink } from '../lib/adLoader';
 
 interface RewardAdModalProps {
   open: boolean;
@@ -13,18 +22,23 @@ interface RewardAdModalProps {
 
 const AD_PREVIEW_SECONDS = 5;
 
-const SAFE_IN_APP_CREATIVES = [
-  {
-    sponsor: 'Studio Wale Creator Tools',
-    headline: 'Grow Fast with Verified High-Retention Packs',
+const NETWORK_CREATIVES = {
+  adsterra: {
+    sponsor: 'Adsterra Partner Ad',
+    headline: 'Sponsored Partner Spotlight',
+    subtext: 'Viewing active Adsterra placement. Wait for the countdown to claim your coin reward.',
+  },
+  startio: {
+    sponsor: 'Start.io Verified Ad',
+    headline: 'Start.io In-App Reward Placement',
+    subtext: 'Clean in-app ad experience — earn Ad Coins safely inside STUDIO WALE HUB.',
+  },
+  admob: {
+    sponsor: 'AdMob / Partner Unit',
+    headline: 'Verified Rewarded Ad Placement',
     subtext: 'Fast automated delivery on Instagram, YouTube & Facebook services right inside your wallet.',
   },
-  {
-    sponsor: 'Start.io Family-Safe Partner',
-    headline: '100% Clean In-App Ad Experience',
-    subtext: 'No external popups, no browser redirects — earn Ad Coins safely inside STUDIO WALE HUB.',
-  },
-];
+} as const;
 
 export function RewardAdModal({
   open,
@@ -35,12 +49,15 @@ export function RewardAdModal({
   onClose,
 }: RewardAdModalProps) {
   const [secondsLeft, setSecondsLeft] = useState(AD_PREVIEW_SECONDS);
-  const [creativeIndex, setCreativeIndex] = useState(0);
+  const scriptSlotRef = useRef<HTMLDivElement | null>(null);
+
+  const meta = getActiveNetworkMeta(adSettings);
+  const hasJsScript = open && meta.isScript && Boolean(meta.primaryUrl);
+  const hasDirectLink = open && !meta.isScript && Boolean(meta.primaryUrl);
 
   useEffect(() => {
     if (!open) return;
     setSecondsLeft(AD_PREVIEW_SECONDS);
-    setCreativeIndex((prev) => (prev + 1) % SAFE_IN_APP_CREATIVES.length);
   }, [open]);
 
   useEffect(() => {
@@ -57,16 +74,40 @@ export function RewardAdModal({
     return () => window.clearInterval(interval);
   }, [open]);
 
+  useEffect(() => {
+    const slot = scriptSlotRef.current;
+    if (!slot) return;
+    slot.innerHTML = '';
+    if (!hasJsScript || !meta.primaryUrl) return;
+
+    const s = document.createElement('script');
+    s.src = meta.primaryUrl;
+    s.async = true;
+    s.setAttribute('data-cfasync', 'false');
+    s.setAttribute('data-active-network', meta.network);
+    s.referrerPolicy = 'no-referrer-when-downgrade';
+    slot.appendChild(s);
+
+    return () => {
+      slot.innerHTML = '';
+    };
+  }, [hasJsScript, meta.network, meta.primaryUrl]);
+
   if (!open) return null;
 
   const ready = secondsLeft === 0;
   const providerLabel =
-    adSettings.provider === 'admob'
-      ? 'Google AdMob'
-      : adSettings.provider === 'adsterra'
-        ? 'Sponsored In-App'
-        : `Start.io (${adSettings.appId || '211427072'})`;
-  const creative = SAFE_IN_APP_CREATIVES[creativeIndex];
+    meta.network === 'admob'
+      ? meta.rewardedUnitId
+        ? `AdMob · ${meta.rewardedUnitId.slice(0, 26)}`
+        : meta.appId
+          ? `AdMob · ${meta.appId.slice(0, 26)}`
+          : 'AdMob / Partner Network'
+      : meta.network === 'adsterra'
+        ? 'Adsterra Active Network'
+        : `Start.io (${meta.appId || '211427072'})`;
+
+  const creative = NETWORK_CREATIVES[meta.network];
   const progressPercent = Math.min(
     100,
     Math.round(((AD_PREVIEW_SECONDS - secondsLeft) / AD_PREVIEW_SECONDS) * 100),
@@ -93,7 +134,7 @@ export function RewardAdModal({
               <h2 className="font-display text-lg font-bold text-white truncate">{title}</h2>
               <p className="text-xs text-slate-400 flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-                <span className="truncate">{providerLabel} · In-App Safe</span>
+                <span className="truncate">{providerLabel}</span>
               </p>
             </div>
           </div>
@@ -107,8 +148,13 @@ export function RewardAdModal({
           </button>
         </div>
 
-        {/* Clean Family-Safe In-App Ad Showcase */}
-        <div className="rounded-2xl border border-violet-300/20 bg-gradient-to-br from-[#0e1330] via-[#171238] to-[#0a0f26] p-5 space-y-4">
+        {/* Active Network Showcase / Script Container */}
+        <div
+          className="rounded-2xl border border-violet-300/20 bg-gradient-to-br from-[#0e1330] via-[#171238] to-[#0a0f26] p-5 space-y-4"
+          data-active-network={meta.network}
+          data-startio-app-id={meta.network === 'startio' ? meta.appId : undefined}
+          data-admob-rewarded-unit={meta.network === 'admob' ? meta.rewardedUnitId : undefined}
+        >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/35 text-[10px] font-bold uppercase tracking-wider text-amber-200">
               <Sparkles className="w-3 h-3" />
@@ -129,10 +175,28 @@ export function RewardAdModal({
             </p>
           </div>
 
+          {hasJsScript && (
+            <div
+              ref={scriptSlotRef}
+              className="min-h-[60px] w-full overflow-hidden rounded-xl border border-violet-300/15 bg-[#080b1d] p-2"
+            />
+          )}
+
+          {hasDirectLink && (
+            <button
+              type="button"
+              onClick={() => triggerExternalAdLink(meta.primaryUrl)}
+              className="w-full min-h-[42px] px-4 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-bold text-amber-200 inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Open {meta.label} Sponsor Link</span>
+            </button>
+          )}
+
           <div className="space-y-2 pt-1">
             <div className="flex items-center justify-between text-[11px] font-medium">
               <span className={ready ? 'text-emerald-300' : 'text-slate-300'}>
-                {ready ? 'In-App Ad Complete!' : `Reward unlocks in ${secondsLeft}s...`}
+                {ready ? 'Ad Complete!' : `Reward unlocks in ${secondsLeft}s...`}
               </span>
               <span className="font-mono text-amber-300 tabular-nums">{progressPercent}%</span>
             </div>
@@ -160,7 +224,7 @@ export function RewardAdModal({
             disabled
             className="w-full min-h-[48px] rounded-2xl border border-violet-300/20 bg-[#121633] text-sm font-semibold text-slate-400 tabular-nums cursor-not-allowed"
           >
-            Watching In-App Ad... ({secondsLeft}s)
+            Watching {meta.label} Ad... ({secondsLeft}s)
           </button>
         )}
       </div>

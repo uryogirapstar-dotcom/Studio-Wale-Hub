@@ -15,7 +15,7 @@ export function PWAInstallCard({ variant = 'customer' }: { variant?: 'customer' 
   const appUrl =
     typeof window !== 'undefined'
       ? isAdmin
-        ? `${window.location.origin}/sw-admin`
+        ? `${window.location.origin}/admin`
         : window.location.origin
       : '';
 
@@ -157,7 +157,7 @@ export function PWAInstallCard({ variant = 'customer' }: { variant?: 'customer' 
                 {isAdmin ? 'Alag Admin .apk file kaise download karein?' : 'Real .apk file kaise download karein?'}
               </strong>{' '}
               Is web app se direct `.apk` download nahi hota. Upar wala{' '}
-              <strong className="text-amber-200">{isAdmin ? '/sw-admin' : 'live'}</strong> URL copy
+              <strong className="text-amber-200">{isAdmin ? '/admin' : 'live'}</strong> URL copy
               karke <strong className="text-amber-200">PWABuilder.com</strong> par paste karein aur
               {isAdmin ? ' alag Admin' : ''} Android package (`.apk` / `.aab`) download karein.
             </div>

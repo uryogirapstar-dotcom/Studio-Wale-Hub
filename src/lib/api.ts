@@ -1,19 +1,22 @@
 import type {
+  AdSettings,
   AdminOverviewResponse,
   AdminStatusResponse,
+  AppControlSettings,
+  BankDetails,
   BroadcastNotification,
   GuestAccountSummary,
   GuestDashboardResponse,
   GuestInitResponse,
   GuestLoginResponse,
   GuestProfileUpdatePayload,
+  OfferItem,
   OrderRecord,
   OrderStatus,
   PaymentRequestRecord,
   PaymentRules,
   PaymentSettings,
   PlatformCategory,
-  ReferralRecord,
   ReferralSettings,
   ReferralSummaryResponse,
   ServiceItem,
@@ -124,6 +127,10 @@ export async function fetchBootstrap(): Promise<{
   supportSettings: SupportSettings;
   referralSettings: ReferralSettings;
   broadcastNotification?: BroadcastNotification;
+  bankDetails?: Partial<BankDetails>;
+  offers?: OfferItem[];
+  adSettings?: Partial<AdSettings>;
+  appControl?: Partial<AppControlSettings>;
 }> {
   return requestJson('/api/bootstrap');
 }
@@ -314,49 +321,6 @@ export async function changeAdminPassword(
   });
 }
 
-export async function resetAdminPasswordWithGoogle(
-  idToken: string,
-  newPassword: string,
-): Promise<{ token: string; expiresAt: number }> {
-  return requestJson('/api/admin/reset-password', {
-    method: 'POST',
-    body: JSON.stringify({ idToken, newPassword }),
-  });
-}
-
-export async function loginAdminWithGoogle(
-  idToken: string,
-): Promise<{ token: string; expiresAt: number; email: string }> {
-  return requestJson('/api/admin/google-login', {
-    method: 'POST',
-    body: JSON.stringify({ idToken }),
-  });
-}
-
-export async function restoreAdminFromCloud(
-  token: string,
-  payload: {
-    paymentSettings?: {
-      upiId?: string;
-      accountLabel?: string;
-      instructions?: string;
-      qrImageUrl?: string;
-    };
-    supportSettings?: Omit<SupportSettings, 'updatedAt'>;
-    referralSettings?: Omit<ReferralSettings, 'updatedAt'>;
-    orders?: OrderRecord[];
-    payments?: PaymentRequestRecord[];
-    withdrawals?: WithdrawalRequestRecord[];
-    tickets?: SupportTicketRecord[];
-    referrals?: ReferralRecord[];
-  },
-): Promise<{ ok: boolean; restored: number }> {
-  return requestJson('/api/admin/restore-from-cloud', {
-    method: 'POST',
-    headers: adminHeaders(token),
-    body: JSON.stringify(payload),
-  });
-}
 
 export async function fetchAdminOverview(token: string): Promise<AdminOverviewResponse> {
   return requestJson('/api/admin/overview', {
@@ -376,6 +340,31 @@ export async function saveAdminPaymentSettings(
   },
 ): Promise<{ paymentSettings: PaymentSettings }> {
   return requestJson('/api/admin/payment-settings', {
+    method: 'PUT',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function saveAdminAppSettings(
+  token: string,
+  payload: Partial<{
+    upiId: string;
+    accountLabel: string;
+    qrImageUrl: string;
+    instructions: string;
+    bankDetails: BankDetails;
+    offers: OfferItem[];
+    serviceRates: ServiceItem[];
+    adSettings: AdSettings;
+    appControl: AppControlSettings;
+    paymentRules: PaymentRules;
+    supportSettings: Omit<SupportSettings, 'updatedAt'>;
+    referralSettings: Omit<ReferralSettings, 'updatedAt'>;
+    broadcastNotification: BroadcastNotification;
+  }>,
+): Promise<{ ok: boolean; message?: string }> {
+  return requestJson('/api/admin/app-settings', {
     method: 'PUT',
     headers: adminHeaders(token),
     body: JSON.stringify(payload),
@@ -632,4 +621,24 @@ export function formatDateTime(iso: string): string {
     hour: '2-digit',
     minute: '2-digit',
   }).format(date);
+}
+
+export async function fetchSupabaseStatus(token: string | null): Promise<{
+  ok: boolean;
+  connected: boolean;
+  appSettings: any;
+  totalUsers: number;
+  totalOrders: number;
+  totalPayments: number;
+}> {
+  return requestJson('/api/admin/supabase-status', {
+    headers: token ? adminHeaders(token) : undefined,
+  });
+}
+
+export async function triggerSupabaseSync(token: string): Promise<{ ok: boolean; message: string }> {
+  return requestJson('/api/admin/supabase-sync', {
+    method: 'POST',
+    headers: adminHeaders(token),
+  });
 }

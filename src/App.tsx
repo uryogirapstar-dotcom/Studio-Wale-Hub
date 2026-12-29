@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
   Bell,
@@ -61,12 +61,20 @@ import { ProfileView } from './components/ProfileView';
 import { SupportView } from './components/SupportView';
 import { ReferEarnView } from './components/ReferEarnView';
 import { AddMoneyModal } from './components/AddMoneyModal';
-import { AdminPanel } from './components/AdminPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { SplashScreen } from './components/SplashScreen';
 import { RewardAdModal } from './components/RewardAdModal';
 import { AdBanner } from './components/AdBanner';
 import { useAppUpdate } from './hooks/useAppUpdate';
+
+const APP_BUILD_MODE: 'client' | 'admin' | 'all' =
+  typeof __APP_BUILD_MODE__ !== 'undefined' ? __APP_BUILD_MODE__ : 'all';
+const IS_CLIENT_ONLY_BUILD = APP_BUILD_MODE === 'client';
+const IS_ADMIN_ONLY_BUILD = APP_BUILD_MODE === 'admin';
+
+const LazyAdminPanel = IS_CLIENT_ONLY_BUILD
+  ? null
+  : lazy(() => import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel })));
 import {
   clearOfflineGuestSnapshot,
   loadOfflineSnapshot,
@@ -79,9 +87,19 @@ import {
   DEFAULT_BROADCAST_NOTIFICATION,
   DEFAULT_PAYMENT_RULES,
   EMPTY_BANK_DETAILS,
+  fetchAppSettingsOnce,
   sanitizeAdSettings,
+  sanitizeAppControl,
+  sanitizeBankDetails,
+  sanitizeOffers,
+  sanitizeServiceRates,
   subscribeAppSettings,
 } from './lib/appSettings';
+import {
+  getActiveNetworkMeta,
+  syncActiveAdNetworkToDom,
+  triggerExternalAdLink,
+} from './lib/adLoader';
 import {
   DEFAULT_REWARD_STATE,
   appendCoinLedgerEntry,
@@ -120,7 +138,6 @@ const ADMIN_TOKEN_KEY = 'swh_admin_token_v1';
 
 interface SavedNavState {
   activeTab?: AppTab;
-  showAdmin?: boolean;
   showProfile?: boolean;
   showSupport?: boolean;
   showRefer?: boolean;
@@ -147,12 +164,15 @@ function loadSavedAdminToken(): string | null {
 }
 
 export default function App() {
-  const isAdminAppMode =
-    typeof window !== 'undefined' &&
-    (window.location.pathname === '/sw-admin' ||
-      window.location.pathname.startsWith('/sw-admin/') ||
-      window.location.pathname === '/admin' ||
-      window.location.pathname.startsWith('/admin/'));
+  const isAdminAppMode = IS_CLIENT_ONLY_BUILD
+    ? false
+    : IS_ADMIN_ONLY_BUILD
+      ? true
+      : typeof window !== 'undefined' &&
+        (window.location.pathname === '/sw-admin' ||
+          window.location.pathname.startsWith('/sw-admin/') ||
+          window.location.pathname === '/admin' ||
+          window.location.pathname.startsWith('/admin/'));
 
   const initialNav = useRef<SavedNavState | null>(null);
   if (initialNav.current === null) {
@@ -163,7 +183,6 @@ export default function App() {
     const t = initialNav.current?.activeTab;
     return t === 'orders' || t === 'create' || t === 'menu' ? t : 'create';
   });
-  const [showAdmin, setShowAdmin] = useState(() => isAdminAppMode);
   const [showProfile, setShowProfile] = useState(() =>
     isAdminAppMode ? false : Boolean(initialNav.current?.showProfile),
   );
@@ -176,9 +195,12 @@ export default function App() {
   const appUpdate = useAppUpdate();
 
   // Revocable opaque admin session token (password is never stored on device)
-  const [adminToken, setAdminTokenState] = useState<string | null>(() => loadSavedAdminToken());
+  const [adminToken, setAdminTokenState] = useState<string | null>(() =>
+    IS_CLIENT_ONLY_BUILD ? null : loadSavedAdminToken(),
+  );
 
   const setAdminToken = useCallback((nextToken: string | null) => {
+    if (IS_CLIENT_ONLY_BUILD) return;
     setAdminTokenState(nextToken);
     try {
       if (nextToken) {
@@ -196,7 +218,6 @@ export default function App() {
     try {
       const payload: SavedNavState = {
         activeTab,
-        showAdmin: false,
         showProfile,
         showSupport,
         showRefer,
@@ -324,25 +345,66 @@ export default function App() {
   }, []);
 
   const syncPublicData = useCallback(async () => {
-    const bootstrap = await fetchBootstrap();
-    if (!hasCloudServicesRef.current) {
-      setServices(bootstrap.services);
+    const [bootstrap, cloud] = await Promise.all([
+      fetchBootstrap(),
+      fetchAppSettingsOnce().catch(() => null),
+    ]);
+
+    const resolvedServices =
+      cloud && cloud.serviceRates.length > 0 ? cloud.serviceRates : sanitizeServiceRates(bootstrap.services);
+    const resolvedPayment: PaymentSettings = cloud
+      ? {
+          qrImageAvailable: Boolean(cloud.qrImageUrl),
+          qrImageUrl: cloud.qrImageUrl || null,
+          upiId: cloud.upiId,
+          accountLabel: cloud.accountLabel || 'STUDIO WALE HUB',
+          instructions: cloud.instructions,
+          updatedAt: typeof cloud.updatedAt === 'string' ? cloud.updatedAt : new Date().toISOString(),
+        }
+      : bootstrap.paymentSettings;
+    const resolvedBank = cloud
+      ? cloud.bankDetails
+      : sanitizeBankDetails(bootstrap.bankDetails);
+    const resolvedOffers = cloud
+      ? cloud.offers
+      : sanitizeOffers(bootstrap.offers ?? []);
+    const resolvedAds = cloud?.adSettings
+      ? cloud.adSettings
+      : sanitizeAdSettings(bootstrap.adSettings);
+    const resolvedRules = cloud?.paymentRules ?? bootstrap.paymentRules ?? DEFAULT_PAYMENT_RULES;
+    const resolvedControl = cloud?.appControl
+      ? cloud.appControl
+      : sanitizeAppControl(bootstrap.appControl);
+    const resolvedBroadcast =
+      cloud?.broadcastNotification ?? bootstrap.broadcastNotification ?? DEFAULT_BROADCAST_NOTIFICATION;
+
+    if (cloud) {
+      hasCloudPaymentRef.current = true;
+      if (cloud.serviceRates.length > 0) hasCloudServicesRef.current = true;
     }
-    if (!hasCloudPaymentRef.current) {
-      setPaymentSettings(bootstrap.paymentSettings);
-      if (bootstrap.paymentRules) setPaymentRules(bootstrap.paymentRules);
-      if (bootstrap.broadcastNotification) setBroadcastNotification(bootstrap.broadcastNotification);
-    }
+
+    setServices(resolvedServices);
+    setPaymentSettings(resolvedPayment);
+    setBankDetails(resolvedBank);
+    setOffers(resolvedOffers);
+    setAdSettings(resolvedAds);
+    setPaymentRules(resolvedRules);
+    setAppControl(resolvedControl);
+    setBroadcastNotification(resolvedBroadcast);
     setSupportSettings(bootstrap.supportSettings);
     setReferralSettings(bootstrap.referralSettings);
+
     saveOfflineSnapshot({
-      ...(hasCloudServicesRef.current ? {} : { services: bootstrap.services }),
-      ...(hasCloudPaymentRef.current ? {} : { paymentSettings: bootstrap.paymentSettings }),
+      services: resolvedServices,
+      paymentSettings: resolvedPayment,
+      bankDetails: resolvedBank,
+      offers: resolvedOffers,
+      adSettings: resolvedAds,
+      paymentRules: resolvedRules,
+      appControl: resolvedControl,
+      broadcastNotification: resolvedBroadcast,
       supportSettings: bootstrap.supportSettings,
       referralSettings: bootstrap.referralSettings,
-      ...(bootstrap.broadcastNotification && !hasCloudPaymentRef.current
-        ? { broadcastNotification: bootstrap.broadcastNotification }
-        : {}),
     });
   }, []);
 
@@ -350,10 +412,11 @@ export default function App() {
     setBooting(true);
     setBootError(null);
 
-    // Hydrate immediately from last offline snapshot so features stay visible without internet
     const cached = loadOfflineSnapshot();
     const stored = loadStoredGuest();
-    if (cached) {
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+
+    if (isOffline && cached) {
       if (Array.isArray(cached.services)) setServices(cached.services);
       if (cached.paymentSettings) setPaymentSettings(cached.paymentSettings);
       if (cached.bankDetails) setBankDetails(cached.bankDetails);
@@ -373,34 +436,16 @@ export default function App() {
       if (Array.isArray(cached.tickets)) setTickets(cached.tickets);
       if (cached.referralSummary !== undefined) setReferralSummary(cached.referralSummary);
       if (stored) setCreds(stored);
-      // Show the app immediately if user is offline with cached data
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setBooting(false);
-        return;
-      }
+      setBooting(false);
+      return;
     }
 
     try {
-      const bootstrap = await fetchBootstrap();
-      if (!hasCloudServicesRef.current) {
-        setServices(bootstrap.services);
+      await syncPublicData();
+
+      if (isAdminAppMode) {
+        return;
       }
-      if (!hasCloudPaymentRef.current) {
-        setPaymentSettings(bootstrap.paymentSettings);
-        if (bootstrap.paymentRules) setPaymentRules(bootstrap.paymentRules);
-        if (bootstrap.broadcastNotification) setBroadcastNotification(bootstrap.broadcastNotification);
-      }
-      setSupportSettings(bootstrap.supportSettings);
-      setReferralSettings(bootstrap.referralSettings);
-      saveOfflineSnapshot({
-        ...(hasCloudServicesRef.current ? {} : { services: bootstrap.services }),
-        ...(hasCloudPaymentRef.current ? {} : { paymentSettings: bootstrap.paymentSettings }),
-        supportSettings: bootstrap.supportSettings,
-        referralSettings: bootstrap.referralSettings,
-        ...(bootstrap.broadcastNotification && !hasCloudPaymentRef.current
-          ? { broadcastNotification: bootstrap.broadcastNotification }
-          : {}),
-      });
 
       const initResult = await initGuestSession(stored);
 
@@ -419,7 +464,27 @@ export default function App() {
       setCreds(activeCreds);
       await syncGuestDashboard(activeCreds);
     } catch (err) {
-      // Never block browsing offline — allow viewing all cached screens & UI freely
+      if (cached) {
+        if (Array.isArray(cached.services)) setServices(cached.services);
+        if (cached.paymentSettings) setPaymentSettings(cached.paymentSettings);
+        if (cached.bankDetails) setBankDetails(cached.bankDetails);
+        if (Array.isArray(cached.offers)) setOffers(cached.offers);
+        if (cached.adSettings) setAdSettings(sanitizeAdSettings(cached.adSettings));
+        if (cached.paymentRules) setPaymentRules(cached.paymentRules);
+        if (cached.appControl) setAppControl(cached.appControl);
+        if (cached.broadcastNotification) setBroadcastNotification(cached.broadcastNotification);
+        if (cached.supportSettings) setSupportSettings(cached.supportSettings);
+        if (cached.referralSettings !== undefined) setReferralSettings(cached.referralSettings);
+        if (cached.guestSummary) setGuestSummary(cached.guestSummary);
+        if (typeof cached.walletBalance === 'number') setWalletBalance(cached.walletBalance);
+        if (Array.isArray(cached.orders)) setOrders(cached.orders);
+        if (Array.isArray(cached.payments)) setPayments(cached.payments);
+        if (Array.isArray(cached.withdrawals)) setWithdrawals(cached.withdrawals);
+        if (Array.isArray(cached.transactions)) setTransactions(cached.transactions);
+        if (Array.isArray(cached.tickets)) setTickets(cached.tickets);
+        if (cached.referralSummary !== undefined) setReferralSummary(cached.referralSummary);
+        if (stored) setCreds(stored);
+      }
       if (cached || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         setBootError(null);
       } else {
@@ -428,7 +493,7 @@ export default function App() {
     } finally {
       setBooting(false);
     }
-  }, [syncGuestDashboard]);
+  }, [isAdminAppMode, syncGuestDashboard, syncPublicData]);
 
   useEffect(() => {
     initializeApp();
@@ -454,7 +519,12 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [rewardState]);
 
-  // Live Firestore sync from app_settings/main (permanent source of truth)
+  // Dynamically load ONLY the selected active_ad_network script/meta tags in the document
+  useEffect(() => {
+    syncActiveAdNetworkToDom(adSettings);
+  }, [adSettings]);
+
+  // Live Supabase sync from app_settings & offers (permanent source of truth)
   useEffect(() => {
     const unsubscribe = subscribeAppSettings((cloud) => {
       if (!cloud) return;
@@ -612,7 +682,6 @@ export default function App() {
   }
 
   function resetOverlays() {
-    setShowAdmin(false);
     setShowProfile(false);
     setShowSupport(false);
     setShowRefer(false);
@@ -681,11 +750,19 @@ export default function App() {
     if (!adSettings.enabled) return;
     if (getAdsWatchedToday(rewardState, now) >= dailyAdLimit) return;
     if (getAdCooldownSecondsLeft(rewardState, now) > 0) return;
+    const meta = getActiveNetworkMeta(adSettings);
+    if (meta.primaryUrl && !meta.isScript) {
+      triggerExternalAdLink(meta.primaryUrl);
+    }
     setAdModalMode('regular');
   }
 
   function handleOpenMilestoneAd() {
     if (!adSettings.enabled || !milestone.readyToClaim) return;
+    const meta = getActiveNetworkMeta(adSettings);
+    if (meta.primaryUrl && !meta.isScript) {
+      triggerExternalAdLink(meta.primaryUrl);
+    }
     setAdModalMode('milestone');
   }
 
@@ -734,8 +811,8 @@ export default function App() {
     setAdModalMode('none');
   }
 
-  // Dedicated full-screen standalone Admin App (/sw-admin or /admin)
-  if (isAdminAppMode) {
+  // Dedicated full-screen standalone Admin App (/admin or standalone VITE_APP_MODE=admin build)
+  if (isAdminAppMode && LazyAdminPanel) {
     return (
       <div className="min-h-dvh w-full max-w-full overflow-x-clip overscroll-none flex flex-col bg-[#070a1b] text-slate-100">
         <header className="sticky top-0 z-30 border-b border-purple-400/20 bg-[#070a1b]/95 backdrop-blur-xl pt-[env(safe-area-inset-top)]">
@@ -752,16 +829,18 @@ export default function App() {
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  window.location.href = '/';
-                }}
-                className="min-h-[36px] px-3 rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>Client App</span>
-              </button>
+              {!IS_ADMIN_ONLY_BUILD && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.location.href = '/';
+                  }}
+                  className="min-h-[36px] px-3 rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Client App</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={appUpdate.needRefresh ? appUpdate.applyUpdate : appUpdate.checkForUpdate}
@@ -787,20 +866,29 @@ export default function App() {
         <OfflineIndicator />
 
         <main className="flex-1 w-full max-w-6xl mx-auto px-3 sm:px-6 pt-4 pb-24">
-          <AdminPanel
-            token={adminToken}
-            onTokenChange={setAdminToken}
-            onBack={() => {
-              window.location.href = '/';
-            }}
-            onPublicDataChanged={handleRefresh}
-            standalone
-            updateAvailable={appUpdate.needRefresh}
-            checkingUpdate={appUpdate.checking}
-            updateMessage={appUpdate.statusMessage}
-            onCheckUpdate={appUpdate.checkForUpdate}
-            onApplyUpdate={appUpdate.applyUpdate}
-          />
+          <Suspense
+            fallback={
+              <div className="glossy-card rounded-3xl p-8 text-center text-sm text-slate-300">
+                Loading SW Admin...
+              </div>
+            }
+          >
+            <LazyAdminPanel
+              token={adminToken}
+              onTokenChange={setAdminToken}
+              onBack={() => {
+                window.location.href = '/';
+              }}
+              onPublicDataChanged={handleRefresh}
+              standalone
+              hideClientSwitch={IS_ADMIN_ONLY_BUILD}
+              updateAvailable={appUpdate.needRefresh}
+              checkingUpdate={appUpdate.checking}
+              updateMessage={appUpdate.statusMessage}
+              onCheckUpdate={appUpdate.checkForUpdate}
+              onApplyUpdate={appUpdate.applyUpdate}
+            />
+          </Suspense>
         </main>
       </div>
     );
@@ -958,7 +1046,6 @@ export default function App() {
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-4 pb-28">
         {!booting &&
           !bootError &&
-          !showAdmin &&
           broadcastNotification.active &&
           broadcastNotification.title &&
           broadcastNotification.message &&
@@ -1005,7 +1092,7 @@ export default function App() {
             </div>
           )}
 
-        {!booting && !bootError && !showAdmin && (
+        {!booting && !bootError && (
           <AdBanner
             adSettings={adSettings}
             coinsPerAd={coinsPerAd}
@@ -1035,13 +1122,6 @@ export default function App() {
               Retry
             </button>
           </div>
-        ) : showAdmin ? (
-          <AdminPanel
-            token={adminToken}
-            onTokenChange={setAdminToken}
-            onBack={() => setShowAdmin(false)}
-            onPublicDataChanged={handleRefresh}
-          />
         ) : showProfile && guestSummary ? (
           <ProfileView
             guest={guestSummary}
@@ -1068,6 +1148,12 @@ export default function App() {
             onRefresh={handleRefresh}
             refreshing={refreshing}
             onApplyCode={handleApplyReferral}
+            adSettings={adSettings}
+            adsEnabled={adSettings.enabled}
+            coinsPerAd={coinsPerAd}
+            adsRemainingToday={adsRemainingToday}
+            adCooldownSeconds={adCooldownSeconds}
+            onWatchAd={handleOpenRegularAd}
           />
         ) : activeTab === 'orders' ? (
           <OrdersView
@@ -1127,6 +1213,7 @@ export default function App() {
           <CreateOrderView
             services={services}
             offers={offers}
+            adSettings={adSettings}
             walletBalance={walletBalance}
             guestId={creds?.guestId || ''}
             displayName={guestSummary?.displayName}
@@ -1159,7 +1246,7 @@ export default function App() {
               setActiveTab('orders');
             }}
             className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
-              !showAdmin && !showProfile && !showSupport && !showRefer && activeTab === 'orders'
+              !showProfile && !showSupport && !showRefer && activeTab === 'orders'
                 ? 'text-amber-300'
                 : 'text-slate-400 hover:text-slate-200'
             }`}
@@ -1177,7 +1264,7 @@ export default function App() {
               setActiveTab('create');
             }}
             className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
-              !showAdmin && !showProfile && !showSupport && !showRefer && activeTab === 'create'
+              !showProfile && !showSupport && !showRefer && activeTab === 'create'
                 ? 'text-amber-300'
                 : 'text-slate-400 hover:text-slate-200'
             }`}
@@ -1193,8 +1280,7 @@ export default function App() {
               setActiveTab('menu');
             }}
             className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
-              (!showAdmin && !showProfile && !showSupport && !showRefer && activeTab === 'menu') ||
-              showAdmin ||
+              (!showProfile && !showSupport && !showRefer && activeTab === 'menu') ||
               showProfile ||
               showSupport ||
               showRefer

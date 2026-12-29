@@ -1,11 +1,3 @@
-import {
-  doc,
-  getDoc,
-  onSnapshot,
-  serverTimestamp,
-  setDoc,
-  type Unsubscribe,
-} from 'firebase/firestore';
 import type {
   AdProvider,
   AdSettings,
@@ -21,19 +13,14 @@ import type {
   ServiceItem,
   ServiceQuality,
 } from '../types';
-import {
-  OperationType,
-  auth,
-  db,
-  ensureFreshOwnerToken,
-  handleFirestoreError,
-  isPermissionDeniedError,
-} from './firebase';
+import { supabase } from './supabase';
+
+export type Unsubscribe = () => void;
 
 export const APP_VERSION_CODE = 4;
 export const APP_SETTINGS_COLLECTION = 'app_settings';
 export const APP_SETTINGS_DOC_ID = 'main';
-export const APP_SETTINGS_PATH = `${APP_SETTINGS_COLLECTION}/${APP_SETTINGS_DOC_ID}`;
+export const OFFERS_TABLE = 'offers';
 
 export const EMPTY_BANK_DETAILS: BankDetails = {
   accountHolderName: '',
@@ -45,11 +32,16 @@ export const EMPTY_BANK_DETAILS: BankDetails = {
 
 export const DEFAULT_AD_SETTINGS: AdSettings = {
   enabled: true,
+  activeAdNetwork: 'startio',
   provider: 'startio',
   appId: '211427072',
-  bannerUnitId: 'swh_banner_main',
-  interstitialUnitId: 'swh_interstitial_main',
-  rewardedUnitId: 'swh_rewarded_main',
+  startioAppId: '211427072',
+  startioScriptUrl: '',
+  admobAppId: '',
+  admobCustomLink: '',
+  bannerUnitId: '',
+  interstitialUnitId: '',
+  rewardedUnitId: '',
   adsterraScriptUrl: '',
 };
 
@@ -83,10 +75,8 @@ export const DEFAULT_BROADCAST_NOTIFICATION: BroadcastNotification = {
 
 const VALID_PLATFORMS: PlatformCategory[] = ['instagram', 'facebook', 'youtube'];
 const VALID_QUALITIES: ServiceQuality[] = ['normal', 'best', 'premium'];
-const VALID_AD_PROVIDERS: AdProvider[] = ['admob', 'startio', 'adsterra'];
+const VALID_AD_PROVIDERS: AdProvider[] = ['adsterra', 'startio', 'admob'];
 const VALID_BROADCAST_LEVELS: BroadcastNotification['level'][] = ['info', 'promo', 'alert'];
-const UPI_REGEX = /^(|[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64})$/;
-const QR_URL_REGEX = /^(|https:\/\/[^\s]+|\/api\/[a-zA-Z0-9/_\-.?=&%+:]+)$/;
 const HTTPS_URL_REGEX = /^(|https:\/\/[^\s]+)$/;
 const ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const ACCOUNT_NUM_REGEX = /^[0-9A-Za-z\- ]*$/;
@@ -96,37 +86,64 @@ function clampStr(raw: unknown, maxLen: number): string {
   return typeof raw === 'string' ? raw.trim().slice(0, maxLen) : '';
 }
 
-function safeHttpsOrEmpty(raw: unknown, maxLen = 500): string {
+function safeHttpsOrEmpty(raw: unknown, maxLen = 600): string {
   const s = clampStr(raw, maxLen);
   return HTTPS_URL_REGEX.test(s) ? s : '';
 }
 
-export function isBlockedExternalAdUrl(raw?: string): boolean {
-  if (typeof raw !== 'string') return false;
-  const lower = raw.trim().toLowerCase();
-  if (!lower) return false;
-  return lower.includes('full-measure.org') || !lower.endsWith('.js');
-}
-
-export function sanitizeAdSettings(raw: Partial<AdSettings> | undefined | null): AdSettings {
-  const rawUrl = safeHttpsOrEmpty(raw?.adsterraScriptUrl, 500);
-  const blockedUrl = isBlockedExternalAdUrl(rawUrl);
-  const cleanUrl = blockedUrl ? '' : rawUrl;
-  let provider = VALID_AD_PROVIDERS.includes(raw?.provider as AdProvider)
-    ? (raw?.provider as AdProvider)
+export function sanitizeAdSettings(
+  raw: Partial<AdSettings> | undefined | null,
+  flatColumns?: {
+    active_ad_network?: unknown;
+    adsterra_url?: unknown;
+    startio_app_id?: unknown;
+    admob_unit_id?: unknown;
+  },
+): AdSettings {
+  const preferredNetwork =
+    flatColumns?.active_ad_network ?? raw?.activeAdNetwork ?? raw?.provider;
+  const activeAdNetwork: AdProvider = VALID_AD_PROVIDERS.includes(preferredNetwork as AdProvider)
+    ? (preferredNetwork as AdProvider)
     : 'startio';
-  // Prevent serving legacy external direct-link adult redirects inside Client APK
-  if (provider === 'adsterra' && !cleanUrl) {
-    provider = 'startio';
-  }
+
+  const startioAppId =
+    clampStr(flatColumns?.startio_app_id, 160) ||
+    clampStr(raw?.startioAppId, 160) ||
+    (activeAdNetwork === 'startio' ? clampStr(raw?.appId, 160) : '');
+
+  const admobAppId =
+    clampStr(raw?.admobAppId, 160) ||
+    (activeAdNetwork === 'admob' ? clampStr(raw?.appId, 160) : '');
+
+  const adsterraScriptUrl =
+    safeHttpsOrEmpty(flatColumns?.adsterra_url, 600) ||
+    safeHttpsOrEmpty(raw?.adsterraScriptUrl, 600);
+
+  const admobFlatUnit = clampStr(flatColumns?.admob_unit_id, 160);
+  const bannerUnitId = clampStr(raw?.bannerUnitId, 160);
+  const interstitialUnitId = clampStr(raw?.interstitialUnitId, 160);
+  const rewardedUnitId = clampStr(raw?.rewardedUnitId, 160) || admobFlatUnit;
+
+  const activePrimaryAppId =
+    activeAdNetwork === 'startio'
+      ? startioAppId
+      : activeAdNetwork === 'admob'
+        ? admobAppId || rewardedUnitId || bannerUnitId
+        : adsterraScriptUrl;
+
   return {
     enabled: raw?.enabled !== false,
-    provider,
-    appId: clampStr(raw?.appId, 160) || '211427072',
-    bannerUnitId: clampStr(raw?.bannerUnitId, 160),
-    interstitialUnitId: clampStr(raw?.interstitialUnitId, 160),
-    rewardedUnitId: clampStr(raw?.rewardedUnitId, 160),
-    adsterraScriptUrl: cleanUrl,
+    activeAdNetwork,
+    provider: activeAdNetwork,
+    appId: activePrimaryAppId || clampStr(raw?.appId, 160),
+    startioAppId,
+    startioScriptUrl: safeHttpsOrEmpty(raw?.startioScriptUrl, 600),
+    admobAppId,
+    admobCustomLink: safeHttpsOrEmpty(raw?.admobCustomLink, 600),
+    bannerUnitId,
+    interstitialUnitId,
+    rewardedUnitId,
+    adsterraScriptUrl,
   };
 }
 
@@ -291,6 +308,7 @@ export function sanitizeServiceRates(raw: unknown): ServiceItem[] {
 }
 
 export function normalizeAppSettingsSnapshot(data: Record<string, unknown>): AppSettingsDoc {
+  const adSettings = sanitizeAdSettings(data.adSettings as Partial<AdSettings>);
   return {
     upiId: clampStr(data.upiId, 120),
     accountLabel: clampStr(data.accountLabel, 80) || 'STUDIO WALE HUB',
@@ -299,7 +317,8 @@ export function normalizeAppSettingsSnapshot(data: Record<string, unknown>): App
     bankDetails: sanitizeBankDetails(data.bankDetails as Partial<BankDetails>),
     offers: sanitizeOffers(data.offers),
     serviceRates: sanitizeServiceRates(data.serviceRates),
-    adSettings: sanitizeAdSettings(data.adSettings as Partial<AdSettings>),
+    adSettings,
+    activeAdNetwork: adSettings.activeAdNetwork,
     paymentRules: sanitizePaymentRules(data.paymentRules as Partial<PaymentRules>),
     appControl: sanitizeAppControl(data.appControl as Partial<AppControlSettings>),
     supportSettings: data.supportSettings
@@ -327,51 +346,133 @@ type SettingsListener = {
 };
 
 let sharedUnsubscribe: Unsubscribe | null = null;
-let sharedListeners = new Set<SettingsListener>();
+const sharedListeners = new Set<SettingsListener>();
 let hasSharedSnapshot = false;
 let lastSharedSnapshot: AppSettingsDoc | null = null;
 
-function isTransientNetworkError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const code = (error as { code?: string }).code;
-  const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-  return (
-    code === 'unavailable' ||
-    code === 'deadline-exceeded' ||
-    message.includes('client is offline') ||
-    message.includes('could not reach cloud firestore')
-  );
+function mapSupabaseRowToAppSettings(
+  row: Record<string, any>,
+  dedicatedOffers?: OfferItem[],
+): AppSettingsDoc {
+  const rawAds = (row.ad_settings ?? row.adSettings ?? {}) as Partial<AdSettings>;
+  const adSettings = sanitizeAdSettings(rawAds, {
+    active_ad_network: row.active_ad_network,
+    adsterra_url: row.adsterra_url,
+    startio_app_id: row.startio_app_id,
+    admob_unit_id: row.admob_unit_id,
+  });
+
+  const resolvedOffers =
+    dedicatedOffers && dedicatedOffers.length > 0
+      ? dedicatedOffers
+      : Array.isArray(row.offers)
+        ? row.offers
+        : [];
+
+  return {
+    upiId: clampStr(row.upi_id ?? row.upiId ?? '', 120),
+    accountLabel: clampStr(row.account_label ?? row.accountLabel ?? '', 80) || 'STUDIO WALE HUB',
+    qrImageUrl: clampStr(row.qr_image_url ?? row.qrImageUrl ?? '', 2000),
+    instructions: clampStr(row.instructions ?? '', 500),
+    bankDetails: sanitizeBankDetails((row.bank_details ?? row.bankDetails ?? {}) as Partial<BankDetails>),
+    offers: sanitizeOffers(resolvedOffers),
+    serviceRates: sanitizeServiceRates(
+      Array.isArray(row.service_rates)
+        ? row.service_rates
+        : Array.isArray(row.serviceRates)
+          ? row.serviceRates
+          : [],
+    ),
+    adSettings,
+    activeAdNetwork: adSettings.activeAdNetwork,
+    paymentRules: sanitizePaymentRules((row.payment_rules ?? row.paymentRules ?? {}) as Partial<PaymentRules>),
+    appControl: sanitizeAppControl((row.app_control ?? row.appControl ?? {}) as Partial<AppControlSettings>),
+    supportSettings:
+      row.support_settings ?? row.supportSettings
+        ? sanitizeCloudSupportSettings((row.support_settings ?? row.supportSettings) as Partial<CloudSupportSettings>)
+        : undefined,
+    referralSettings:
+      row.referral_settings ?? row.referralSettings
+        ? sanitizeCloudReferralSettings((row.referral_settings ?? row.referralSettings) as Partial<CloudReferralSettings>)
+        : undefined,
+    broadcastNotification:
+      row.broadcast_notification ?? row.broadcastNotification
+        ? sanitizeBroadcastNotification(
+            (row.broadcast_notification ?? row.broadcastNotification) as Partial<BroadcastNotification>,
+          )
+        : undefined,
+    updatedAt: row.updated_at ?? row.updatedAt,
+    updatedBy: typeof (row.updated_by ?? row.updatedBy) === 'string' ? (row.updated_by ?? row.updatedBy) : undefined,
+  };
+}
+
+function broadcastSnapshot(snapshot: AppSettingsDoc | null): void {
+  hasSharedSnapshot = true;
+  lastSharedSnapshot = snapshot;
+  for (const listener of sharedListeners) {
+    listener.onData(lastSharedSnapshot);
+  }
 }
 
 function startSharedListener(): void {
   if (sharedUnsubscribe) return;
-  const ref = doc(db, APP_SETTINGS_COLLECTION, APP_SETTINGS_DOC_ID);
-  sharedUnsubscribe = onSnapshot(
-    ref,
-    (snap) => {
-      hasSharedSnapshot = true;
-      lastSharedSnapshot = snap.exists()
-        ? normalizeAppSettingsSnapshot(snap.data() as Record<string, unknown>)
-        : null;
-      for (const listener of sharedListeners) {
-        listener.onData(lastSharedSnapshot);
-      }
-    },
-    (error) => {
-      if (!isTransientNetworkError(error)) {
-        console.error('Firestore listener error:', error);
-        try {
-          handleFirestoreError(error, OperationType.GET, APP_SETTINGS_PATH);
-        } catch {
-          // Structured error already logged; keep UI alive with fallback cache
+
+  const refreshFromSource = () => {
+    void fetchAppSettingsOnce()
+      .then((snap) => {
+        if (snap) {
+          broadcastSnapshot(snap);
         }
-      }
-      const errObj = error instanceof Error ? error : new Error(String(error));
-      for (const listener of sharedListeners) {
-        if (listener.onError) listener.onError(errObj);
-      }
-    },
-  );
+      })
+      .catch((err) => {
+        const errObj = err instanceof Error ? err : new Error(String(err));
+        for (const listener of sharedListeners) {
+          if (listener.onError) listener.onError(errObj);
+        }
+      });
+  };
+
+  refreshFromSource();
+
+  // Live Supabase Realtime subscription on both app_settings and offers tables
+  const channel = supabase
+    .channel('app_settings_and_offers_realtime')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: APP_SETTINGS_COLLECTION, filter: `id=eq.${APP_SETTINGS_DOC_ID}` },
+      (payload) => {
+        const nextRow = (payload.new || null) as Record<string, any> | null;
+        if (nextRow && typeof nextRow === 'object') {
+          const mapped = mapSupabaseRowToAppSettings(nextRow);
+          broadcastSnapshot(mapped);
+        }
+      },
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: OFFERS_TABLE },
+      () => {
+        refreshFromSource();
+      },
+    )
+    .subscribe();
+
+  const pollId =
+    typeof window !== 'undefined' ? window.setInterval(refreshFromSource, 15000) : null;
+  const onFocus = () => refreshFromSource();
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', onFocus);
+  }
+
+  sharedUnsubscribe = () => {
+    if (pollId !== null && typeof window !== 'undefined') {
+      window.clearInterval(pollId);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', onFocus);
+    }
+    void supabase.removeChannel(channel);
+  };
 }
 
 export function subscribeAppSettings(
@@ -395,135 +496,60 @@ export function subscribeAppSettings(
   };
 }
 
-export async function fetchAppSettingsOnce(): Promise<AppSettingsDoc | null> {
+async function fetchAppSettingsViaServerProxy(): Promise<AppSettingsDoc | null> {
   try {
-    const ref = doc(db, APP_SETTINGS_COLLECTION, APP_SETTINGS_DOC_ID);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    return normalizeAppSettingsSnapshot(snap.data() as Record<string, unknown>);
-  } catch (error) {
-    if (isTransientNetworkError(error)) {
-      return lastSharedSnapshot;
-    }
-    handleFirestoreError(error, OperationType.GET, APP_SETTINGS_PATH);
+    const res = await fetch('/api/app-settings', { cache: 'no-store' });
+    if (!res.ok) return null;
+    const json = (await res.json()) as Record<string, unknown>;
+    if (!json || typeof json !== 'object') return null;
+    const normalized = normalizeAppSettingsSnapshot(json);
+    hasSharedSnapshot = true;
+    lastSharedSnapshot = normalized;
+    return normalized;
+  } catch {
+    return null;
   }
 }
 
-export async function saveAppSettingsToFirestore(
-  input: Omit<AppSettingsDoc, 'updatedAt' | 'updatedBy'>,
-): Promise<AppSettingsDoc> {
-  const upiId = clampStr(input.upiId, 120);
-  if (!UPI_REGEX.test(upiId)) {
-    throw new Error('Invalid UPI ID format. Use a valid handle like name@ybl or leave blank.');
-  }
-
-  const accountLabel = clampStr(input.accountLabel, 80) || 'STUDIO WALE HUB';
-  const qrImageUrl = clampStr(input.qrImageUrl, 2000);
-  if (!QR_URL_REGEX.test(qrImageUrl)) {
-    throw new Error('QR Code URL must start with https:// (base64 data URLs are not stored in Firestore).');
-  }
-
-  const adSettings = sanitizeAdSettings(input.adSettings);
-  const paymentRules = sanitizePaymentRules(input.paymentRules);
-  const appControl = sanitizeAppControl(input.appControl);
-  const supportSettings = input.supportSettings
-    ? sanitizeCloudSupportSettings(input.supportSettings)
-    : undefined;
-  const referralSettings = input.referralSettings
-    ? sanitizeCloudReferralSettings(input.referralSettings)
-    : undefined;
-  const broadcastNotification = input.broadcastNotification
-    ? sanitizeBroadcastNotification(input.broadcastNotification)
-    : undefined;
-
-  // Reject unsafe non-HTTPS URLs explicitly before writing to Firestore
-  for (const [label, val] of [
-    ['Adsterra Script URL', input.adSettings?.adsterraScriptUrl],
-    ['Update URL', input.appControl?.updateUrl],
-    ['Privacy Policy URL', input.appControl?.privacyPolicyUrl],
-    ['Support Link', input.appControl?.supportLink],
-  ] as const) {
-    const trimmed = clampStr(val, 500);
-    if (trimmed && !HTTPS_URL_REGEX.test(trimmed)) {
-      throw new Error(`${label} must start with https://`);
-    }
-  }
-
+export async function fetchAppSettingsOnce(): Promise<AppSettingsDoc | null> {
   try {
-    const user = await ensureFreshOwnerToken(false);
-    const payload: Record<string, unknown> = {
-      upiId,
-      accountLabel,
-      qrImageUrl,
-      instructions: clampStr(input.instructions, 500),
-      bankDetails: sanitizeBankDetails(input.bankDetails),
-      offers: sanitizeOffers(input.offers),
-      serviceRates: sanitizeServiceRates(input.serviceRates),
-      adSettings,
-      paymentRules,
-      appControl,
-      supportSettings: supportSettings || {
-        whatsappNumber: '',
-        telegramHandle: '',
-        email: '',
-        hoursText: '',
-        welcomeMessage: '',
-      },
-      referralSettings: referralSettings || {
-        enabled: true,
-        commissionPercent: 5,
-        minDepositForBonus: 50,
-      },
-      ...(broadcastNotification ? { broadcastNotification } : {}),
-      updatedAt: serverTimestamp(),
-      updatedBy: user.uid,
-    };
+    const [{ data, error }, { data: offerRows, error: offerErr }] = await Promise.all([
+      supabase
+        .from(APP_SETTINGS_COLLECTION)
+        .select('*')
+        .eq('id', APP_SETTINGS_DOC_ID)
+        .maybeSingle(),
+      supabase
+        .from(OFFERS_TABLE)
+        .select('*')
+        .order('created_at', { ascending: true }),
+    ]);
 
-    const ref = doc(db, APP_SETTINGS_COLLECTION, APP_SETTINGS_DOC_ID);
-    try {
-      await setDoc(ref, payload, { merge: false });
-    } catch (firstError) {
-      if (!isPermissionDeniedError(firstError)) {
-        throw firstError;
-      }
-      // Retry once after force-refreshing the owner ID token (handles stale JWTs in APK/WebView)
-      const refreshedUser = await ensureFreshOwnerToken(true);
-      payload.updatedBy = refreshedUser.uid;
-      try {
-        await setDoc(ref, payload, { merge: false });
-      } catch (secondError) {
-        if (isPermissionDeniedError(secondError)) {
-          const tokenResult = await refreshedUser.getIdTokenResult(false).catch(() => null);
-          const tokenEmail = typeof tokenResult?.claims?.email === 'string' ? tokenResult.claims.email : 'missing';
-          const tokenVerified = tokenResult?.claims?.email_verified === true;
-          console.error('app_settings/main permission denied after token refresh:', {
-            uid: refreshedUser.uid,
-            tokenEmail,
-            tokenVerified,
-            keys: Object.keys(payload),
-          });
-        }
-        throw secondError;
-      }
+    if (!error && data) {
+      const dedicatedOffers =
+        !offerErr && Array.isArray(offerRows)
+          ? sanitizeOffers(
+              offerRows.map((o: any) => ({
+                id: o.id,
+                title: o.title,
+                description: o.description,
+                badge: o.badge,
+                active: o.active,
+              })),
+            )
+          : undefined;
+
+      const normalized = mapSupabaseRowToAppSettings(data as Record<string, any>, dedicatedOffers);
+      hasSharedSnapshot = true;
+      lastSharedSnapshot = normalized;
+      return normalized;
     }
-    return {
-      upiId: payload.upiId as string,
-      accountLabel: payload.accountLabel as string,
-      qrImageUrl: payload.qrImageUrl as string,
-      instructions: payload.instructions as string,
-      bankDetails: payload.bankDetails as BankDetails,
-      offers: payload.offers as OfferItem[],
-      serviceRates: payload.serviceRates as ServiceItem[],
-      adSettings,
-      paymentRules,
-      appControl,
-      ...(supportSettings ? { supportSettings } : {}),
-      ...(referralSettings ? { referralSettings } : {}),
-      ...(broadcastNotification ? { broadcastNotification } : {}),
-      updatedAt: new Date().toISOString(),
-      updatedBy: (payload.updatedBy as string) || auth.currentUser?.uid || user.uid,
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, APP_SETTINGS_PATH);
+
+    // Fall back transparently to the Supabase service_role backend endpoint
+    const proxied = await fetchAppSettingsViaServerProxy();
+    return proxied ?? lastSharedSnapshot;
+  } catch {
+    const proxied = await fetchAppSettingsViaServerProxy();
+    return proxied ?? lastSharedSnapshot;
   }
 }

@@ -1,16 +1,24 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  Coins,
   Copy,
   Gift,
+  PlayCircle,
   RefreshCw,
   Share2,
   Users,
 } from 'lucide-react';
-import type { ReferralSummaryResponse } from '../types';
+import type { AdSettings, ReferralSummaryResponse } from '../types';
 import { formatDateTime, formatINR } from '../lib/api';
+import {
+  DEFAULT_AD_SETTINGS,
+  fetchAppSettingsOnce,
+  subscribeAppSettings,
+} from '../lib/appSettings';
+import { getActiveNetworkMeta } from '../lib/adLoader';
 
 interface ReferEarnViewProps {
   summary: ReferralSummaryResponse | null;
@@ -19,6 +27,12 @@ interface ReferEarnViewProps {
   onRefresh: () => void;
   refreshing: boolean;
   onApplyCode: (code: string) => Promise<void>;
+  adSettings?: AdSettings;
+  adsEnabled?: boolean;
+  coinsPerAd?: number;
+  adsRemainingToday?: number;
+  adCooldownSeconds?: number;
+  onWatchAd?: () => void;
 }
 
 export function ReferEarnView({
@@ -28,12 +42,37 @@ export function ReferEarnView({
   onRefresh,
   refreshing,
   onApplyCode,
+  adSettings,
+  adsEnabled = true,
+  coinsPerAd = 15,
+  adsRemainingToday = 10,
+  adCooldownSeconds = 0,
+  onWatchAd,
 }: ReferEarnViewProps) {
   const [codeInput, setCodeInput] = useState(pendingRefFromUrl);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [applying, setApplying] = useState(false);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [cloudAdSettings, setCloudAdSettings] = useState<AdSettings | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const applyCloud = (cloud: Awaited<ReturnType<typeof fetchAppSettingsOnce>>) => {
+      if (!active || !cloud?.adSettings) return;
+      setCloudAdSettings(cloud.adSettings);
+    };
+    void fetchAppSettingsOnce().then(applyCloud);
+    const unsubscribe = subscribeAppSettings(applyCloud);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const effectiveAdSettings = cloudAdSettings ?? adSettings ?? DEFAULT_AD_SETTINGS;
+  const effectiveAdsEnabled = effectiveAdSettings.enabled && adsEnabled;
+  const activeAdMeta = getActiveNetworkMeta(effectiveAdSettings);
 
   const referralCode = summary?.referralCode || '';
   const shareUrl = referralCode
@@ -149,6 +188,49 @@ export function ReferEarnView({
           </p>
         </div>
       </div>
+
+      {/* Watch Ad & Earn Bonus Coins (follows live active_ad_network from Supabase) */}
+      {onWatchAd && (
+        <section
+          aria-label="Watch Ad to Earn Bonus Coins"
+          className="rounded-3xl border border-amber-400/35 bg-gradient-to-r from-[#1c1640] via-[#15183c] to-[#26183b] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="h-11 w-11 rounded-2xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
+              <Coins className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-white">
+                Watch Ad & Earn +{coinsPerAd} Coins
+              </p>
+              <p className="text-xs text-slate-300/85 mt-0.5">
+                {!effectiveAdsEnabled
+                  ? 'Ads paused by admin right now.'
+                  : adsRemainingToday <= 0
+                    ? 'Daily ad limit reached. Come back tomorrow!'
+                    : `Active Network: ${activeAdMeta.label} · ${adsRemainingToday} ads left today`}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onWatchAd}
+            disabled={!effectiveAdsEnabled || adsRemainingToday <= 0 || adCooldownSeconds > 0}
+            className="gold-button min-h-[46px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
+          >
+            <PlayCircle className="w-4 h-4 shrink-0" />
+            <span>
+              {adCooldownSeconds > 0
+                ? `Wait ${adCooldownSeconds}s...`
+                : !effectiveAdsEnabled
+                  ? 'Ads Paused'
+                  : adsRemainingToday <= 0
+                    ? 'Limit Reached'
+                    : `Watch ${activeAdMeta.label} Ad`}
+            </span>
+          </button>
+        </section>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
         {/* Share Your Referral Code */}

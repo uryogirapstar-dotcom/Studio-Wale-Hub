@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { fileURLToPath } from 'node:url';
+import { hydrateDbFromSupabase, queueSupabaseSync, supabaseServer, syncDbToSupabase } from './server-supabase';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -234,6 +235,10 @@ interface DatabaseSchema {
   supportSettings: SupportSettings;
   referralSettings: ReferralSettings;
   broadcastNotification: BroadcastNotification;
+  bankDetails?: any;
+  offers?: any[];
+  adSettings?: any;
+  appControl?: any;
   services: ServiceItem[];
   guests: GuestRecord[];
   orders: OrderRecord[];
@@ -536,7 +541,7 @@ function createInitialDb(): DatabaseSchema {
       instructions:
         envText('DEFAULT_UPI_INSTRUCTIONS', 400) ||
         'Scan the QR code in any UPI app, pay the exact amount, and submit your 12-digit UTR / transaction reference below. Your wallet is credited only after manual admin verification.',
-      updatedAt: ts,
+      updatedAt: '',
     },
     supportSettings: {
       whatsappNumber: envText('DEFAULT_WHATSAPP', 40),
@@ -568,6 +573,10 @@ function createInitialDb(): DatabaseSchema {
       active: false,
       createdAt: '',
     },
+    bankDetails: {},
+    offers: [],
+    adSettings: undefined,
+    appControl: {},
     services: createDefaultServices(),
     guests: [],
     orders: [],
@@ -580,11 +589,21 @@ function createInitialDb(): DatabaseSchema {
   };
 }
 
+const DB_EXITED_ON_BOOT = fs.existsSync(DB_FILE);
+
+function writeDbLocalOnly(data: DatabaseSchema): void {
+  ensureDirs();
+  const tempPath = `${DB_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tempPath, DB_FILE);
+}
+
 function loadDb(): DatabaseSchema {
   ensureDirs();
   if (!fs.existsSync(DB_FILE)) {
     const initial = createInitialDb();
-    saveDb(initial);
+    // Write local file only on fresh boot — never overwrite Supabase before hydration runs
+    writeDbLocalOnly(initial);
     return initial;
   }
 
@@ -688,6 +707,10 @@ function loadDb(): DatabaseSchema {
     supportSettings,
     referralSettings,
     broadcastNotification,
+    bankDetails: parsed.bankDetails && typeof parsed.bankDetails === 'object' ? parsed.bankDetails : {},
+    offers: Array.isArray(parsed.offers) ? parsed.offers : [],
+    adSettings: parsed.adSettings && typeof parsed.adSettings === 'object' ? parsed.adSettings : {},
+    appControl: parsed.appControl && typeof parsed.appControl === 'object' ? parsed.appControl : {},
     services,
     guests,
     orders: rawOrders,
@@ -706,10 +729,8 @@ function loadDb(): DatabaseSchema {
 }
 
 function saveDb(data: DatabaseSchema): void {
-  ensureDirs();
-  const tempPath = `${DB_FILE}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tempPath, DB_FILE);
+  writeDbLocalOnly(data);
+  queueSupabaseSync(data);
 }
 
 const db = loadDb();
@@ -1024,7 +1045,9 @@ app.use((_req, res, next) => {
 });
 
 // Public catalog, payment QR info, support info, rules, broadcast & referral info
-app.get('/api/bootstrap', (_req, res) => {
+app.get('/api/bootstrap', async (_req, res) => {
+  await hydrateDbFromSupabase(db, false, 1500).catch(() => false);
+  res.setHeader('Cache-Control', 'no-store');
   const activeServices = db.services.filter((s) => s.active);
   res.json({
     services: activeServices,
@@ -1033,6 +1056,32 @@ app.get('/api/bootstrap', (_req, res) => {
     supportSettings: db.supportSettings,
     referralSettings: db.referralSettings,
     broadcastNotification: db.broadcastNotification,
+    bankDetails: db.bankDetails || {},
+    offers: db.offers || [],
+    adSettings: db.adSettings || {},
+    appControl: db.appControl || {},
+  });
+});
+
+app.get('/api/app-settings', async (_req, res) => {
+  await hydrateDbFromSupabase(db, false, 1500).catch(() => false);
+  res.setHeader('Cache-Control', 'no-store');
+  const pubPay = publicPaymentSettings();
+  res.json({
+    upiId: pubPay.upiId,
+    accountLabel: pubPay.accountLabel,
+    qrImageUrl: pubPay.qrImageUrl || '',
+    instructions: pubPay.instructions,
+    bankDetails: db.bankDetails || {},
+    offers: db.offers || [],
+    serviceRates: db.services || [],
+    adSettings: db.adSettings || {},
+    paymentRules: db.paymentRules,
+    appControl: db.appControl || {},
+    supportSettings: db.supportSettings,
+    referralSettings: db.referralSettings,
+    broadcastNotification: db.broadcastNotification,
+    updatedAt: pubPay.updatedAt,
   });
 });
 
@@ -2000,344 +2049,57 @@ app.post('/api/admin/change-password', requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-// Shared helper: verify Firebase Google ID token server-side via Google Identity Toolkit
-async function verifyOwnerGoogleIdToken(
-  idToken: string,
-): Promise<{ ok: true; email: string; uid: string } | { ok: false; status: number; error: string }> {
-  const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
-  const configRaw = fs.readFileSync(configPath, 'utf8');
-  const firebaseCfg = JSON.parse(configRaw) as { apiKey?: string };
-  if (!firebaseCfg.apiKey) {
-    return { ok: false, status: 500, error: 'Firebase configuration is unavailable on the server.' };
-  }
 
-  const verifyRes = await fetch(
-    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseCfg.apiKey)}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken }),
-    },
-  );
-  if (!verifyRes.ok) {
-    return { ok: false, status: 401, error: 'Could not verify your Google account. Please sign in again.' };
-  }
 
-  const verifyData = (await verifyRes.json()) as {
-    users?: Array<{
-      localId?: string;
-      email?: string;
-      emailVerified?: boolean;
-      providerUserInfo?: Array<{ providerId?: string; email?: string }>;
-    }>;
-  };
-  const account = verifyData.users?.[0];
-  const ownerEmail = (process.env.ADMIN_OWNER_EMAIL || 'uryogirapstar@gmail.com').toLowerCase();
-  const ownerUid = process.env.ADMIN_OWNER_UID || 'jY9DlkSXGySjEMxETXsBPmZtc313';
-  const resolvedEmail = (
-    account?.email ||
-    account?.providerUserInfo?.find((p) => typeof p?.email === 'string' && p.email.trim())?.email ||
-    ''
-  ).trim();
-  const isOwnerByUid = Boolean(account?.localId && account.localId === ownerUid);
-  const isOwnerByEmail = Boolean(
-    account?.emailVerified && resolvedEmail.toLowerCase() === ownerEmail,
-  );
-  if (!account || (!isOwnerByUid && !isOwnerByEmail)) {
-    return {
+// Supabase live sync status & on-demand sync
+app.get('/api/admin/supabase-status', requireAdmin, async (_req, res) => {
+  if (!supabaseServer) {
+    res.status(503).json({
       ok: false,
-      status: 403,
-      error: `Access denied. Only the verified owner account (${ownerEmail}) is allowed.`,
-    };
-  }
-
-  return {
-    ok: true,
-    email: resolvedEmail || ownerEmail,
-    uid: account.localId || ownerUid,
-  };
-}
-
-// Primary Owner Google Sign-In for SW Admin Panel
-app.post('/api/admin/google-login', async (req, res) => {
-  const ip = req.ip || 'unknown';
-  if (!checkRateLimit(`admin-google:${ip}`)) {
-    res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
-    return;
-  }
-
-  const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
-  if (!idToken) {
-    res.status(400).json({ error: 'Google verification token is required.' });
-    return;
-  }
-
-  try {
-    const check = await verifyOwnerGoogleIdToken(idToken);
-    if (!check.ok) {
-      res.status(check.status).json({ error: check.error });
-      return;
-    }
-
-    clearExpiredSessions();
-    const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = Date.now() + SESSION_TTL_MS;
-    adminSessions.set(hashSessionToken(token), expiresAt);
-    persistAdminSessions();
-
-    res.json({ token, expiresAt, email: check.email });
-  } catch {
-    res.status(500).json({ error: 'Unable to verify Google login right now. Please try again.' });
-  }
-});
-
-// Secure Forgot Password reset: verifies owner Google Firebase ID token server-side
-app.post('/api/admin/reset-password', async (req, res) => {
-  const ip = req.ip || 'unknown';
-  if (!checkRateLimit(`admin-reset:${ip}`)) {
-    res.status(429).json({ error: 'Too many reset attempts. Please wait a few minutes.' });
-    return;
-  }
-  if (getEnvAdminPassword().length > 0) {
-    res.status(409).json({ error: 'Password is managed by the server ADMIN_PASSWORD environment variable.' });
-    return;
-  }
-
-  const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
-  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
-  if (!idToken) {
-    res.status(400).json({ error: 'Google owner verification token is required.' });
-    return;
-  }
-  const hasStrongMix = /[A-Z]/.test(newPassword) && /[a-z]/.test(newPassword) && /[0-9]/.test(newPassword);
-  if (newPassword.length < 10 || newPassword.length > 128 || !hasStrongMix) {
-    res.status(400).json({
-      error: 'Choose a strong password (min 10 chars with uppercase, lowercase, and a number).',
+      connected: false,
+      error: 'SUPABASE_SERVICE_ROLE_KEY is not configured on the server.',
     });
     return;
   }
-
   try {
-    const check = await verifyOwnerGoogleIdToken(idToken);
-    if (!check.ok) {
-      res.status(check.status).json({ error: check.error });
+    const { data: settings, error: sErr } = await supabaseServer
+      .from('app_settings')
+      .select('id, updated_at, updated_by');
+    const { data: users, error: uErr } = await supabaseServer.from('admin_users').select('guest_id');
+    const { data: orders, error: oErr } = await supabaseServer.from('admin_orders').select('id');
+    const { data: payments, error: pErr } = await supabaseServer.from('admin_payments').select('id');
+
+    if (sErr || uErr) {
+      res.status(500).json({
+        ok: false,
+        error: sErr?.message || uErr?.message || 'Supabase query error',
+      });
       return;
     }
 
-    db.admin.passwordHash = hashSecretScrypt(newPassword);
-    db.admin.updatedAt = nowIso();
-    saveDb(db);
-
-    // Revoke previous sessions and issue a fresh one
-    adminSessions.clear();
-    const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = Date.now() + SESSION_TTL_MS;
-    adminSessions.set(hashSessionToken(token), expiresAt);
-    persistAdminSessions();
-
-    res.json({ token, expiresAt });
-  } catch {
-    res.status(500).json({ error: 'Unable to reset password right now. Please try again.' });
+    res.json({
+      ok: true,
+      connected: true,
+      appSettings: settings?.[0] || null,
+      totalUsers: users?.length ?? 0,
+      totalOrders: orders?.length ?? 0,
+      totalPayments: payments?.length ?? 0,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
   }
 });
 
-// Restore missing records & display settings from Firestore after server restart (admin-only, non-destructive merge)
-app.post('/api/admin/restore-from-cloud', requireAdmin, (req, res) => {
-  const body = (req.body || {}) as {
-    paymentSettings?: Partial<StoredPaymentSettings>;
-    supportSettings?: Partial<SupportSettings>;
-    referralSettings?: Partial<ReferralSettings>;
-    orders?: unknown[];
-    payments?: unknown[];
-    tickets?: unknown[];
-    referrals?: unknown[];
-  };
-
-  let restored = 0;
-
-  if (body.paymentSettings && typeof body.paymentSettings === 'object') {
-    const ps = body.paymentSettings;
-    if (typeof ps.upiId === 'string' && (!db.paymentSettings.upiId || ps.upiId.trim())) {
-      db.paymentSettings.upiId = sanitizeText(ps.upiId, 120);
-    }
-    if (typeof ps.accountLabel === 'string' && ps.accountLabel.trim()) {
-      db.paymentSettings.accountLabel = sanitizeText(ps.accountLabel, 80);
-    }
-    if (typeof ps.instructions === 'string' && ps.instructions.trim()) {
-      db.paymentSettings.instructions = sanitizeText(ps.instructions, 500);
-    }
-    if (typeof ps.qrImageUrl === 'string' && ps.qrImageUrl.startsWith('https://')) {
-      db.paymentSettings.qrImageUrl = sanitizeText(ps.qrImageUrl, 2000);
-    }
-    db.paymentSettings.updatedAt = nowIso();
+app.post('/api/admin/supabase-sync', requireAdmin, async (_req, res) => {
+  try {
+    await syncDbToSupabase(db);
+    res.json({ ok: true, message: 'All data synchronized to Supabase successfully.' });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
   }
-
-  if (body.supportSettings && typeof body.supportSettings === 'object') {
-    const ss = body.supportSettings;
-    db.supportSettings = {
-      whatsappNumber: sanitizeText(ss.whatsappNumber, 40),
-      telegramHandle: sanitizeText(ss.telegramHandle, 60),
-      email: sanitizeText(ss.email, 120),
-      hoursText: sanitizeText(ss.hoursText, 80),
-      welcomeMessage: sanitizeText(ss.welcomeMessage, 400),
-      updatedAt: nowIso(),
-    };
-  }
-
-  if (body.referralSettings && typeof body.referralSettings === 'object') {
-    const rs = body.referralSettings;
-    const pct = roundMoney(Number(rs.commissionPercent));
-    const minDep = roundMoney(Number(rs.minDepositForBonus));
-    if (Number.isFinite(pct) && pct >= 0 && pct <= 50 && Number.isFinite(minDep) && minDep >= 1) {
-      db.referralSettings = {
-        enabled: Boolean(rs.enabled),
-        commissionPercent: pct,
-        minDepositForBonus: minDep,
-        updatedAt: nowIso(),
-      };
-    }
-  }
-
-  const orderIds = new Set(db.orders.map((o) => o.id));
-  if (Array.isArray(body.orders)) {
-    for (const raw of body.orders.slice(0, 500)) {
-      if (!raw || typeof raw !== 'object') continue;
-      const o = raw as Partial<OrderRecord>;
-      const id = sanitizeText(o.id, 80);
-      const guestId = sanitizeText(o.guestId, 40);
-      if (!id || !guestId || orderIds.has(id)) continue;
-      if (!isPlatform(o.platform)) continue;
-      const allowed: OrderStatus[] = ['pending', 'in_progress', 'completed', 'cancelled', 'refunded'];
-      const status = allowed.includes(o.status as OrderStatus) ? (o.status as OrderStatus) : 'pending';
-      db.orders.push({
-        id,
-        guestId,
-        serviceId: sanitizeText(o.serviceId, 80),
-        serviceName: sanitizeText(o.serviceName, 120),
-        platform: o.platform,
-        serviceQuality: isServiceQuality(o.serviceQuality) ? o.serviceQuality : 'normal',
-        targetLink: sanitizeText(o.targetLink, 600),
-        quantity: Math.max(1, Math.round(Number(o.quantity) || 1)),
-        unitRatePer1000: roundMoney(Math.max(0.01, Number(o.unitRatePer1000) || 1)),
-        totalAmount: roundMoney(Math.max(0, Number(o.totalAmount) || 0)),
-        status,
-        adminNote: sanitizeText(o.adminNote, 400),
-        refundedAmount: roundMoney(Math.max(0, Number(o.refundedAmount) || 0)),
-        createdAt: sanitizeText(o.createdAt, 40) || nowIso(),
-        updatedAt: sanitizeText(o.updatedAt, 40) || nowIso(),
-      });
-      orderIds.add(id);
-      restored += 1;
-    }
-  }
-
-  const payIds = new Set(db.payments.map((p) => p.id));
-  if (Array.isArray(body.payments)) {
-    for (const raw of body.payments.slice(0, 500)) {
-      if (!raw || typeof raw !== 'object') continue;
-      const p = raw as Partial<PaymentRequestRecord>;
-      const id = sanitizeText(p.id, 80);
-      const guestId = sanitizeText(p.guestId, 40);
-      const amount = roundMoney(Number(p.amount));
-      if (!id || !guestId || payIds.has(id) || !Number.isFinite(amount) || amount <= 0) continue;
-      const status: PaymentStatus =
-        p.status === 'approved' || p.status === 'rejected' ? p.status : 'pending';
-      db.payments.push({
-        id,
-        guestId,
-        amount,
-        utrReference: sanitizeText(p.utrReference, 100),
-        senderNote: sanitizeText(p.senderNote, 300),
-        status,
-        adminNote: sanitizeText(p.adminNote, 400),
-        createdAt: sanitizeText(p.createdAt, 40) || nowIso(),
-        reviewedAt: p.reviewedAt ? sanitizeText(p.reviewedAt, 40) : null,
-      });
-      payIds.add(id);
-      restored += 1;
-    }
-  }
-
-  const tktIds = new Set(db.tickets.map((t) => t.id));
-  if (Array.isArray(body.tickets)) {
-    for (const raw of body.tickets.slice(0, 500)) {
-      if (!raw || typeof raw !== 'object') continue;
-      const t = raw as Partial<SupportTicketRecord>;
-      const id = sanitizeText(t.id, 80);
-      const guestId = sanitizeText(t.guestId, 40);
-      if (!id || !guestId || tktIds.has(id)) continue;
-      const status: TicketStatus =
-        t.status === 'replied' || t.status === 'resolved' ? t.status : 'open';
-      db.tickets.push({
-        id,
-        guestId,
-        subject: sanitizeText(t.subject, 160),
-        message: sanitizeText(t.message, 1600),
-        referenceId: sanitizeText(t.referenceId, 80),
-        status,
-        adminReply: sanitizeText(t.adminReply, 1600),
-        createdAt: sanitizeText(t.createdAt, 40) || nowIso(),
-        updatedAt: sanitizeText(t.updatedAt, 40) || nowIso(),
-      });
-      tktIds.add(id);
-      restored += 1;
-    }
-  }
-
-  const refIds = new Set(db.referrals.map((r) => r.id));
-  if (Array.isArray(body.referrals)) {
-    for (const raw of body.referrals.slice(0, 500)) {
-      if (!raw || typeof raw !== 'object') continue;
-      const r = raw as Partial<ReferralRecord>;
-      const id = sanitizeText(r.id, 80);
-      const referrerGuestId = sanitizeText(r.referrerGuestId, 40);
-      const referredGuestId = sanitizeText(r.referredGuestId, 40);
-      if (!id || !referrerGuestId || !referredGuestId || refIds.has(id)) continue;
-      db.referrals.push({
-        id,
-        referrerGuestId,
-        referredGuestId,
-        bonusEarned: roundMoney(Math.max(0, Number(r.bonusEarned) || 0)),
-        qualifyingDeposits: Math.max(0, Math.round(Number(r.qualifyingDeposits) || 0)),
-        createdAt: sanitizeText(r.createdAt, 40) || nowIso(),
-        lastRewardAt: r.lastRewardAt ? sanitizeText(r.lastRewardAt, 40) : null,
-      });
-      refIds.add(id);
-      restored += 1;
-    }
-  }
-
-  const wdlIds = new Set(db.withdrawals.map((w) => w.id));
-  const incomingWithdrawals = (body as { withdrawals?: unknown[] }).withdrawals;
-  if (Array.isArray(incomingWithdrawals)) {
-    for (const raw of incomingWithdrawals.slice(0, 500)) {
-      if (!raw || typeof raw !== 'object') continue;
-      const w = raw as Partial<WithdrawalRequestRecord>;
-      const id = sanitizeText(w.id, 80);
-      const guestId = sanitizeText(w.guestId, 40);
-      const amount = roundMoney(Number(w.amount));
-      if (!id || !guestId || wdlIds.has(id) || !Number.isFinite(amount) || amount <= 0) continue;
-      const status: WithdrawalStatus =
-        w.status === 'approved' || w.status === 'rejected' ? w.status : 'pending';
-      db.withdrawals.push({
-        id,
-        guestId,
-        amount,
-        upiId: sanitizeText(w.upiId, 120),
-        accountHolder: sanitizeText(w.accountHolder, 100),
-        status,
-        adminNote: sanitizeText(w.adminNote, 400),
-        createdAt: sanitizeText(w.createdAt, 40) || nowIso(),
-        reviewedAt: w.reviewedAt ? sanitizeText(w.reviewedAt, 40) : null,
-      });
-      wdlIds.add(id);
-      restored += 1;
-    }
-  }
-
-  saveDb(db);
-  res.json({ ok: true, restored });
 });
+
+
 
 // ========================
 // PROTECTED ADMIN ROUTES
@@ -2408,6 +2170,10 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
     supportSettings: db.supportSettings,
     referralSettings: db.referralSettings,
     broadcastNotification: db.broadcastNotification,
+    bankDetails: db.bankDetails || {},
+    offers: db.offers || [],
+    adSettings: db.adSettings || {},
+    appControl: db.appControl || {},
     services: [...db.services].sort((a, b) => a.platform.localeCompare(b.platform) || a.name.localeCompare(b.name)),
     payments: [...db.payments].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     withdrawals: [...db.withdrawals].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
@@ -2422,7 +2188,7 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
 });
 
 // Admin Support Settings & Ticket Replies
-app.put('/api/admin/support-settings', requireAdmin, (req, res) => {
+app.put('/api/admin/support-settings', requireAdmin, async (req, res) => {
   const whatsappNumber = sanitizeText(req.body?.whatsappNumber, 24).replace(/[^0-9+]/g, '');
   const telegramHandle = sanitizeText(req.body?.telegramHandle, 40).replace(/^@/, '').replace(/[^a-zA-Z0-9_]/g, '');
   const email = sanitizeText(req.body?.email, 120);
@@ -2437,7 +2203,13 @@ app.put('/api/admin/support-settings', requireAdmin, (req, res) => {
     welcomeMessage,
     updatedAt: nowIso(),
   };
-  saveDb(db);
+  writeDbLocalOnly(db);
+  try {
+    await syncDbToSupabase(db);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to save support settings to Supabase.' });
+    return;
+  }
   res.json({ supportSettings: db.supportSettings });
 });
 
@@ -2470,7 +2242,7 @@ app.patch('/api/admin/tickets/:id', requireAdmin, (req, res) => {
 });
 
 // Admin Referral Settings
-app.put('/api/admin/referral-settings', requireAdmin, (req, res) => {
+app.put('/api/admin/referral-settings', requireAdmin, async (req, res) => {
   const enabled = Boolean(req.body?.enabled);
   const commissionPercent = roundMoney(Number(req.body?.commissionPercent));
   const minDepositForBonus = roundMoney(Number(req.body?.minDepositForBonus));
@@ -2490,12 +2262,18 @@ app.put('/api/admin/referral-settings', requireAdmin, (req, res) => {
     minDepositForBonus,
     updatedAt: nowIso(),
   };
-  saveDb(db);
+  writeDbLocalOnly(db);
+  try {
+    await syncDbToSupabase(db);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to save referral settings to Supabase.' });
+    return;
+  }
   res.json({ referralSettings: db.referralSettings });
 });
 
 // Upload / replace payment QR code & details
-app.put('/api/admin/payment-settings', requireAdmin, (req, res) => {
+app.put('/api/admin/payment-settings', requireAdmin, async (req, res) => {
   const upiId = sanitizeText(req.body?.upiId, 120);
   const accountLabel = sanitizeText(req.body?.accountLabel, 80) || 'STUDIO WALE HUB';
   const instructions = sanitizeText(req.body?.instructions, 500);
@@ -2563,13 +2341,74 @@ app.put('/api/admin/payment-settings', requireAdmin, (req, res) => {
   db.paymentSettings.accountLabel = accountLabel;
   db.paymentSettings.instructions = instructions;
   db.paymentSettings.updatedAt = nowIso();
-  saveDb(db);
+  writeDbLocalOnly(db);
+  try {
+    await syncDbToSupabase(db);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to save payment settings to Supabase.' });
+    return;
+  }
 
   res.json({ paymentSettings: publicPaymentSettings() });
 });
 
-// Sync live Firestore service rates into server.ts so server-calculated order totals always match
-app.post('/api/admin/services/sync', requireAdmin, (req, res) => {
+// Comprehensive app settings update (saves to db.json and directly syncs to Supabase)
+app.put('/api/admin/app-settings', requireAdmin, async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (typeof body.upiId === 'string') {
+      db.paymentSettings.upiId = sanitizeText(body.upiId, 120);
+    }
+    if (typeof body.accountLabel === 'string') {
+      db.paymentSettings.accountLabel = sanitizeText(body.accountLabel, 80) || 'STUDIO WALE HUB';
+    }
+    if (typeof body.instructions === 'string') {
+      db.paymentSettings.instructions = sanitizeText(body.instructions, 500);
+    }
+    if (typeof body.qrImageUrl === 'string') {
+      const q = body.qrImageUrl.trim().slice(0, 2000);
+      if (q.startsWith('https://') || q === '') {
+        db.paymentSettings.qrImageUrl = q;
+      }
+    }
+    if (body.bankDetails && typeof body.bankDetails === 'object') {
+      db.bankDetails = body.bankDetails;
+    }
+    if (Array.isArray(body.offers)) {
+      db.offers = body.offers;
+    }
+    if (body.adSettings && typeof body.adSettings === 'object') {
+      db.adSettings = body.adSettings;
+    }
+    if (body.appControl && typeof body.appControl === 'object') {
+      db.appControl = body.appControl;
+    }
+    if (body.paymentRules && typeof body.paymentRules === 'object') {
+      db.paymentRules = { ...db.paymentRules, ...body.paymentRules };
+    }
+    if (body.supportSettings && typeof body.supportSettings === 'object') {
+      db.supportSettings = { ...db.supportSettings, ...body.supportSettings };
+    }
+    if (body.referralSettings && typeof body.referralSettings === 'object') {
+      db.referralSettings = { ...db.referralSettings, ...body.referralSettings };
+    }
+    if (body.broadcastNotification && typeof body.broadcastNotification === 'object') {
+      db.broadcastNotification = { ...db.broadcastNotification, ...body.broadcastNotification };
+    }
+    if (Array.isArray(body.serviceRates) && body.serviceRates.length > 0) {
+      db.services = body.serviceRates;
+    }
+    db.paymentSettings.updatedAt = nowIso();
+    writeDbLocalOnly(db);
+    await syncDbToSupabase(db);
+    res.json({ ok: true, message: 'Settings saved permanently in Supabase!' });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to save app settings in Supabase.' });
+  }
+});
+
+// Sync service rates into server.ts & Supabase so order totals always match
+app.post('/api/admin/services/sync', requireAdmin, async (req, res) => {
   const incomingServices = req.body?.services;
   if (!Array.isArray(incomingServices) || incomingServices.length > 100) {
     res.status(400).json({ error: 'Provide up to 100 valid services to sync.' });
@@ -2631,13 +2470,19 @@ app.post('/api/admin/services/sync', requireAdmin, (req, res) => {
 
   if (sanitized.length > 0) {
     db.services = sanitized;
-    saveDb(db);
+    writeDbLocalOnly(db);
+    try {
+      await syncDbToSupabase(db);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to sync service rates to Supabase.' });
+      return;
+    }
   }
   res.json({ ok: true, count: db.services.length, services: db.services });
 });
 
 // Create service
-app.post('/api/admin/services', requireAdmin, (req, res) => {
+app.post('/api/admin/services', requireAdmin, async (req, res) => {
   const platform = req.body?.platform;
   const qualityInput = req.body?.quality !== undefined ? req.body.quality : 'normal';
   const name = sanitizeText(req.body?.name, 80);
@@ -2692,12 +2537,18 @@ app.post('/api/admin/services', requireAdmin, (req, res) => {
   };
 
   db.services.push(service);
-  saveDb(db);
+  writeDbLocalOnly(db);
+  try {
+    await syncDbToSupabase(db);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to save new service to Supabase.' });
+    return;
+  }
   res.status(201).json({ service });
 });
 
 // Update service
-app.put('/api/admin/services/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/services/:id', requireAdmin, async (req, res) => {
   const id = sanitizeText(req.params.id, 80);
   const service = db.services.find((s) => s.id === id);
   if (!service) {
@@ -2767,13 +2618,19 @@ app.put('/api/admin/services/:id', requireAdmin, (req, res) => {
   service.maxQuantity = maxQuantity;
   service.active = active;
   service.updatedAt = nowIso();
-  saveDb(db);
+  writeDbLocalOnly(db);
+  try {
+    await syncDbToSupabase(db);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to update service in Supabase.' });
+    return;
+  }
 
   res.json({ service });
 });
 
 // Delete service
-app.delete('/api/admin/services/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/services/:id', requireAdmin, async (req, res) => {
   const id = sanitizeText(req.params.id, 80);
   const idx = db.services.findIndex((s) => s.id === id);
   if (idx === -1) {
@@ -2781,7 +2638,13 @@ app.delete('/api/admin/services/:id', requireAdmin, (req, res) => {
     return;
   }
   db.services.splice(idx, 1);
-  saveDb(db);
+  writeDbLocalOnly(db);
+  try {
+    await syncDbToSupabase(db);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to delete service in Supabase.' });
+    return;
+  }
   res.json({ ok: true });
 });
 
@@ -3015,7 +2878,7 @@ app.post('/api/admin/withdrawals/:id/reject', requireAdmin, (req, res) => {
 });
 
 // Admin Payment & Reward Rules
-app.put('/api/admin/payment-rules', requireAdmin, (req, res) => {
+app.put('/api/admin/payment-rules', requireAdmin, async (req, res) => {
   const minW = roundMoney(Number(req.body?.minWithdrawal));
   const coinsPerAd = Math.round(Number(req.body?.rewardCoinsPerAd));
   const dailyLogin = Math.round(Number(req.body?.dailyLoginCoins));
@@ -3038,12 +2901,18 @@ app.put('/api/admin/payment-rules', requireAdmin, (req, res) => {
     dailyAdLimit: Number.isFinite(dailyLimit) && dailyLimit >= 0 ? Math.min(500, dailyLimit) : 10,
     milestoneBonusCoins: Number.isFinite(milestone) && milestone >= 0 ? Math.min(1000000, milestone) : 100,
   };
-  saveDb(db);
+  writeDbLocalOnly(db);
+  try {
+    await syncDbToSupabase(db);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to save payment rules to Supabase.' });
+    return;
+  }
   res.json({ paymentRules: db.paymentRules });
 });
 
 // Admin Broadcast Notification
-app.put('/api/admin/broadcast', requireAdmin, (req, res) => {
+app.put('/api/admin/broadcast', requireAdmin, async (req, res) => {
   const title = sanitizeText(req.body?.title, 120);
   const message = sanitizeText(req.body?.message, 500);
   const active = Boolean(req.body?.active);
@@ -3063,7 +2932,13 @@ app.put('/api/admin/broadcast', requireAdmin, (req, res) => {
     active,
     createdAt: active ? nowIso() : '',
   };
-  saveDb(db);
+  writeDbLocalOnly(db);
+  try {
+    await syncDbToSupabase(db);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to save broadcast to Supabase.' });
+    return;
+  }
   res.json({ broadcastNotification: db.broadcastNotification });
 });
 
@@ -3192,6 +3067,7 @@ app.get('/.well-known/assetlinks.json', (_req, res) => {
   ];
   for (const filePath of candidates) {
     if (fs.existsSync(filePath)) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.sendFile(filePath);
@@ -3201,7 +3077,44 @@ app.get('/.well-known/assetlinks.json', (_req, res) => {
   res.status(404).json({ error: 'assetlinks.json not configured yet.' });
 });
 
+// Dedicated PWA Manifest endpoints with full CORS headers for PWABuilder & APK packaging tools
+const sendManifestWithCors = (res: express.Response, fileName: string) => {
+  const candidates = [
+    path.resolve(__dirname, 'public', fileName),
+    path.resolve(__dirname, 'dist', fileName),
+  ];
+  for (const target of candidates) {
+    if (fs.existsSync(target)) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.sendFile(target);
+      return;
+    }
+  }
+  res.status(404).json({ error: `${fileName} not found.` });
+};
+
+app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res) => {
+  sendManifestWithCors(res, 'manifest.webmanifest');
+});
+
+app.get(
+  ['/admin-manifest.webmanifest', '/admin-manifest.json', '/admin/manifest.webmanifest', '/admin/manifest.json'],
+  (_req, res) => {
+    sendManifestWithCors(res, 'admin-manifest.webmanifest');
+  },
+);
+
 async function startServer(): Promise<void> {
+  // Always hydrate live settings & offers from Supabase BEFORE serving requests
+  const hydrated = await hydrateDbFromSupabase(db, !DB_EXITED_ON_BOOT);
+  if (hydrated) {
+    writeDbLocalOnly(db);
+  }
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

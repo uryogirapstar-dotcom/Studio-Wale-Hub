@@ -116,12 +116,17 @@ export interface OfferItem {
   active: boolean;
 }
 
-export type AdProvider = 'admob' | 'startio' | 'adsterra';
+export type AdProvider = 'adsterra' | 'startio' | 'admob';
 
 export interface AdSettings {
   enabled: boolean;
+  activeAdNetwork: AdProvider;
   provider: AdProvider;
   appId: string;
+  startioAppId: string;
+  startioScriptUrl?: string;
+  admobAppId?: string;
+  admobCustomLink?: string;
   bannerUnitId: string;
   interstitialUnitId: string;
   rewardedUnitId: string;
@@ -170,6 +175,7 @@ export interface AppSettingsDoc {
   offers: OfferItem[];
   serviceRates: ServiceItem[];
   adSettings?: AdSettings;
+  activeAdNetwork?: AdProvider;
   paymentRules?: PaymentRules;
   appControl?: AppControlSettings;
   supportSettings?: CloudSupportSettings;
@@ -343,6 +349,10 @@ export interface AdminOverviewResponse {
   referrals: ReferralRecord[];
   transactions?: WalletTransaction[];
   customers: AdminCustomerRow[];
+  bankDetails?: any;
+  offers?: any[];
+  adSettings?: any;
+  appControl?: any;
 }
 
 export type AppTab = 'orders' | 'create' | 'menu';
