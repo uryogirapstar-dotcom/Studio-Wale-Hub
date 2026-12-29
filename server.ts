@@ -10,7 +10,7 @@ import {
   queueSupabaseSync,
   supabaseServer,
   syncDbToSupabase,
-} from './server-supabase';
+} from './server-supabase.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
