@@ -4,7 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { fileURLToPath } from 'node:url';
-import { hydrateDbFromSupabase, queueSupabaseSync, supabaseServer, syncDbToSupabase } from './server-supabase';
+import {
+  hydrateDbFromSupabase,
+  isServiceRoleConfigured,
+  queueSupabaseSync,
+  supabaseServer,
+  syncDbToSupabase,
+} from './server-supabase';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -943,19 +949,44 @@ function requireGuest(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
+const MAX_QR_DATA_URL_LENGTH = 450000;
+const QR_DATA_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+function sanitizeServerQrUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:image/')) {
+    return trimmed.length <= MAX_QR_DATA_URL_LENGTH && QR_DATA_URL_REGEX.test(trimmed)
+      ? trimmed
+      : '';
+  }
+  if (trimmed.startsWith('https://')) {
+    return trimmed.slice(0, 2000);
+  }
+  return '';
+}
+
+function sanitizeServerBankDetails(raw: any) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    accountHolderName: sanitizeText(src.accountHolderName, 100),
+    bankName: sanitizeText(src.bankName, 100),
+    accountNumber: sanitizeText(src.accountNumber, 40),
+    ifscCode: sanitizeText(src.ifscCode, 20).toUpperCase(),
+    branchName: sanitizeText(src.branchName, 100),
+  };
+}
+
 function publicPaymentSettings() {
   const hasUploadedQr = Boolean(
     db.paymentSettings.qrFileName &&
       fs.existsSync(resolveQrPath(db.paymentSettings.qrFileName)),
   );
-  const externalQrUrl =
-    typeof db.paymentSettings.qrImageUrl === 'string' &&
-    db.paymentSettings.qrImageUrl.startsWith('https://')
-      ? db.paymentSettings.qrImageUrl
-      : null;
-  const resolvedQrUrl = hasUploadedQr
-    ? `/api/payment-qr/image?v=${db.paymentSettings.qrVersion}`
-    : externalQrUrl;
+  const inlineOrExternalQr = sanitizeServerQrUrl(db.paymentSettings.qrImageUrl) || null;
+  const resolvedQrUrl =
+    inlineOrExternalQr ||
+    (hasUploadedQr ? `/api/payment-qr/image?v=${db.paymentSettings.qrVersion}` : null);
   return {
     qrImageAvailable: Boolean(resolvedQrUrl),
     qrImageUrl: resolvedQrUrl,
@@ -2272,7 +2303,7 @@ app.put('/api/admin/referral-settings', requireAdmin, async (req, res) => {
   res.json({ referralSettings: db.referralSettings });
 });
 
-// Upload / replace payment QR code & details
+// Upload / replace payment QR code & details (stores compressed Base64 cleanly in DB — no heavy repo binaries)
 app.put('/api/admin/payment-settings', requireAdmin, async (req, res) => {
   const upiId = sanitizeText(req.body?.upiId, 120);
   const accountLabel = sanitizeText(req.body?.accountLabel, 80) || 'STUDIO WALE HUB';
@@ -2280,22 +2311,29 @@ app.put('/api/admin/payment-settings', requireAdmin, async (req, res) => {
   const removeQr = Boolean(req.body?.removeQr);
   const qrDataUrl = typeof req.body?.qrDataUrl === 'string' ? req.body.qrDataUrl.trim() : '';
 
-  if (removeQr && db.paymentSettings.qrFileName) {
-    try {
-      const oldPath = resolveQrPath(db.paymentSettings.qrFileName);
-      if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
-    } catch {
-      // Ignore missing file
+  if (removeQr) {
+    if (db.paymentSettings.qrFileName) {
+      try {
+        const oldPath = resolveQrPath(db.paymentSettings.qrFileName);
+        if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      } catch {
+        // Ignore missing file
+      }
     }
     db.paymentSettings.qrFileName = null;
     db.paymentSettings.qrMimeType = null;
+    db.paymentSettings.qrImageUrl = '';
     db.paymentSettings.qrVersion += 1;
   }
 
-  if (qrDataUrl) {
+  if (qrDataUrl && !removeQr) {
     const match = qrDataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
     if (!match) {
       res.status(400).json({ error: 'Upload a valid PNG, JPG, or WebP QR code image.' });
+      return;
+    }
+    if (qrDataUrl.length > MAX_QR_DATA_URL_LENGTH) {
+      res.status(400).json({ error: 'Compressed QR image is still too large. Please pick a smaller image.' });
       return;
     }
     const buffer = Buffer.from(match[2], 'base64');
@@ -2309,7 +2347,7 @@ app.put('/api/admin/payment-settings', requireAdmin, async (req, res) => {
       return;
     }
 
-    // Remove previous QR file if extension changed
+    // Store compressed Base64 data URL inside JSON/Supabase instead of leaving binary files in repo
     if (db.paymentSettings.qrFileName) {
       try {
         const oldPath = resolveQrPath(db.paymentSettings.qrFileName);
@@ -2318,23 +2356,29 @@ app.put('/api/admin/payment-settings', requireAdmin, async (req, res) => {
         // Ignore cleanup errors
       }
     }
-
-    const fileName = `payment-qr.${detected.ext}`;
-    const targetPath = resolveQrPath(fileName);
-    fs.writeFileSync(targetPath, buffer);
-    db.paymentSettings.qrFileName = fileName;
+    db.paymentSettings.qrFileName = null;
     db.paymentSettings.qrMimeType = detected.mime;
+    db.paymentSettings.qrImageUrl = qrDataUrl;
     db.paymentSettings.qrVersion += 1;
+  } else if (!removeQr && typeof req.body?.qrImageUrl === 'string') {
+    const rawQrUrl = req.body.qrImageUrl.trim();
+    if (rawQrUrl && !rawQrUrl.startsWith('/api/')) {
+      const sanitized = sanitizeServerQrUrl(rawQrUrl);
+      if (!sanitized) {
+        res.status(400).json({
+          error: 'QR Code must be a valid https:// URL or compressed Base64 PNG/JPG/WebP image.',
+        });
+        return;
+      }
+      db.paymentSettings.qrImageUrl = sanitized;
+      db.paymentSettings.qrVersion += 1;
+    } else if (rawQrUrl === '') {
+      db.paymentSettings.qrImageUrl = '';
+    }
   }
 
-  const externalQrUrl =
-    typeof req.body?.qrImageUrl === 'string' ? req.body.qrImageUrl.trim().slice(0, 2000) : undefined;
-  if (externalQrUrl !== undefined) {
-    if (externalQrUrl && !externalQrUrl.startsWith('https://') && !externalQrUrl.startsWith('/api/')) {
-      res.status(400).json({ error: 'QR Code URL must start with https://' });
-      return;
-    }
-    db.paymentSettings.qrImageUrl = externalQrUrl.startsWith('https://') ? externalQrUrl : '';
+  if (req.body?.bankDetails && typeof req.body.bankDetails === 'object') {
+    db.bankDetails = sanitizeServerBankDetails(req.body.bankDetails);
   }
 
   db.paymentSettings.upiId = upiId;
@@ -2342,14 +2386,22 @@ app.put('/api/admin/payment-settings', requireAdmin, async (req, res) => {
   db.paymentSettings.instructions = instructions;
   db.paymentSettings.updatedAt = nowIso();
   writeDbLocalOnly(db);
-  try {
-    await syncDbToSupabase(db);
-  } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Failed to save payment settings to Supabase.' });
-    return;
+
+  let savedToSupabase = false;
+  let warning: string | undefined;
+  if (isServiceRoleConfigured) {
+    try {
+      await syncDbToSupabase(db);
+      savedToSupabase = true;
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to save payment settings to Supabase.' });
+      return;
+    }
+  } else {
+    warning = 'Saved live on server. Add SUPABASE_SERVICE_ROLE_KEY in Secrets to also mirror to Supabase cloud.';
   }
 
-  res.json({ paymentSettings: publicPaymentSettings() });
+  res.json({ paymentSettings: publicPaymentSettings(), bankDetails: db.bankDetails, savedToSupabase, warning });
 });
 
 // Comprehensive app settings update (saves to db.json and directly syncs to Supabase)
@@ -2366,13 +2418,18 @@ app.put('/api/admin/app-settings', requireAdmin, async (req, res) => {
       db.paymentSettings.instructions = sanitizeText(body.instructions, 500);
     }
     if (typeof body.qrImageUrl === 'string') {
-      const q = body.qrImageUrl.trim().slice(0, 2000);
-      if (q.startsWith('https://') || q === '') {
-        db.paymentSettings.qrImageUrl = q;
+      const rawQ = body.qrImageUrl.trim();
+      if (rawQ === '') {
+        db.paymentSettings.qrImageUrl = '';
+      } else {
+        const sanitizedQ = sanitizeServerQrUrl(rawQ);
+        if (sanitizedQ) {
+          db.paymentSettings.qrImageUrl = sanitizedQ;
+        }
       }
     }
     if (body.bankDetails && typeof body.bankDetails === 'object') {
-      db.bankDetails = body.bankDetails;
+      db.bankDetails = sanitizeServerBankDetails(body.bankDetails);
     }
     if (Array.isArray(body.offers)) {
       db.offers = body.offers;
@@ -2400,8 +2457,16 @@ app.put('/api/admin/app-settings', requireAdmin, async (req, res) => {
     }
     db.paymentSettings.updatedAt = nowIso();
     writeDbLocalOnly(db);
-    await syncDbToSupabase(db);
-    res.json({ ok: true, message: 'Settings saved permanently in Supabase!' });
+    if (isServiceRoleConfigured) {
+      await syncDbToSupabase(db);
+      res.json({ ok: true, savedToSupabase: true, message: 'Settings saved permanently in Supabase!' });
+    } else {
+      res.json({
+        ok: true,
+        savedToSupabase: false,
+        message: 'Settings saved live on server. Add SUPABASE_SERVICE_ROLE_KEY in Secrets to sync to Supabase cloud.',
+      });
+    }
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Failed to save app settings in Supabase.' });
   }

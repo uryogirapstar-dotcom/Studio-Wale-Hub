@@ -337,8 +337,9 @@ export async function saveAdminPaymentSettings(
     qrImageUrl?: string;
     qrDataUrl?: string;
     removeQr?: boolean;
+    bankDetails?: BankDetails;
   },
-): Promise<{ paymentSettings: PaymentSettings }> {
+): Promise<{ paymentSettings: PaymentSettings; savedToSupabase?: boolean; warning?: string }> {
   return requestJson('/api/admin/payment-settings', {
     method: 'PUT',
     headers: adminHeaders(token),

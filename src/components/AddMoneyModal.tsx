@@ -108,6 +108,7 @@ export function AddMoneyModal({
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [qrFailed, setQrFailed] = useState(false);
+  const [preferDynamicQr, setPreferDynamicQr] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [trackedPaymentId, setTrackedPaymentId] = useState<string | null>(null);
@@ -200,6 +201,33 @@ export function AddMoneyModal({
       setTimeout(() => setCopiedField(null), 1600);
     } catch {
       // Ignore clipboard failure
+    }
+  }
+
+  async function handleDownloadQrImage(src: string, fileLabel: string) {
+    if (!src) return;
+    const isData = src.startsWith('data:');
+    const ext = isData && src.includes('image/png') ? 'png' : isData && src.includes('image/webp') ? 'webp' : 'jpg';
+    const fileName = `${fileLabel}.${ext}`;
+    try {
+      let href = src;
+      let shouldRevoke = false;
+      if (!isData) {
+        const res = await fetch(src);
+        if (!res.ok) throw new Error('Fetch failed');
+        const blob = await res.blob();
+        href = URL.createObjectURL(blob);
+        shouldRevoke = true;
+      }
+      const link = document.createElement('a');
+      link.href = href;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      if (shouldRevoke) URL.revokeObjectURL(href);
+    } catch {
+      window.open(src, '_blank', 'noopener,noreferrer');
     }
   }
 
@@ -481,16 +509,103 @@ export function AddMoneyModal({
               />
             </div>
 
-            {!hasUpiId && !isOffline && (
+            {!hasUpiId && !effectivePayment.qrImageAvailable && !showBankTransfer && !isOffline && (
               <div className="rounded-2xl border border-amber-400/35 bg-amber-500/10 p-3 text-xs text-amber-100 leading-relaxed">
-                {trimmedUpiId ? (
-                  <>
-                    Saved UPI ID (<span className="font-mono">{trimmedUpiId}</span>) format valid nahi hai. <strong>Admin Panel → Payment QR</strong> me valid UPI ID (jaise <span className="font-mono">name@ybl</span>) save karein.
-                  </>
-                ) : (
-                  <>
-                    Admin UPI ID abhi set nahi hai. <strong>Admin Panel → Payment QR</strong> me UPI ID save karein, ya uploaded QR code use karein.
-                  </>
+                Payment details are not configured yet. Please check back shortly or contact support.
+              </div>
+            )}
+
+            {/* Quick Live Payment Preview (QR / UPI ID / Bank Copy) */}
+            {(effectivePayment.qrImageAvailable || hasUpiId || showBankTransfer) && (
+              <div className="rounded-2xl border border-violet-300/18 bg-[#0a0d22]/85 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white">Direct Payment Details</span>
+                  {effectivePayment.qrImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleDownloadQrImage(effectivePayment.qrImageUrl || '', 'payment-qr')
+                      }
+                      className="text-[11px] font-semibold text-amber-200 hover:text-amber-100 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download QR
+                    </button>
+                  )}
+                </div>
+
+                {hasUpiId && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-violet-300/14 bg-[#121636]/75 px-3 py-2">
+                    <div className="min-w-0">
+                      <p className="text-[10px] uppercase tracking-wide text-slate-400">UPI ID</p>
+                      <p className="text-xs font-mono font-semibold text-amber-200 truncate">
+                        {trimmedUpiId}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText('pay-upi', trimmedUpiId)}
+                      className="min-h-[32px] px-2.5 rounded-lg border border-violet-300/20 bg-[#181e46] text-[11px] font-semibold text-amber-200 hover:border-amber-400/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      {copiedField === 'pay-upi' ? (
+                        <>
+                          <Check className="w-3 h-3 text-emerald-300" />
+                          <span className="text-emerald-300">Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                {showBankTransfer && effectiveBank && (
+                  <div className="space-y-1.5">
+                    {(
+                      [
+                        { key: 'pay-holder', label: 'Account Holder', value: effectiveBank.accountHolderName, copy: false },
+                        { key: 'pay-bank', label: 'Bank Name', value: effectiveBank.bankName, copy: false },
+                        { key: 'pay-account', label: 'Account Number', value: effectiveBank.accountNumber, copy: true },
+                        { key: 'pay-ifsc', label: 'IFSC Code', value: effectiveBank.ifscCode, copy: true },
+                      ] as const
+                    )
+                      .filter((r) => r.value)
+                      .map((row) => (
+                        <div
+                          key={row.key}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-violet-300/12 bg-[#121636]/60 px-3 py-1.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-[10px] uppercase tracking-wide text-slate-400">{row.label}</p>
+                            <p className="text-xs font-mono font-semibold text-white truncate">
+                              {row.value}
+                            </p>
+                          </div>
+                          {row.copy && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(row.key, row.value)}
+                              className="min-h-[30px] px-2.5 rounded-lg border border-violet-300/20 bg-[#181e46] text-[11px] font-semibold text-amber-200 hover:border-amber-400/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                            >
+                              {copiedField === row.key ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-300" />
+                                  <span className="text-emerald-300">Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                  </div>
                 )}
               </div>
             )}
@@ -595,14 +710,20 @@ export function AddMoneyModal({
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleCopyText(row.key, row.value)}
+                        onClick={() => void handleCopyText(row.key, row.value)}
                         aria-label={`Copy ${row.label}`}
-                        className="min-h-[34px] min-w-[34px] rounded-lg border border-violet-300/20 bg-[#181e46] flex items-center justify-center text-amber-200 hover:border-amber-400/50 cursor-pointer shrink-0"
+                        className="min-h-[34px] px-2.5 rounded-lg border border-violet-300/20 bg-[#181e46] text-[11px] font-semibold inline-flex items-center gap-1 text-amber-200 hover:border-amber-400/50 cursor-pointer shrink-0"
                       >
                         {copiedField === row.key ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-300" />
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-300" />
+                            <span className="text-emerald-300">Copied</span>
+                          </>
                         ) : (
-                          <Copy className="w-3.5 h-3.5" />
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy</span>
+                          </>
                         )}
                       </button>
                     </div>
@@ -610,93 +731,138 @@ export function AddMoneyModal({
               </div>
             ) : (
               <div className="rounded-2xl bg-[#0a0d22]/90 border border-violet-300/18 p-4 flex flex-col items-center text-center gap-3">
-                {dynamicQrUrl && !qrFailed ? (
-                  <div className="p-3 bg-white rounded-2xl shadow-lg flex flex-col items-center">
-                    <img
-                      src={dynamicQrUrl}
-                      alt={`Dynamic UPI QR for ${formatINR(parsedAmount)}`}
-                      onError={() => setQrFailed(true)}
-                      className="h-48 w-48 object-contain"
-                    />
-                    <span className="text-[11px] font-mono font-semibold text-slate-700 mt-1">
-                      {formatINR(parsedAmount)} · ID: {txnRef}
-                    </span>
-                  </div>
-                ) : effectivePayment.qrImageAvailable && effectivePayment.qrImageUrl ? (
-                  <div className="p-2.5 bg-white rounded-2xl shadow-lg">
-                    <img
-                      src={effectivePayment.qrImageUrl}
-                      alt={`Payment QR code for ${effectivePayment.accountLabel}`}
-                      referrerPolicy="no-referrer"
-                      className="h-48 w-48 object-contain"
-                    />
-                  </div>
-                ) : (
-                  <div className="h-36 w-36 rounded-2xl border border-dashed border-violet-300/35 bg-[#121636]/60 flex flex-col items-center justify-center gap-2 px-3 text-center">
-                    <QrCode className="w-8 h-8 text-violet-300/80" />
-                    <p className="text-xs text-slate-300">
-                      Save a valid UPI ID in Admin Panel to generate dynamic QR codes.
-                    </p>
-                  </div>
-                )}
-
-                <div className="space-y-2 w-full">
-                  <p className="text-sm font-semibold text-white">{effectivePayment.accountLabel}</p>
-                  {hasUpiId && (
-                    <button
-                      type="button"
-                      onClick={handleCopyUpi}
-                      className="mx-auto min-h-[40px] px-3.5 rounded-xl border border-violet-300/20 bg-[#14193a] text-xs font-mono text-amber-200 hover:border-amber-400/50 transition inline-flex items-center gap-2 cursor-pointer"
-                    >
-                      <span>{trimmedUpiId}</span>
-                      {copiedUpi ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-300" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
+                {(() => {
+                  const hasAdminQr = Boolean(
+                    effectivePayment.qrImageAvailable && effectivePayment.qrImageUrl,
+                  );
+                  const showDynamic =
+                    Boolean(dynamicQrUrl && !qrFailed) && (!hasAdminQr || preferDynamicQr);
+                  const activeQrSrc = showDynamic
+                    ? dynamicQrUrl
+                    : hasAdminQr
+                      ? effectivePayment.qrImageUrl || ''
+                      : '';
+                  return (
+                    <>
+                      {hasAdminQr && dynamicQrUrl && !qrFailed && (
+                        <div className="inline-flex rounded-xl border border-violet-300/20 bg-[#121636] p-1 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setPreferDynamicQr(false)}
+                            className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer transition ${
+                              !preferDynamicQr
+                                ? 'bg-amber-500/25 text-amber-200'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            Official QR
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPreferDynamicQr(true)}
+                            className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer transition ${
+                              preferDynamicQr
+                                ? 'bg-amber-500/25 text-amber-200'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            Amount QR ({formatINR(parsedAmount)})
+                          </button>
+                        </div>
                       )}
-                    </button>
-                  )}
 
-                  {universalUpiUri && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                      <a
-                        href={universalUpiUri}
-                        className="min-h-[44px] px-3 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-100 inline-flex items-center justify-center gap-1.5"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        Open Any UPI App
-                      </a>
-                      <a
-                        href={phonePeUpiUri}
-                        className="min-h-[44px] px-3 rounded-xl border border-purple-400/40 bg-purple-600/20 hover:bg-purple-600/30 text-xs font-semibold text-purple-100 inline-flex items-center justify-center gap-1.5"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        Pay with PhonePe
-                      </a>
-                    </div>
-                  )}
+                      {activeQrSrc ? (
+                        <div className="p-3 bg-white rounded-2xl shadow-lg flex flex-col items-center">
+                          <img
+                            src={activeQrSrc}
+                            alt={`Payment QR code for ${effectivePayment.accountLabel}`}
+                            referrerPolicy="no-referrer"
+                            onError={() => {
+                              if (showDynamic) setQrFailed(true);
+                            }}
+                            className="h-48 w-48 object-contain"
+                          />
+                          <span className="text-[11px] font-mono font-semibold text-slate-700 mt-1">
+                            {formatINR(parsedAmount)} · ID: {txnRef}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="h-36 w-36 rounded-2xl border border-dashed border-violet-300/35 bg-[#121636]/60 flex flex-col items-center justify-center gap-2 px-3 text-center">
+                          <QrCode className="w-8 h-8 text-violet-300/80" />
+                          <p className="text-xs text-slate-300">
+                            No QR uploaded yet. Please check back shortly.
+                          </p>
+                        </div>
+                      )}
 
-                  {dynamicQrUrl && (
-                    <div className="flex justify-center">
-                      <a
-                        href={dynamicQrUrl}
-                        download={`studiowale-upi-${txnRef}.png`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-xs text-slate-300 hover:text-amber-300 inline-flex items-center gap-1.5 py-1"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        Save / Open QR Image
-                      </a>
-                    </div>
-                  )}
+                      <div className="space-y-2 w-full">
+                        <p className="text-sm font-semibold text-white">
+                          {effectivePayment.accountLabel || effectiveBank?.accountHolderName || 'Payment Account'}
+                        </p>
+                        {hasUpiId && (
+                          <button
+                            type="button"
+                            onClick={handleCopyUpi}
+                            className="mx-auto min-h-[40px] px-3.5 rounded-xl border border-violet-300/20 bg-[#14193a] text-xs font-mono text-amber-200 hover:border-amber-400/50 transition inline-flex items-center gap-2 cursor-pointer"
+                          >
+                            <span>{trimmedUpiId}</span>
+                            {copiedUpi ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-300" />
+                                <span className="font-sans text-[11px] text-emerald-300">Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span className="font-sans text-[11px]">Copy</span>
+                              </>
+                            )}
+                          </button>
+                        )}
 
-                  {effectivePayment.instructions && (
-                    <p className="text-xs text-slate-400 leading-relaxed pt-0.5">
-                      {effectivePayment.instructions}
-                    </p>
-                  )}
-                </div>
+                        {universalUpiUri && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                            <a
+                              href={universalUpiUri}
+                              className="min-h-[44px] px-3 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-100 inline-flex items-center justify-center gap-1.5"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              Open Any UPI App
+                            </a>
+                            <a
+                              href={phonePeUpiUri}
+                              className="min-h-[44px] px-3 rounded-xl border border-purple-400/40 bg-purple-600/20 hover:bg-purple-600/30 text-xs font-semibold text-purple-100 inline-flex items-center justify-center gap-1.5"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              Pay with PhonePe
+                            </a>
+                          </div>
+                        )}
+
+                        {activeQrSrc && (
+                          <div className="flex justify-center">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleDownloadQrImage(activeQrSrc, `studiowale-qr-${txnRef}`)
+                              }
+                              className="min-h-[38px] px-3.5 rounded-xl border border-violet-300/20 bg-[#121636] text-xs font-semibold text-slate-200 hover:border-amber-400/50 hover:text-amber-200 inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Download QR
+                            </button>
+                          </div>
+                        )}
+
+                        {effectivePayment.instructions && (
+                          <p className="text-xs text-slate-400 leading-relaxed pt-0.5">
+                            {effectivePayment.instructions}
+                          </p>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             )}
 

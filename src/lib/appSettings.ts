@@ -91,6 +91,25 @@ function safeHttpsOrEmpty(raw: unknown, maxLen = 600): string {
   return HTTPS_URL_REGEX.test(s) ? s : '';
 }
 
+const MAX_QR_DATA_URL_LENGTH = 450000;
+const QR_DATA_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+export function sanitizeQrImageUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:image/')) {
+    if (trimmed.length <= MAX_QR_DATA_URL_LENGTH && QR_DATA_URL_REGEX.test(trimmed)) {
+      return trimmed;
+    }
+    return '';
+  }
+  if (trimmed.startsWith('https://') || trimmed.startsWith('/api/')) {
+    return trimmed.slice(0, 2000);
+  }
+  return '';
+}
+
 export function sanitizeAdSettings(
   raw: Partial<AdSettings> | undefined | null,
   flatColumns?: {
@@ -312,7 +331,7 @@ export function normalizeAppSettingsSnapshot(data: Record<string, unknown>): App
   return {
     upiId: clampStr(data.upiId, 120),
     accountLabel: clampStr(data.accountLabel, 80) || 'STUDIO WALE HUB',
-    qrImageUrl: clampStr(data.qrImageUrl, 2000),
+    qrImageUrl: sanitizeQrImageUrl(data.qrImageUrl),
     instructions: clampStr(data.instructions, 500),
     bankDetails: sanitizeBankDetails(data.bankDetails as Partial<BankDetails>),
     offers: sanitizeOffers(data.offers),
@@ -372,7 +391,7 @@ function mapSupabaseRowToAppSettings(
   return {
     upiId: clampStr(row.upi_id ?? row.upiId ?? '', 120),
     accountLabel: clampStr(row.account_label ?? row.accountLabel ?? '', 80) || 'STUDIO WALE HUB',
-    qrImageUrl: clampStr(row.qr_image_url ?? row.qrImageUrl ?? '', 2000),
+    qrImageUrl: sanitizeQrImageUrl(row.qr_image_url ?? row.qrImageUrl ?? ''),
     instructions: clampStr(row.instructions ?? '', 500),
     bankDetails: sanitizeBankDetails((row.bank_details ?? row.bankDetails ?? {}) as Partial<BankDetails>),
     offers: sanitizeOffers(resolvedOffers),
@@ -511,45 +530,65 @@ async function fetchAppSettingsViaServerProxy(): Promise<AppSettingsDoc | null> 
   }
 }
 
+function getTimestampMs(raw: unknown): number {
+  if (typeof raw !== 'string' || !raw.trim()) return 0;
+  const ms = new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export async function fetchAppSettingsOnce(): Promise<AppSettingsDoc | null> {
-  try {
-    const [{ data, error }, { data: offerRows, error: offerErr }] = await Promise.all([
-      supabase
-        .from(APP_SETTINGS_COLLECTION)
-        .select('*')
-        .eq('id', APP_SETTINGS_DOC_ID)
-        .maybeSingle(),
-      supabase
-        .from(OFFERS_TABLE)
-        .select('*')
-        .order('created_at', { ascending: true }),
-    ]);
+  const [supaResult, proxied] = await Promise.all([
+    (async (): Promise<AppSettingsDoc | null> => {
+      try {
+        const [{ data, error }, { data: offerRows, error: offerErr }] = await Promise.all([
+          supabase
+            .from(APP_SETTINGS_COLLECTION)
+            .select('*')
+            .eq('id', APP_SETTINGS_DOC_ID)
+            .maybeSingle(),
+          supabase
+            .from(OFFERS_TABLE)
+            .select('*')
+            .order('created_at', { ascending: true }),
+        ]);
 
-    if (!error && data) {
-      const dedicatedOffers =
-        !offerErr && Array.isArray(offerRows)
-          ? sanitizeOffers(
-              offerRows.map((o: any) => ({
-                id: o.id,
-                title: o.title,
-                description: o.description,
-                badge: o.badge,
-                active: o.active,
-              })),
-            )
-          : undefined;
+        if (!error && data) {
+          const dedicatedOffers =
+            !offerErr && Array.isArray(offerRows)
+              ? sanitizeOffers(
+                  offerRows.map((o: any) => ({
+                    id: o.id,
+                    title: o.title,
+                    description: o.description,
+                    badge: o.badge,
+                    active: o.active,
+                  })),
+                )
+              : undefined;
 
-      const normalized = mapSupabaseRowToAppSettings(data as Record<string, any>, dedicatedOffers);
-      hasSharedSnapshot = true;
-      lastSharedSnapshot = normalized;
-      return normalized;
-    }
+          return mapSupabaseRowToAppSettings(data as Record<string, any>, dedicatedOffers);
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    })(),
+    fetchAppSettingsViaServerProxy(),
+  ]);
 
-    // Fall back transparently to the Supabase service_role backend endpoint
-    const proxied = await fetchAppSettingsViaServerProxy();
-    return proxied ?? lastSharedSnapshot;
-  } catch {
-    const proxied = await fetchAppSettingsViaServerProxy();
-    return proxied ?? lastSharedSnapshot;
+  let chosen: AppSettingsDoc | null = null;
+  if (supaResult && proxied) {
+    const supaMs = getTimestampMs(supaResult.updatedAt);
+    const proxyMs = getTimestampMs(proxied.updatedAt);
+    // Prefer whichever snapshot is newer so live updates reflect immediately even before cloud sync runs
+    chosen = proxyMs > supaMs ? proxied : supaResult;
+  } else {
+    chosen = supaResult ?? proxied ?? lastSharedSnapshot;
   }
+
+  if (chosen) {
+    hasSharedSnapshot = true;
+    lastSharedSnapshot = chosen;
+  }
+  return chosen;
 }

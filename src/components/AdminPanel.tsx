@@ -7,10 +7,13 @@ import {
   Banknote,
   Bell,
   Building2,
+  Check,
   CheckCircle2,
   Cloud,
   Coins,
+  Copy,
   CreditCard,
+  Download,
   ExternalLink,
   Gift,
   Headphones,
@@ -214,6 +217,8 @@ export function AdminPanel({
   const [qrImageUrl, setQrImageUrl] = useState('');
   const [bankDetails, setBankDetails] = useState<BankDetails>(EMPTY_BANK_DETAILS);
   const [pendingQrDataUrl, setPendingQrDataUrl] = useState<string | null>(null);
+  const [qrCompressionInfo, setQrCompressionInfo] = useState<string | null>(null);
+  const [copiedPreviewField, setCopiedPreviewField] = useState<string | null>(null);
   const [savingQr, setSavingQr] = useState(false);
 
   // Supabase Live Sync State
@@ -328,7 +333,8 @@ export function AdminPanel({
       setAccountLabel(data.paymentSettings.accountLabel || supaApp?.accountLabel || 'STUDIO WALE HUB');
       setInstructions(data.paymentSettings.instructions || supaApp?.instructions || '');
       setQrImageUrl(
-        data.paymentSettings.qrImageUrl?.startsWith('https://')
+        data.paymentSettings.qrImageUrl?.startsWith('https://') ||
+          data.paymentSettings.qrImageUrl?.startsWith('data:image/')
           ? data.paymentSettings.qrImageUrl
           : supaApp?.qrImageUrl || '',
       );
@@ -452,24 +458,121 @@ export function AdminPanel({
     setStatus((prev) => (prev ? { ...prev, authenticated: false } : null));
   }
 
-  function handleQrFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+  function compressImageToQrBase64(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 480;
+          let width = img.naturalWidth || img.width;
+          let height = img.naturalHeight || img.height;
+          if (width > maxDim || height > maxDim) {
+            const scale = Math.min(maxDim / width, maxDim / height);
+            width = Math.max(1, Math.round(width * scale));
+            height = Math.max(1, Math.round(height * scale));
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Could not initialize image compressor.'));
+            return;
+          }
+          // Fill white background so transparent PNG QR codes stay crisp & scannable
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+
+          const qualities = [0.82, 0.72, 0.6, 0.5];
+          let output = canvas.toDataURL('image/jpeg', 0.82);
+          for (const q of qualities) {
+            const candidate = canvas.toDataURL('image/jpeg', q);
+            output = candidate;
+            if (candidate.length <= 160000) break;
+          }
+          if (output.length > 420000) {
+            reject(new Error('QR image is still too large after compression. Try cropping tighter.'));
+            return;
+          }
+          resolve(output);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Failed to compress QR image.'));
+        } finally {
+          URL.revokeObjectURL(objectUrl);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Unable to read the selected image file.'));
+      };
+      img.src = objectUrl;
+    });
+  }
+
+  async function handleQrFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      setBanner({ type: 'err', text: 'Select a PNG, JPG, or WebP image file.' });
+      setBanner({ type: 'err', text: 'Select a PNG, JPG, or WebP QR code image.' });
       return;
     }
-    if (file.size > 2 * 1024 * 1024) {
-      setBanner({ type: 'err', text: 'QR code image must be under 2 MB.' });
+    if (file.size > 10 * 1024 * 1024) {
+      setBanner({ type: 'err', text: 'QR code image must be under 10 MB.' });
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPendingQrDataUrl(reader.result);
+    try {
+      const compressed = await compressImageToQrBase64(file);
+      const approxKb = Math.max(1, Math.round((compressed.length * 0.75) / 1024));
+      setPendingQrDataUrl(compressed);
+      setQrCompressionInfo(`Compressed & ready (~${approxKb} KB Base64) — click Save to publish live`);
+      setBanner({
+        type: 'ok',
+        text: `QR image compressed to ~${approxKb} KB. Click "Save / Update Payment Details" to make it live.`,
+      });
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not process the QR image.',
+      });
+    }
+  }
+
+  async function handlePreviewCopy(field: string, value: string) {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedPreviewField(field);
+      setTimeout(() => setCopiedPreviewField(null), 1600);
+    } catch {
+      // Ignore clipboard failure
+    }
+  }
+
+  async function handlePreviewDownloadQr(src: string) {
+    if (!src) return;
+    try {
+      let href = src;
+      let revoke = false;
+      if (!src.startsWith('data:')) {
+        const res = await fetch(src);
+        const blob = await res.blob();
+        href = URL.createObjectURL(blob);
+        revoke = true;
       }
-    };
-    reader.readAsDataURL(file);
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = 'payment-qr-code.jpg';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      if (revoke) URL.revokeObjectURL(href);
+    } catch {
+      // Fallback: open directly
+      window.open(src, '_blank', 'noopener,noreferrer');
+    }
   }
 
   const persistCloudSnapshot = useCallback(
@@ -562,45 +665,70 @@ export function AdminPanel({
     setSavingQr(true);
     setBanner(null);
     try {
+      const normalizedBank: BankDetails = {
+        accountHolderName: bankDetails.accountHolderName.trim(),
+        bankName: bankDetails.bankName.trim(),
+        accountNumber: bankDetails.accountNumber.trim(),
+        ifscCode: bankDetails.ifscCode.trim().toUpperCase(),
+        branchName: bankDetails.branchName.trim(),
+      };
+      const cleanUpi = upiId.trim();
+      const cleanLabel = accountLabel.trim() || normalizedBank.accountHolderName || 'STUDIO WALE HUB';
+      const cleanInstructions = instructions.trim();
+      const qrCandidate = removeQr ? '' : pendingQrDataUrl || qrImageUrl.trim();
+
       const [serverRes] = await Promise.all([
         saveAdminPaymentSettings(token, {
-          upiId,
-          accountLabel,
-          instructions,
-          qrImageUrl: removeQr ? '' : qrImageUrl.trim(),
-          qrDataUrl: pendingQrDataUrl || undefined,
+          upiId: cleanUpi,
+          accountLabel: cleanLabel,
+          instructions: cleanInstructions,
+          qrImageUrl: removeQr ? '' : qrCandidate,
+          qrDataUrl: !removeQr && pendingQrDataUrl ? pendingQrDataUrl : undefined,
           removeQr,
+          bankDetails: normalizedBank,
         }),
         saveAdminPaymentRules(token, paymentRules),
       ]);
-      setPendingQrDataUrl(null);
+
       const nextQrUrl = removeQr
         ? ''
-        : qrImageUrl.trim() ||
-          (serverRes.paymentSettings.qrImageUrl?.startsWith('https://')
-            ? serverRes.paymentSettings.qrImageUrl
+        : serverRes.paymentSettings.qrImageUrl ||
+          (qrCandidate.startsWith('data:image/') || qrCandidate.startsWith('https://')
+            ? qrCandidate
             : '');
-      if (removeQr) setQrImageUrl('');
 
+      setPendingQrDataUrl(null);
+      setQrCompressionInfo(null);
+      setBankDetails(normalizedBank);
+      setUpiId(cleanUpi);
+      setAccountLabel(cleanLabel);
+      setInstructions(cleanInstructions);
+      setQrImageUrl(nextQrUrl);
+
+      // Persist full snapshot to server/Supabase sync endpoint as well
       await persistCloudSnapshot({
-        upiId: upiId.trim(),
-        accountLabel: accountLabel.trim() || 'STUDIO WALE HUB',
-        instructions: instructions.trim(),
+        upiId: cleanUpi,
+        accountLabel: cleanLabel,
+        instructions: cleanInstructions,
         qrImageUrl: nextQrUrl,
-        bankDetails,
+        bankDetails: normalizedBank,
         paymentRules,
-      });
+      }).catch(() => undefined);
+
       setCloudLoaded(true);
-      setBanner({
-        type: 'ok',
-        text: removeQr
-          ? 'QR removed and saved permanently to Supabase.'
-          : 'UPI, QR URL, Bank Details & Payment Rules saved permanently to Supabase.',
-      });
+      const successText = removeQr
+        ? 'QR removed and payment details updated live for all users.'
+        : serverRes.savedToSupabase
+          ? 'Payment details, UPI ID, Bank Account & QR Code saved permanently to Supabase and live for all users!'
+          : 'Payment details, UPI ID, Bank Account & QR Code saved and live for all users!';
+      setBanner({ type: 'ok', text: successText });
       await loadOverview();
       onPublicDataChanged();
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not save QR settings.' });
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not save payment settings.',
+      });
     } finally {
       setSavingQr(false);
     }
@@ -1499,7 +1627,7 @@ export function AdminPanel({
             { id: 'withdrawals', label: 'Withdrawals', icon: Banknote },
             { id: 'orders', label: 'Orders & Refunds', icon: RotateCcw },
             { id: 'services', label: 'Services & Prices', icon: Plus },
-            { id: 'qr', label: 'UPI / QR / Bank', icon: QrCode },
+            { id: 'qr', label: 'Payment Settings', icon: QrCode },
             { id: 'offers', label: 'Offers', icon: Sparkles },
             { id: 'ads', label: 'Rewards & Ads', icon: Megaphone },
             { id: 'notifications', label: 'Notifications', icon: Bell },
@@ -2033,256 +2161,410 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* Section: Payment UPI / QR / Bank Details (Supabase app_settings) */}
-      {section === 'qr' && overview && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-          <form onSubmit={(e) => handleSavePaymentSettings(e, false)} className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
-            <h2 className="text-lg font-semibold text-white">UPI, QR Code &amp; Bank Details</h2>
-
-            <div className="flex flex-col items-center gap-3 p-4 rounded-2xl bg-[#0a0d22]/85 border border-violet-300/18">
-              {pendingQrDataUrl ||
-              qrImageUrl.startsWith('https://') ||
-              (overview.paymentSettings.qrImageAvailable && overview.paymentSettings.qrImageUrl) ? (
-                <div className="p-2 bg-white rounded-2xl">
-                  <img
-                    src={
-                      pendingQrDataUrl ||
-                      (qrImageUrl.startsWith('https://')
-                        ? qrImageUrl
-                        : overview.paymentSettings.qrImageUrl || '')
-                    }
-                    alt="Current payment QR preview"
-                    referrerPolicy="no-referrer"
-                    className="h-48 w-48 object-contain"
-                  />
-                </div>
-              ) : (
-                <div className="h-40 w-40 rounded-2xl border border-dashed border-violet-300/35 flex flex-col items-center justify-center gap-2 text-slate-400">
-                  <QrCode className="w-8 h-8" />
-                  <span className="text-xs">No QR configured</span>
-                </div>
-              )}
-
-              <label className="min-h-[44px] px-4 rounded-xl border border-amber-400/45 bg-amber-500/14 text-xs font-semibold text-amber-200 hover:bg-amber-500/24 inline-flex items-center gap-2 cursor-pointer">
-                <Upload className="w-4 h-4" />
-                Upload PNG / JPG / WebP
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={handleQrFileChange}
-                  className="hidden"
-                />
-              </label>
-            </div>
-
-            <div>
-              <label htmlFor="qr-url" className="block text-xs font-medium text-slate-300 mb-1">
-                Permanent QR Code Image URL (https:// — saved in Supabase)
-              </label>
-              <input
-                id="qr-url"
-                type="url"
-                value={qrImageUrl}
-                onChange={(e) => setQrImageUrl(e.target.value)}
-                placeholder="https://your-image-host.com/qr-code.png"
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="qr-label" className="block text-xs font-medium text-slate-300 mb-1">
-                Account Label
-              </label>
-              <input
-                id="qr-label"
-                type="text"
-                value={accountLabel}
-                onChange={(e) => setAccountLabel(e.target.value)}
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="qr-upi" className="block text-xs font-medium text-slate-300 mb-1">
-                UPI ID (shown under QR &amp; direct PhonePe / UPI pay)
-              </label>
-              <input
-                id="qr-upi"
-                type="text"
-                value={upiId}
-                onChange={(e) => setUpiId(e.target.value)}
-                placeholder="yourname@ybl"
-                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="qr-instructions" className="block text-xs font-medium text-slate-300 mb-1">
-                Customer Instructions
-              </label>
-              <textarea
-                id="qr-instructions"
-                rows={3}
-                value={instructions}
-                onChange={(e) => setInstructions(e.target.value)}
-                className="input-dark w-full p-3.5 rounded-xl text-sm"
-              />
-            </div>
-
-            <div className="pt-3 border-t border-violet-300/14 space-y-3">
-              <div className="flex items-center gap-2 text-sm font-semibold text-emerald-200">
-                <Building2 className="w-4 h-4" />
-                <span>Bank Transfer Details (optional · saved in Supabase)</span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      {/* Section: Payment Settings (Bank Account, UPI ID, Compressed Base64 QR & Live Preview) */}
+      {section === 'qr' && overview && (() => {
+        const previewQrSrc =
+          pendingQrDataUrl ||
+          (qrImageUrl.startsWith('data:image/') || qrImageUrl.startsWith('https://')
+            ? qrImageUrl
+            : overview.paymentSettings.qrImageAvailable && overview.paymentSettings.qrImageUrl
+              ? overview.paymentSettings.qrImageUrl
+              : '');
+        const isBase64Qr = qrImageUrl.startsWith('data:image/');
+        const previewQrKb = previewQrSrc.startsWith('data:image/')
+          ? Math.max(1, Math.round((previewQrSrc.length * 0.75) / 1024))
+          : null;
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+            <form
+              onSubmit={(e) => handleSavePaymentSettings(e, false)}
+              className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-2">
                 <div>
-                  <label htmlFor="bank-holder" className="block text-xs font-medium text-slate-300 mb-1">
-                    Account Holder Name
-                  </label>
-                  <input
-                    id="bank-holder"
-                    type="text"
-                    maxLength={100}
-                    value={bankDetails.accountHolderName}
-                    onChange={(e) =>
-                      setBankDetails((prev) => ({ ...prev, accountHolderName: e.target.value }))
-                    }
-                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="bank-name" className="block text-xs font-medium text-slate-300 mb-1">
-                    Bank Name
-                  </label>
-                  <input
-                    id="bank-name"
-                    type="text"
-                    maxLength={100}
-                    value={bankDetails.bankName}
-                    onChange={(e) =>
-                      setBankDetails((prev) => ({ ...prev, bankName: e.target.value }))
-                    }
-                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="bank-acc" className="block text-xs font-medium text-slate-300 mb-1">
-                    Account Number
-                  </label>
-                  <input
-                    id="bank-acc"
-                    type="text"
-                    maxLength={40}
-                    value={bankDetails.accountNumber}
-                    onChange={(e) =>
-                      setBankDetails((prev) => ({ ...prev, accountNumber: e.target.value }))
-                    }
-                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="bank-ifsc" className="block text-xs font-medium text-slate-300 mb-1">
-                    IFSC Code
-                  </label>
-                  <input
-                    id="bank-ifsc"
-                    type="text"
-                    maxLength={20}
-                    value={bankDetails.ifscCode}
-                    onChange={(e) =>
-                      setBankDetails((prev) => ({ ...prev, ifscCode: e.target.value.toUpperCase() }))
-                    }
-                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono uppercase"
-                  />
+                  <h2 className="text-lg font-semibold text-white">Payment Settings</h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Update Bank Account, UPI ID &amp; QR Code. Changes appear live on every user&apos;s Deposit screen.
+                  </p>
                 </div>
               </div>
+
+              {/* QR Upload & Compression */}
+              <div className="flex flex-col items-center gap-3 p-4 rounded-2xl bg-[#0a0d22]/85 border border-violet-300/18">
+                {previewQrSrc ? (
+                  <div className="p-2.5 bg-white rounded-2xl shadow-lg">
+                    <img
+                      src={previewQrSrc}
+                      alt="Payment QR preview"
+                      referrerPolicy="no-referrer"
+                      className="h-44 w-44 object-contain"
+                    />
+                  </div>
+                ) : (
+                  <div className="h-40 w-40 rounded-2xl border border-dashed border-violet-300/35 flex flex-col items-center justify-center gap-2 text-slate-400">
+                    <QrCode className="w-8 h-8" />
+                    <span className="text-xs text-center px-2">No QR uploaded yet</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <label className="min-h-[42px] px-4 rounded-xl border border-amber-400/45 bg-amber-500/14 text-xs font-semibold text-amber-200 hover:bg-amber-500/24 inline-flex items-center gap-2 cursor-pointer">
+                    <Upload className="w-4 h-4" />
+                    Upload QR from Gallery
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleQrFileChange}
+                      className="hidden"
+                    />
+                  </label>
+                  {previewQrSrc && (
+                    <button
+                      type="button"
+                      disabled={savingQr}
+                      onClick={(e) => handleSavePaymentSettings(e, true)}
+                      className="min-h-[42px] px-3.5 rounded-xl border border-rose-400/35 bg-rose-500/12 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                    >
+                      Remove QR
+                    </button>
+                  )}
+                </div>
+
+                {qrCompressionInfo ? (
+                  <p className="text-[11px] text-amber-200 text-center">{qrCompressionInfo}</p>
+                ) : previewQrKb ? (
+                  <p className="text-[11px] text-emerald-300 text-center">
+                    Stored cleanly as compressed Base64 (~{previewQrKb} KB) · GitHub-safe
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-400 text-center">
+                    PNG / JPG / WebP auto-compressed to lightweight Base64 in database
+                  </p>
+                )}
+              </div>
+
+              {/* Optional HTTPS URL */}
               <div>
-                <label htmlFor="bank-branch" className="block text-xs font-medium text-slate-300 mb-1">
-                  Branch Name
+                <label htmlFor="qr-url" className="block text-xs font-medium text-slate-300 mb-1">
+                  Or External QR Image URL (optional https://)
                 </label>
                 <input
-                  id="bank-branch"
-                  type="text"
-                  maxLength={100}
-                  value={bankDetails.branchName}
-                  onChange={(e) =>
-                    setBankDetails((prev) => ({ ...prev, branchName: e.target.value }))
+                  id="qr-url"
+                  type="url"
+                  value={isBase64Qr ? '' : qrImageUrl}
+                  onChange={(e) => {
+                    setPendingQrDataUrl(null);
+                    setQrCompressionInfo(null);
+                    setQrImageUrl(e.target.value);
+                  }}
+                  placeholder={
+                    isBase64Qr
+                      ? 'Using uploaded Base64 QR (paste https:// URL to replace)'
+                      : 'https://your-image-host.com/qr-code.png'
                   }
-                  className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
                 />
               </div>
-            </div>
 
-            <div className="pt-3 border-t border-violet-300/14 space-y-3">
-              <div className="text-sm font-semibold text-amber-200">
-                Withdrawal &amp; Ad Reward Rules (saved in Supabase)
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="pay-min-withdraw" className="block text-xs font-medium text-slate-300 mb-1">
-                    Minimum Withdrawal (₹)
-                  </label>
-                  <input
-                    id="pay-min-withdraw"
-                    type="number"
-                    min={0}
-                    max={1000000}
-                    step="1"
-                    value={paymentRules.minWithdrawal}
-                    onChange={(e) =>
-                      setPaymentRules((prev) => ({
-                        ...prev,
-                        minWithdrawal: Math.max(0, Number(e.target.value) || 0),
-                      }))
-                    }
-                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
-                  />
+              {/* Bank Account Details */}
+              <div className="pt-3 border-t border-violet-300/14 space-y-3">
+                <div className="flex items-center gap-2 text-sm font-semibold text-emerald-200">
+                  <Building2 className="w-4 h-4" />
+                  <span>Bank Account Details</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="bank-holder" className="block text-xs font-medium text-slate-300 mb-1">
+                      Account Holder Name
+                    </label>
+                    <input
+                      id="bank-holder"
+                      type="text"
+                      maxLength={100}
+                      placeholder="Enter account holder name"
+                      value={bankDetails.accountHolderName}
+                      onChange={(e) =>
+                        setBankDetails((prev) => ({ ...prev, accountHolderName: e.target.value }))
+                      }
+                      className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="bank-name" className="block text-xs font-medium text-slate-300 mb-1">
+                      Bank Name
+                    </label>
+                    <input
+                      id="bank-name"
+                      type="text"
+                      maxLength={100}
+                      placeholder="Enter bank name"
+                      value={bankDetails.bankName}
+                      onChange={(e) =>
+                        setBankDetails((prev) => ({ ...prev, bankName: e.target.value }))
+                      }
+                      className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="bank-acc" className="block text-xs font-medium text-slate-300 mb-1">
+                      Account Number
+                    </label>
+                    <input
+                      id="bank-acc"
+                      type="text"
+                      maxLength={40}
+                      placeholder="Enter bank account number"
+                      value={bankDetails.accountNumber}
+                      onChange={(e) =>
+                        setBankDetails((prev) => ({ ...prev, accountNumber: e.target.value }))
+                      }
+                      className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="bank-ifsc" className="block text-xs font-medium text-slate-300 mb-1">
+                      IFSC Code
+                    </label>
+                    <input
+                      id="bank-ifsc"
+                      type="text"
+                      maxLength={20}
+                      placeholder="e.g. CNRB0000000"
+                      value={bankDetails.ifscCode}
+                      onChange={(e) =>
+                        setBankDetails((prev) => ({ ...prev, ifscCode: e.target.value.toUpperCase() }))
+                      }
+                      className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono uppercase"
+                    />
+                  </div>
                 </div>
                 <div>
-                  <label htmlFor="pay-coins-per-ad" className="block text-xs font-medium text-slate-300 mb-1">
-                    Reward Coins per Ad Watched
+                  <label htmlFor="bank-branch" className="block text-xs font-medium text-slate-300 mb-1">
+                    Branch Name (optional)
                   </label>
                   <input
-                    id="pay-coins-per-ad"
-                    type="number"
-                    min={0}
-                    max={100000}
-                    step="1"
-                    value={paymentRules.rewardCoinsPerAd}
+                    id="bank-branch"
+                    type="text"
+                    maxLength={100}
+                    placeholder="Branch location"
+                    value={bankDetails.branchName}
                     onChange={(e) =>
-                      setPaymentRules((prev) => ({
-                        ...prev,
-                        rewardCoinsPerAd: Math.max(0, Math.round(Number(e.target.value) || 0)),
-                      }))
+                      setBankDetails((prev) => ({ ...prev, branchName: e.target.value }))
                     }
-                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                    className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
                   />
                 </div>
               </div>
-            </div>
 
-            <div className="flex flex-wrap gap-2.5">
+              {/* UPI ID & Display Label */}
+              <div className="pt-3 border-t border-violet-300/14 space-y-3">
+                <div>
+                  <label htmlFor="qr-upi" className="block text-xs font-medium text-slate-300 mb-1">
+                    UPI ID (e.g., name@upi)
+                  </label>
+                  <input
+                    id="qr-upi"
+                    type="text"
+                    value={upiId}
+                    onChange={(e) => setUpiId(e.target.value)}
+                    placeholder="name@upi"
+                    className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="qr-label" className="block text-xs font-medium text-slate-300 mb-1">
+                    Display Name / Account Label
+                  </label>
+                  <input
+                    id="qr-label"
+                    type="text"
+                    value={accountLabel}
+                    onChange={(e) => setAccountLabel(e.target.value)}
+                    placeholder="Shown under QR code"
+                    className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="qr-instructions" className="block text-xs font-medium text-slate-300 mb-1">
+                    Customer Instructions
+                  </label>
+                  <textarea
+                    id="qr-instructions"
+                    rows={3}
+                    value={instructions}
+                    onChange={(e) => setInstructions(e.target.value)}
+                    placeholder="Instructions shown on the Deposit screen..."
+                    className="input-dark w-full p-3.5 rounded-xl text-sm"
+                  />
+                </div>
+              </div>
+
+              {/* Withdrawal & Reward Rules */}
+              <div className="pt-3 border-t border-violet-300/14 space-y-3">
+                <div className="text-sm font-semibold text-amber-200">
+                  Withdrawal &amp; Ad Reward Rules
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="pay-min-withdraw" className="block text-xs font-medium text-slate-300 mb-1">
+                      Minimum Withdrawal (₹)
+                    </label>
+                    <input
+                      id="pay-min-withdraw"
+                      type="number"
+                      min={0}
+                      max={1000000}
+                      step="1"
+                      value={paymentRules.minWithdrawal}
+                      onChange={(e) =>
+                        setPaymentRules((prev) => ({
+                          ...prev,
+                          minWithdrawal: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="pay-coins-per-ad" className="block text-xs font-medium text-slate-300 mb-1">
+                      Reward Coins per Ad Watched
+                    </label>
+                    <input
+                      id="pay-coins-per-ad"
+                      type="number"
+                      min={0}
+                      max={100000}
+                      step="1"
+                      value={paymentRules.rewardCoinsPerAd}
+                      onChange={(e) =>
+                        setPaymentRules((prev) => ({
+                          ...prev,
+                          rewardCoinsPerAd: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                        }))
+                      }
+                      className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+
               <button
                 type="submit"
                 disabled={savingQr}
-                className="gold-button flex-1 min-h-[48px] px-5 rounded-2xl text-sm font-bold cursor-pointer disabled:opacity-50"
+                className="gold-button w-full min-h-[50px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
-                {savingQr ? 'Saving...' : 'Save Permanently'}
+                <Save className="w-4 h-4" />
+                <span>{savingQr ? 'Saving...' : 'Save / Update Payment Details'}</span>
               </button>
-              {(qrImageUrl || overview.paymentSettings.qrImageAvailable) && (
-                <button
-                  type="button"
-                  disabled={savingQr}
-                  onClick={(e) => handleSavePaymentSettings(e, true)}
-                  className="min-h-[48px] px-4 rounded-2xl border border-rose-400/35 bg-rose-500/12 text-sm font-semibold text-rose-200 cursor-pointer"
-                >
-                  Remove QR
-                </button>
-              )}
-            </div>
-          </form>
+            </form>
 
-          {!status?.envManaged && (
+            {/* Right column: Live User Preview Card + Optional Admin Password */}
+            <div className="space-y-5">
+              <div className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-lg font-semibold text-white">Live Preview (User Deposit Screen)</h2>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Verify how your saved QR code &amp; bank details look to users.
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg border border-emerald-400/35 bg-emerald-500/15 text-emerald-300 shrink-0">
+                    {pendingQrDataUrl ? 'Unsaved Preview' : 'Saved'}
+                  </span>
+                </div>
+
+                <div className="rounded-2xl bg-[#0a0d22]/90 border border-violet-300/18 p-4 flex flex-col items-center gap-3">
+                  {previewQrSrc ? (
+                    <>
+                      <div className="p-2.5 bg-white rounded-2xl shadow-lg">
+                        <img
+                          src={previewQrSrc}
+                          alt="Live saved payment QR"
+                          referrerPolicy="no-referrer"
+                          className="h-44 w-44 object-contain"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handlePreviewDownloadQr(previewQrSrc)}
+                        className="min-h-[38px] px-3.5 rounded-xl border border-violet-300/25 bg-[#121636] text-xs font-semibold text-slate-200 hover:border-amber-400/50 inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download QR
+                      </button>
+                    </>
+                  ) : (
+                    <div className="h-32 w-32 rounded-2xl border border-dashed border-violet-300/30 flex flex-col items-center justify-center gap-1.5 text-slate-400">
+                      <QrCode className="w-7 h-7" />
+                      <span className="text-[11px]">No QR saved</span>
+                    </div>
+                  )}
+
+                  <div className="w-full space-y-2 pt-1">
+                    {(
+                      [
+                        { key: 'upi', label: 'UPI ID', value: upiId.trim() },
+                        { key: 'holder', label: 'Account Holder', value: bankDetails.accountHolderName.trim() },
+                        { key: 'bank', label: 'Bank Name', value: bankDetails.bankName.trim() },
+                        { key: 'account', label: 'Account Number', value: bankDetails.accountNumber.trim() },
+                        { key: 'ifsc', label: 'IFSC Code', value: bankDetails.ifscCode.trim() },
+                        { key: 'branch', label: 'Branch', value: bankDetails.branchName.trim() },
+                      ] as const
+                    )
+                      .filter((r) => r.value)
+                      .map((row) => (
+                        <div
+                          key={row.key}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-violet-300/14 bg-[#121636]/75 px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-[10px] uppercase tracking-wide text-slate-400">{row.label}</p>
+                            <p className="text-xs font-mono font-semibold text-white truncate">
+                              {row.value}
+                            </p>
+                          </div>
+                          {(row.key === 'upi' || row.key === 'account' || row.key === 'ifsc') && (
+                            <button
+                              type="button"
+                              onClick={() => void handlePreviewCopy(row.key, row.value)}
+                              className="min-h-[32px] px-2.5 rounded-lg border border-violet-300/20 bg-[#181e46] text-[11px] font-semibold text-amber-200 hover:border-amber-400/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                            >
+                              {copiedPreviewField === row.key ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-300" />
+                                  <span className="text-emerald-300">Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+
+                    {!upiId.trim() &&
+                      !bankDetails.accountHolderName.trim() &&
+                      !bankDetails.accountNumber.trim() && (
+                        <p className="text-xs text-slate-400 text-center py-2">
+                          No payment details entered yet. Fill the form and click Save.
+                        </p>
+                      )}
+                  </div>
+                </div>
+
+                {overview.paymentSettings.updatedAt && (
+                  <p className="text-[11px] text-slate-500 text-right">
+                    Last updated: {formatDateTime(overview.paymentSettings.updatedAt)}
+                  </p>
+                )}
+              </div>
+
+              {!status?.envManaged && (
             <form onSubmit={handlePasswordChange} className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
               <h2 className="text-lg font-semibold text-white">Change Admin Password</h2>
               <div>
@@ -2319,9 +2601,11 @@ export function AdminPanel({
                 Update Password
               </button>
             </form>
-          )}
-        </div>
-      )}
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Section: Promotional Offers (saved permanently in Supabase app_settings) */}
       {section === 'offers' && (
