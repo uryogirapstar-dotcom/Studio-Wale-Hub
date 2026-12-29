@@ -19,6 +19,7 @@ import {
   Headphones,
   History,
   LogOut,
+  Mail,
   Megaphone,
   Plus,
   QrCode,
@@ -66,7 +67,6 @@ import {
   fetchSupabaseStatus,
   formatDateTime,
   formatINR,
-  loginAdmin,
   logoutAdmin,
   refundAdminOrder,
   rejectAdminPayment,
@@ -77,13 +77,13 @@ import {
   saveAdminPaymentSettings,
   saveAdminReferralSettings,
   saveAdminSupportSettings,
-  setupAdminPassword,
   syncAdminServicesFromCloud,
   triggerSupabaseSync,
   updateAdminOrder,
   updateAdminService,
   updateAdminTicket,
 } from '../lib/api';
+import type { Session } from '@supabase/supabase-js';
 import {
   APP_VERSION_CODE,
   DEFAULT_AD_SETTINGS,
@@ -95,7 +95,11 @@ import {
   sanitizeAdSettings,
   sanitizeBroadcastNotification,
 } from '../lib/appSettings';
-import { ADMIN_OWNER_EMAIL } from '../lib/supabase';
+import { ADMIN_OWNER_EMAIL, supabase } from '../lib/supabase';
+import {
+  fetchSupabaseAdminOverview,
+  saveSupabaseDirectAppSettings,
+} from '../lib/supabaseAdmin';
 import { AdminAuthScreen } from './AdminAuthScreen';
 import {
   PLATFORM_META,
@@ -179,7 +183,11 @@ export function AdminPanel({
 }: AdminPanelProps) {
   const [status, setStatus] = useState<AdminStatusResponse | null>(null);
   const [checking, setChecking] = useState(true);
+  const [supaSession, setSupaSession] = useState<Session | null>(null);
+  const [supaAuthReady, setSupaAuthReady] = useState(false);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
   const [section, setSectionState] = useState<AdminSection>(() => loadSavedAdminSection());
@@ -309,21 +317,99 @@ export function AdminPanel({
         onTokenChange(null);
       }
     } catch {
-      setAuthError('Unable to check admin status.');
+      // In standalone APK (https://localhost) there is no local backend server.
+      // Silently stay on direct Supabase Auth without showing an error banner.
+      setStatus(null);
     } finally {
       setChecking(false);
     }
   }, [token, onTokenChange]);
 
+  const isOwnerEmail = useCallback((email?: string | null) => {
+    return (email || '').trim().toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase();
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!active) return;
+        const session = data.session;
+        if (session && !isOwnerEmail(session.user?.email)) {
+          supabase.auth.signOut().catch(() => undefined);
+          setSupaSession(null);
+          setAuthError(`Access denied. Only ${ADMIN_OWNER_EMAIL} is authorized.`);
+        } else {
+          setSupaSession(session ?? null);
+        }
+        setSupaAuthReady(true);
+      })
+      .catch(() => {
+        if (active) setSupaAuthReady(true);
+      });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      if (event === 'PASSWORD_RECOVERY') {
+        if (!session || isOwnerEmail(session.user?.email)) {
+          setSupaSession(session ?? null);
+          setIsPasswordRecovery(true);
+          setAuthError(null);
+          setAuthNotice('Reset link verified! Set your new Admin password below.');
+        }
+        return;
+      }
+      if (event === 'SIGNED_OUT') {
+        setSupaSession(null);
+        setIsPasswordRecovery(false);
+        return;
+      }
+      if (session && !isOwnerEmail(session.user?.email)) {
+        supabase.auth.signOut().catch(() => undefined);
+        setSupaSession(null);
+        setAuthError(`Access denied. Only ${ADMIN_OWNER_EMAIL} is authorized.`);
+        return;
+      }
+      setSupaSession(session ?? null);
+    });
+
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [isOwnerEmail]);
+
   const loadOverview = useCallback(async () => {
-    if (!token) return;
+    if (!token && !supaSession) return;
     setLoadingOverview(true);
     try {
-      const [data, supaApp, supaStat] = await Promise.all([
-        fetchAdminOverview(token),
-        fetchAppSettingsOnce().catch(() => null),
-        fetchSupabaseStatus(token).catch(() => null),
-      ]);
+      let data: AdminOverviewResponse;
+      let supaStat: Awaited<ReturnType<typeof fetchSupabaseStatus>> | null = null;
+      let usedDirectSupabase = false;
+
+      const supaApp = await fetchAppSettingsOnce().catch(() => null);
+
+      if (token) {
+        try {
+          const [serverData, serverSupaStat] = await Promise.all([
+            fetchAdminOverview(token),
+            fetchSupabaseStatus(token).catch(() => null),
+          ]);
+          data = serverData;
+          supaStat = serverSupaStat;
+        } catch (err) {
+          if (err instanceof Error && err.message.toLowerCase().includes('authentication')) {
+            onTokenChange(null);
+          }
+          if (!supaSession) throw err;
+          data = await fetchSupabaseAdminOverview();
+          usedDirectSupabase = true;
+        }
+      } else {
+        data = await fetchSupabaseAdminOverview();
+        usedDirectSupabase = true;
+      }
 
       setOverview(data);
 
@@ -343,11 +429,7 @@ export function AdminPanel({
           ? { ...EMPTY_BANK_DETAILS, ...data.bankDetails }
           : supaApp?.bankDetails ?? EMPTY_BANK_DETAILS,
       );
-      setOffers(
-        Array.isArray(data.offers)
-          ? data.offers
-          : supaApp?.offers ?? [],
-      );
+      setOffers(Array.isArray(data.offers) ? data.offers : supaApp?.offers ?? []);
       const rawAds =
         data.adSettings && Object.keys(data.adSettings).length > 0
           ? data.adSettings
@@ -373,7 +455,12 @@ export function AdminPanel({
       setRefPercent(String(data.referralSettings.commissionPercent));
       setRefMinDeposit(String(data.referralSettings.minDepositForBonus));
 
-      if (supaStat?.ok && supaStat.connected) {
+      if (usedDirectSupabase) {
+        setSupabaseConnected(true);
+        setCloudSyncInfo(
+          `Supabase Cloud Direct: ${data.customers.length} users · ${data.orders.length} orders · ${data.payments.length} payments`,
+        );
+      } else if (supaStat?.ok && supaStat.connected) {
         setSupabaseConnected(true);
         setCloudSyncInfo(
           `Supabase Live Sync: ${supaStat.totalUsers} users · ${supaStat.totalOrders} orders · ${supaStat.totalPayments} payments`,
@@ -395,53 +482,159 @@ export function AdminPanel({
     } finally {
       setLoadingOverview(false);
     }
-  }, [token, onTokenChange, setBanner]);
+  }, [token, supaSession, onTokenChange, setBanner]);
 
   useEffect(() => {
     loadStatus();
   }, [loadStatus]);
 
   useEffect(() => {
-    if (token && status?.authenticated) {
+    if ((token && status?.authenticated) || supaSession) {
       loadOverview();
     }
-  }, [token, status?.authenticated, loadOverview]);
+  }, [token, status?.authenticated, supaSession, loadOverview]);
 
-  async function handleSetupPassword(nextPass: string, nextConfirm: string): Promise<boolean> {
+  async function handleSupabaseSignIn(email: string, password: string): Promise<boolean> {
     setAuthError(null);
-    const hasMix = /[A-Z]/.test(nextPass) && /[a-z]/.test(nextPass) && /[0-9]/.test(nextPass);
-    if (nextPass.length < 10 || !hasMix) {
-      setAuthError('Use at least 10 characters with uppercase, lowercase, and a number.');
-      return false;
-    }
-    if (nextPass !== nextConfirm) {
-      setAuthError('Passwords do not match.');
+    setAuthNotice(null);
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isOwnerEmail(cleanEmail)) {
+      setAuthError(`Only authorized owner email (${ADMIN_OWNER_EMAIL}) can sign in.`);
       return false;
     }
     setAuthBusy(true);
     try {
-      const res = await setupAdminPassword(nextPass);
-      onTokenChange(res.token);
-      setStatus({ configured: true, envManaged: false, authenticated: true });
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
+      });
+      if (error) {
+        setAuthError(error.message || 'Sign in failed. Check email/password or use Forgot Password.');
+        return false;
+      }
+      setSupaSession(data.session ?? null);
+      setIsPasswordRecovery(false);
       return true;
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Setup failed.');
+      setAuthError(err instanceof Error ? err.message : 'Sign in failed.');
       return false;
     } finally {
       setAuthBusy(false);
     }
   }
 
-  async function handleLoginPassword(nextPass: string): Promise<boolean> {
+  async function handleSupabaseSignUp(
+    email: string,
+    password: string,
+    confirmPassword: string,
+  ): Promise<boolean> {
     setAuthError(null);
+    setAuthNotice(null);
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isOwnerEmail(cleanEmail)) {
+      setAuthError(`Only authorized owner email (${ADMIN_OWNER_EMAIL}) can create the Admin account.`);
+      return false;
+    }
+    if (password.length < 8) {
+      setAuthError('Password must be at least 8 characters.');
+      return false;
+    }
+    if (password !== confirmPassword) {
+      setAuthError('Passwords do not match.');
+      return false;
+    }
     setAuthBusy(true);
     try {
-      const res = await loginAdmin(nextPass);
-      onTokenChange(res.token);
-      setStatus((prev) => (prev ? { ...prev, authenticated: true } : null));
+      const redirectTo =
+        window.location.origin + (window.location.pathname.startsWith('/admin') ? '/admin' : '/');
+      const { data, error } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password,
+        options: { emailRedirectTo: redirectTo },
+      });
+      if (error) {
+        setAuthError(error.message || 'Account setup failed.');
+        return false;
+      }
+      if (data.session) {
+        setSupaSession(data.session);
+        setAuthNotice('Admin account created and signed in!');
+      } else {
+        setAuthNotice(
+          `Confirmation email sent to ${cleanEmail}. Check your inbox, verify your email, and then Sign In.`,
+        );
+      }
       return true;
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Login failed.');
+      setAuthError(err instanceof Error ? err.message : 'Account setup failed.');
+      return false;
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleSupabaseForgotPassword(email: string): Promise<boolean> {
+    setAuthError(null);
+    setAuthNotice(null);
+    const cleanEmail = (email || ADMIN_OWNER_EMAIL).trim().toLowerCase();
+    if (!isOwnerEmail(cleanEmail)) {
+      setAuthError(`Only authorized owner email (${ADMIN_OWNER_EMAIL}) can request a password reset.`);
+      return false;
+    }
+    setAuthBusy(true);
+    try {
+      const redirectTo =
+        window.location.origin + (window.location.pathname.startsWith('/admin') ? '/admin' : '/');
+      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, { redirectTo });
+      if (error) {
+        setAuthError(error.message || 'Could not send password reset email.');
+        return false;
+      }
+      const msg = `Password reset link sent to ${cleanEmail}. Check your inbox (and Spam folder).`;
+      setAuthNotice(msg);
+      if (supaSession || (token && status?.authenticated)) {
+        setBanner({ type: 'ok', text: msg });
+      }
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not send password reset email.';
+      setAuthError(msg);
+      if (supaSession || (token && status?.authenticated)) {
+        setBanner({ type: 'err', text: msg });
+      }
+      return false;
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleSupabaseUpdatePassword(
+    newPassword: string,
+    confirmPassword: string,
+  ): Promise<boolean> {
+    setAuthError(null);
+    setAuthNotice(null);
+    if (newPassword.length < 8) {
+      setAuthError('New password must be at least 8 characters.');
+      return false;
+    }
+    if (newPassword !== confirmPassword) {
+      setAuthError('Passwords do not match.');
+      return false;
+    }
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) {
+        setAuthError(error.message || 'Could not update password.');
+        return false;
+      }
+      setIsPasswordRecovery(false);
+      setAuthNotice('Password updated successfully! You are signed in.');
+      setBanner({ type: 'ok', text: 'Admin password updated in Supabase Auth!' });
+      return true;
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not update password.');
       return false;
     } finally {
       setAuthBusy(false);
@@ -449,10 +642,16 @@ export function AdminPanel({
   }
 
   async function handleLogout() {
-    await logoutAdmin(token).catch(() => undefined);
+    await Promise.all([
+      token ? logoutAdmin(token).catch(() => undefined) : Promise.resolve(),
+      supabase.auth.signOut().catch(() => undefined),
+    ]);
     setCloudSyncInfo(null);
     setCloudLoaded(false);
     setAuthError(null);
+    setAuthNotice(null);
+    setIsPasswordRecovery(false);
+    setSupaSession(null);
     onTokenChange(null);
     setOverview(null);
     setStatus((prev) => (prev ? { ...prev, authenticated: false } : null));
@@ -628,14 +827,23 @@ export function AdminPanel({
         },
       };
 
-      if (!token) {
+      if (token) {
+        try {
+          await saveAdminAppSettings(token, payload);
+          return payload as any;
+        } catch (err) {
+          if (!supaSession) throw err;
+        }
+      }
+      if (!supaSession) {
         throw new Error('Admin session expired. Please sign in again.');
       }
-      await saveAdminAppSettings(token, payload);
+      await saveSupabaseDirectAppSettings(payload);
       return payload as any;
     },
     [
       token,
+      supaSession,
       upiId,
       accountLabel,
       qrImageUrl,
@@ -661,7 +869,7 @@ export function AdminPanel({
 
   async function handleSavePaymentSettings(e: React.FormEvent, removeQr = false) {
     e.preventDefault();
-    if (!token) return;
+    if (!token && !supaSession) return;
     setSavingQr(true);
     setBanner(null);
     try {
@@ -677,25 +885,47 @@ export function AdminPanel({
       const cleanInstructions = instructions.trim();
       const qrCandidate = removeQr ? '' : pendingQrDataUrl || qrImageUrl.trim();
 
-      const [serverRes] = await Promise.all([
-        saveAdminPaymentSettings(token, {
+      let nextQrUrl = removeQr
+        ? ''
+        : qrCandidate.startsWith('data:image/') || qrCandidate.startsWith('https://')
+          ? qrCandidate
+          : '';
+      let savedToSupabase = false;
+
+      if (token) {
+        const [serverRes] = await Promise.all([
+          saveAdminPaymentSettings(token, {
+            upiId: cleanUpi,
+            accountLabel: cleanLabel,
+            instructions: cleanInstructions,
+            qrImageUrl: removeQr ? '' : qrCandidate,
+            qrDataUrl: !removeQr && pendingQrDataUrl ? pendingQrDataUrl : undefined,
+            removeQr,
+            bankDetails: normalizedBank,
+          }),
+          saveAdminPaymentRules(token, paymentRules),
+        ]);
+        nextQrUrl = removeQr ? '' : serverRes.paymentSettings.qrImageUrl || nextQrUrl;
+        savedToSupabase = Boolean(serverRes.savedToSupabase);
+        await persistCloudSnapshot({
           upiId: cleanUpi,
           accountLabel: cleanLabel,
           instructions: cleanInstructions,
-          qrImageUrl: removeQr ? '' : qrCandidate,
-          qrDataUrl: !removeQr && pendingQrDataUrl ? pendingQrDataUrl : undefined,
-          removeQr,
+          qrImageUrl: nextQrUrl,
           bankDetails: normalizedBank,
-        }),
-        saveAdminPaymentRules(token, paymentRules),
-      ]);
-
-      const nextQrUrl = removeQr
-        ? ''
-        : serverRes.paymentSettings.qrImageUrl ||
-          (qrCandidate.startsWith('data:image/') || qrCandidate.startsWith('https://')
-            ? qrCandidate
-            : '');
+          paymentRules,
+        }).catch(() => undefined);
+      } else {
+        await persistCloudSnapshot({
+          upiId: cleanUpi,
+          accountLabel: cleanLabel,
+          instructions: cleanInstructions,
+          qrImageUrl: nextQrUrl,
+          bankDetails: normalizedBank,
+          paymentRules,
+        });
+        savedToSupabase = true;
+      }
 
       setPendingQrDataUrl(null);
       setQrCompressionInfo(null);
@@ -704,21 +934,11 @@ export function AdminPanel({
       setAccountLabel(cleanLabel);
       setInstructions(cleanInstructions);
       setQrImageUrl(nextQrUrl);
-
-      // Persist full snapshot to server/Supabase sync endpoint as well
-      await persistCloudSnapshot({
-        upiId: cleanUpi,
-        accountLabel: cleanLabel,
-        instructions: cleanInstructions,
-        qrImageUrl: nextQrUrl,
-        bankDetails: normalizedBank,
-        paymentRules,
-      }).catch(() => undefined);
-
       setCloudLoaded(true);
+
       const successText = removeQr
         ? 'QR removed and payment details updated live for all users.'
-        : serverRes.savedToSupabase
+        : savedToSupabase
           ? 'Payment details, UPI ID, Bank Account & QR Code saved permanently to Supabase and live for all users!'
           : 'Payment details, UPI ID, Bank Account & QR Code saved and live for all users!';
       setBanner({ type: 'ok', text: successText });
@@ -851,27 +1071,32 @@ export function AdminPanel({
   }
 
   async function handlePushAllToSupabase() {
-    if (!overview || !token) return;
+    if (!overview || (!token && !supaSession)) return;
     setSyncingCloud(true);
     setBanner(null);
     try {
       const targetServices = cloudServices.length > 0 ? cloudServices : overview.services;
       await persistCloudSnapshot({ serviceRates: targetServices });
-      await syncAdminServicesFromCloud(token, targetServices);
-      await triggerSupabaseSync(token);
-      const supaStat = await fetchSupabaseStatus(token).catch(() => null);
-      const usersCount = supaStat?.totalUsers ?? overview.customers.length;
-      const ordersCount = supaStat?.totalOrders ?? overview.orders.length;
-      const paymentsCount = supaStat?.totalPayments ?? overview.payments.length;
+      let usersCount = overview.customers.length;
+      let ordersCount = overview.orders.length;
+      let paymentsCount = overview.payments.length;
+      if (token) {
+        await syncAdminServicesFromCloud(token, targetServices);
+        await triggerSupabaseSync(token);
+        const supaStat = await fetchSupabaseStatus(token).catch(() => null);
+        usersCount = supaStat?.totalUsers ?? usersCount;
+        ordersCount = supaStat?.totalOrders ?? ordersCount;
+        paymentsCount = supaStat?.totalPayments ?? paymentsCount;
+      }
       setSupabaseConnected(true);
       setCloudSyncInfo(
-        `Supabase Live Sync: ${usersCount} users · ${ordersCount} orders · ${paymentsCount} payments`,
+        `${token ? 'Supabase Live Sync' : 'Supabase Cloud Direct'}: ${usersCount} users · ${ordersCount} orders · ${paymentsCount} payments`,
       );
       setCloudLoaded(true);
       onPublicDataChanged();
       setBanner({
         type: 'ok',
-        text: `All settings, ${targetServices.length} services, ${usersCount} users, ${ordersCount} orders & ${paymentsCount} payments synced permanently to Supabase.`,
+        text: `All settings & ${targetServices.length} services synced permanently to Supabase.`,
       });
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Supabase sync failed.' });
@@ -908,7 +1133,7 @@ export function AdminPanel({
 
   async function handleServiceSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!token || !overview) return;
+    if ((!token && !supaSession) || !overview) return;
     setSavingService(true);
     setBanner(null);
     const payload = {
@@ -939,12 +1164,22 @@ export function AdminPanel({
           updatedAt: now,
         };
         nextServices = baseList.map((s) => (s.id === editingServiceId ? updatedItem : s));
-        await updateAdminService(token, editingServiceId, payload).catch(() =>
-          syncAdminServicesFromCloud(token, nextServices),
-        );
-      } else {
+        if (token) {
+          await updateAdminService(token, editingServiceId, payload).catch(() =>
+            syncAdminServicesFromCloud(token, nextServices),
+          );
+        }
+      } else if (token) {
         const res = await createAdminService(token, payload);
         nextServices = [...baseList, res.service];
+      } else {
+        const newItem: ServiceItem = {
+          ...payload,
+          id: `SRV-${Date.now().toString(36).toUpperCase()}`,
+          createdAt: now,
+          updatedAt: now,
+        };
+        nextServices = [...baseList, newItem];
       }
 
       setCloudServices(nextServices);
@@ -967,15 +1202,17 @@ export function AdminPanel({
   }
 
   async function handleDeleteService(id: string) {
-    if (!token || !overview) return;
+    if ((!token && !supaSession) || !overview) return;
     setBanner(null);
     try {
-      await deleteAdminService(token, id).catch(() => undefined);
+      if (token) {
+        await deleteAdminService(token, id).catch(() => undefined);
+      }
       const baseList = cloudServices.length > 0 ? cloudServices : overview.services;
       const nextServices = baseList.filter((s) => s.id !== id);
       setCloudServices(nextServices);
       await persistCloudSnapshot({ serviceRates: nextServices });
-      setBanner({ type: 'ok', text: 'Service deleted from server & Supabase.' });
+      setBanner({ type: 'ok', text: 'Service deleted permanently from Supabase.' });
       await loadOverview();
       onPublicDataChanged();
     } catch (err) {
@@ -983,8 +1220,18 @@ export function AdminPanel({
     }
   }
 
+  const requireBackendToast = () => {
+    setBanner({
+      type: 'err',
+      text: 'This transaction action requires the live web backend session.',
+    });
+  };
+
   async function handleApprovePayment(id: string) {
-    if (!token) return;
+    if (!token) {
+      requireBackendToast();
+      return;
+    }
     setBanner(null);
     try {
       await approveAdminPayment(token, id, { adminNote: paymentNotes[id] || '' });
@@ -997,7 +1244,10 @@ export function AdminPanel({
   }
 
   async function handleRejectPayment(id: string) {
-    if (!token) return;
+    if (!token) {
+      requireBackendToast();
+      return;
+    }
     setBanner(null);
     try {
       await rejectAdminPayment(token, id, paymentNotes[id] || 'Payment could not be verified.');
@@ -1009,7 +1259,10 @@ export function AdminPanel({
   }
 
   async function handleOrderStatus(order: OrderRecord, nextStatus: Exclude<OrderStatus, 'refunded'>) {
-    if (!token) return;
+    if (!token) {
+      requireBackendToast();
+      return;
+    }
     setBanner(null);
     try {
       await updateAdminOrder(token, order.id, {
@@ -1025,7 +1278,10 @@ export function AdminPanel({
   }
 
   async function handleRefundOrder(order: OrderRecord) {
-    if (!token) return;
+    if (!token) {
+      requireBackendToast();
+      return;
+    }
     setBanner(null);
     try {
       await refundAdminOrder(token, order.id, {
@@ -1040,7 +1296,10 @@ export function AdminPanel({
   }
 
   async function handleApproveWithdrawal(id: string) {
-    if (!token) return;
+    if (!token) {
+      requireBackendToast();
+      return;
+    }
     setBanner(null);
     try {
       await approveAdminWithdrawal(token, id, withdrawalNotes[id] || 'UPI payout completed.');
@@ -1053,7 +1312,10 @@ export function AdminPanel({
   }
 
   async function handleRejectWithdrawal(id: string) {
-    if (!token) return;
+    if (!token) {
+      requireBackendToast();
+      return;
+    }
     setBanner(null);
     try {
       await rejectAdminWithdrawal(
@@ -1070,7 +1332,10 @@ export function AdminPanel({
   }
 
   async function handleToggleCustomerBlock(guestId: string, currentlyBlocked: boolean) {
-    if (!token) return;
+    if (!token) {
+      requireBackendToast();
+      return;
+    }
     setBlockingGuestId(guestId);
     setBanner(null);
     try {
@@ -1093,7 +1358,11 @@ export function AdminPanel({
 
   async function handleManualAdjust(e: React.FormEvent) {
     e.preventDefault();
-    if (!token || !adjustTarget) return;
+    if (!adjustTarget) return;
+    if (!token) {
+      requireBackendToast();
+      return;
+    }
     setBanner(null);
     try {
       const numAmount = Number(adjustAmount);
@@ -1127,7 +1396,7 @@ export function AdminPanel({
 
   async function handleSaveBroadcast(e: React.FormEvent, pauseOnly = false) {
     e.preventDefault();
-    if (!token) return;
+    if (!token && !supaSession) return;
     setSavingBroadcast(true);
     setBanner(null);
     try {
@@ -1145,7 +1414,9 @@ export function AdminPanel({
       if (!pauseOnly) {
         nextPayload.id = `BCAST-${Date.now().toString(36).toUpperCase()}`;
       }
-      await saveAdminBroadcast(token, nextPayload);
+      if (token) {
+        await saveAdminBroadcast(token, nextPayload);
+      }
       setBroadcast(nextPayload);
       await persistCloudSnapshot({ broadcastNotification: nextPayload });
       setCloudLoaded(true);
@@ -1167,22 +1438,35 @@ export function AdminPanel({
   }
 
   async function handleVerifyAndTestSupabaseSync() {
-    if (!token) return;
+    if (!token && !supaSession) return;
     setTestingSupabaseWrite(true);
     setBanner(null);
     try {
       await persistCloudSnapshot();
-      await triggerSupabaseSync(token);
-      const supaStat = await fetchSupabaseStatus(token);
-      setSupabaseConnected(Boolean(supaStat.connected));
-      setCloudLoaded(true);
-      setCloudSyncInfo(
-        `Supabase Live Sync: ${supaStat.totalUsers} users · ${supaStat.totalOrders} orders · ${supaStat.totalPayments} payments`,
-      );
-      setBanner({
-        type: 'ok',
-        text: `Supabase write & sync verified! Synced ${supaStat.totalUsers} users, ${supaStat.totalOrders} orders & ${supaStat.totalPayments} payments with zero errors.`,
-      });
+      if (token) {
+        await triggerSupabaseSync(token);
+        const supaStat = await fetchSupabaseStatus(token);
+        setSupabaseConnected(Boolean(supaStat.connected));
+        setCloudLoaded(true);
+        setCloudSyncInfo(
+          `Supabase Live Sync: ${supaStat.totalUsers} users · ${supaStat.totalOrders} orders · ${supaStat.totalPayments} payments`,
+        );
+        setBanner({
+          type: 'ok',
+          text: `Supabase write & sync verified! Synced ${supaStat.totalUsers} users, ${supaStat.totalOrders} orders & ${supaStat.totalPayments} payments with zero errors.`,
+        });
+      } else {
+        const direct = await fetchSupabaseAdminOverview();
+        setSupabaseConnected(true);
+        setCloudLoaded(true);
+        setCloudSyncInfo(
+          `Supabase Cloud Direct: ${direct.customers.length} users · ${direct.orders.length} orders · ${direct.payments.length} payments`,
+        );
+        setBanner({
+          type: 'ok',
+          text: `Supabase direct write & read verified! (${direct.customers.length} users · ${direct.orders.length} orders · ${direct.payments.length} payments)`,
+        });
+      }
     } catch (err) {
       setBanner({
         type: 'err',
@@ -1195,10 +1479,27 @@ export function AdminPanel({
 
   async function handlePasswordChange(e: React.FormEvent) {
     e.preventDefault();
-    if (!token) return;
+    if (!token && !supaSession) return;
     setBanner(null);
     try {
-      await changeAdminPassword(token, curPass, newPass);
+      if (supaSession && !token) {
+        if (newPass.length < 8) {
+          setBanner({ type: 'err', text: 'New password must be at least 8 characters.' });
+          return;
+        }
+        const { error } = await supabase.auth.updateUser({ password: newPass });
+        if (error) throw new Error(error.message);
+        setCurPass('');
+        setNewPass('');
+        setBanner({ type: 'ok', text: 'Supabase Admin password updated!' });
+        return;
+      }
+      if (token) {
+        await changeAdminPassword(token, curPass, newPass);
+      }
+      if (supaSession && newPass.length >= 8) {
+        await supabase.auth.updateUser({ password: newPass }).catch(() => undefined);
+      }
       setCurPass('');
       setNewPass('');
       setBanner({ type: 'ok', text: 'Admin password updated.' });
@@ -1209,7 +1510,7 @@ export function AdminPanel({
 
   async function handleSaveSupportSettings(e: React.FormEvent) {
     e.preventDefault();
-    if (!token) return;
+    if (!token && !supaSession) return;
     setSavingSupport(true);
     setBanner(null);
     try {
@@ -1220,7 +1521,9 @@ export function AdminPanel({
         hoursText: supHours.trim(),
         welcomeMessage: supWelcome.trim(),
       };
-      await saveAdminSupportSettings(token, nextSupport);
+      if (token) {
+        await saveAdminSupportSettings(token, nextSupport);
+      }
       await persistCloudSnapshot({ supportSettings: nextSupport });
       setCloudLoaded(true);
       await loadOverview();
@@ -1237,7 +1540,10 @@ export function AdminPanel({
   }
 
   async function handleTicketAction(id: string, status: TicketStatus, existingReply: string) {
-    if (!token) return;
+    if (!token) {
+      requireBackendToast();
+      return;
+    }
     setBanner(null);
     try {
       const replyText = ticketReplies[id] !== undefined ? ticketReplies[id].trim() : existingReply;
@@ -1251,7 +1557,7 @@ export function AdminPanel({
 
   async function handleSaveReferralSettings(e: React.FormEvent) {
     e.preventDefault();
-    if (!token) return;
+    if (!token && !supaSession) return;
     setSavingRef(true);
     setBanner(null);
     try {
@@ -1260,7 +1566,9 @@ export function AdminPanel({
         commissionPercent: Number(refPercent),
         minDepositForBonus: Number(refMinDeposit),
       };
-      await saveAdminReferralSettings(token, nextReferral);
+      if (token) {
+        await saveAdminReferralSettings(token, nextReferral);
+      }
       await persistCloudSnapshot({ referralSettings: nextReferral });
       setCloudLoaded(true);
       await loadOverview();
@@ -1300,8 +1608,8 @@ export function AdminPanel({
     }
   }
 
-  // Unified Auth Gate: require valid admin backend session
-  if (checking) {
+  // Unified Auth Gate: allow direct Supabase Auth session (works on APK & Web) or verified backend session
+  if (!supaAuthReady || (token && checking)) {
     return (
       <div className="glossy-card rounded-3xl p-8 text-center text-slate-300">
         Verifying SW Admin &amp; Supabase session...
@@ -1310,7 +1618,8 @@ export function AdminPanel({
   }
 
   const hasBackendSession = Boolean(token && status?.authenticated);
-  if (!hasBackendSession) {
+  const hasSupabaseSession = Boolean(supaSession);
+  if ((!hasBackendSession && !hasSupabaseSession) || isPasswordRecovery) {
     return (
       <AdminAuthScreen
         standalone={standalone}
@@ -1318,14 +1627,21 @@ export function AdminPanel({
         onBack={onBack}
         status={status}
         hasBackendSession={hasBackendSession}
+        hasSupabaseSession={hasSupabaseSession}
+        isPasswordRecovery={isPasswordRecovery}
         authError={authError}
+        authNotice={authNotice}
         authBusy={authBusy}
         onClearMessages={() => {
           setAuthError(null);
+          setAuthNotice(null);
         }}
         onResetAllSessions={handleLogout}
-        onPasswordSetup={handleSetupPassword}
-        onPasswordLogin={handleLoginPassword}
+        onSupabaseSignIn={handleSupabaseSignIn}
+        onSupabaseSignUp={handleSupabaseSignUp}
+        onSupabaseForgotPassword={handleSupabaseForgotPassword}
+        onSupabaseUpdatePassword={handleSupabaseUpdatePassword}
+        onCancelRecovery={() => setIsPasswordRecovery(false)}
       />
     );
   }
@@ -2564,7 +2880,7 @@ export function AdminPanel({
                 )}
               </div>
 
-              {!status?.envManaged && (
+              {hasBackendSession && !status?.envManaged && (
             <form onSubmit={handlePasswordChange} className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
               <h2 className="text-lg font-semibold text-white">Change Admin Password</h2>
               <div>
@@ -3955,43 +4271,69 @@ export function AdminPanel({
             </div>
           </div>
 
-          {!status?.envManaged && (
-            <form onSubmit={handlePasswordChange} className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
-              <h2 className="text-lg font-semibold text-white">Change Backup Admin Password</h2>
-              <div>
-                <label htmlFor="prof-cur-pass" className="block text-xs font-medium text-slate-300 mb-1">
-                  Current Password
-                </label>
-                <input
-                  id="prof-cur-pass"
-                  type="password"
-                  required
-                  value={curPass}
-                  onChange={(e) => setCurPass(e.target.value)}
-                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
-                />
+          {(hasSupabaseSession || !status?.envManaged) && (
+            <div className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-lg font-semibold text-white">
+                  {hasSupabaseSession && !hasBackendSession
+                    ? 'Change Supabase Admin Password'
+                    : 'Change Admin Password'}
+                </h2>
               </div>
-              <div>
-                <label htmlFor="prof-new-pass" className="block text-xs font-medium text-slate-300 mb-1">
-                  New Password (min 8 characters)
-                </label>
-                <input
-                  id="prof-new-pass"
-                  type="password"
-                  required
-                  minLength={8}
-                  value={newPass}
-                  onChange={(e) => setNewPass(e.target.value)}
-                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
-                />
+              <form onSubmit={handlePasswordChange} className="space-y-4">
+                {hasBackendSession && !status?.envManaged && (
+                  <div>
+                    <label htmlFor="prof-cur-pass" className="block text-xs font-medium text-slate-300 mb-1">
+                      Current Password
+                    </label>
+                    <input
+                      id="prof-cur-pass"
+                      type="password"
+                      required
+                      value={curPass}
+                      onChange={(e) => setCurPass(e.target.value)}
+                      className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label htmlFor="prof-new-pass" className="block text-xs font-medium text-slate-300 mb-1">
+                    New Password (min 8 characters)
+                  </label>
+                  <input
+                    id="prof-new-pass"
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPass}
+                    onChange={(e) => setNewPass(e.target.value)}
+                    className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="min-h-[48px] w-full rounded-2xl bg-violet-600/85 hover:bg-violet-500 text-sm font-semibold text-white cursor-pointer"
+                >
+                  Update Admin Password
+                </button>
+              </form>
+
+              <div className="pt-3 border-t border-violet-300/15 space-y-2">
+                <p className="text-xs text-slate-400">
+                  Forgot password later? Send a reset link anytime to{' '}
+                  <span className="font-mono text-amber-200">{ADMIN_OWNER_EMAIL}</span>.
+                </p>
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={() => handleSupabaseForgotPassword(ADMIN_OWNER_EMAIL)}
+                  className="min-h-[44px] w-full rounded-2xl border border-amber-400/35 bg-amber-500/12 hover:bg-amber-500/22 text-xs sm:text-sm font-semibold text-amber-200 inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <Mail className="w-4 h-4" />
+                  {authBusy ? 'Sending reset link...' : 'Send Password Reset Email'}
+                </button>
               </div>
-              <button
-                type="submit"
-                className="min-h-[48px] w-full rounded-2xl bg-violet-600/85 hover:bg-violet-500 text-sm font-semibold text-white cursor-pointer"
-              >
-                Update Backup Password
-              </button>
-            </form>
+            </div>
           )}
         </section>
       )}

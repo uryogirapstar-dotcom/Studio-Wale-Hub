@@ -1,0 +1,287 @@
+import type {
+  AdSettings,
+  AdminCustomerRow,
+  AdminOverviewResponse,
+  AppControlSettings,
+  BankDetails,
+  BroadcastNotification,
+  OfferItem,
+  OrderRecord,
+  PaymentRequestRecord,
+  PaymentRules,
+  ReferralRecord,
+  ServiceItem,
+  SupportSettings,
+  SupportTicketRecord,
+  WithdrawalRequestRecord,
+} from '../types';
+import {
+  DEFAULT_AD_SETTINGS,
+  DEFAULT_APP_CONTROL,
+  DEFAULT_BROADCAST_NOTIFICATION,
+  DEFAULT_PAYMENT_RULES,
+  EMPTY_BANK_DETAILS,
+  sanitizeAdSettings,
+  sanitizeAppControl,
+  sanitizeBankDetails,
+  sanitizeBroadcastNotification,
+  sanitizeOffers,
+  sanitizePaymentRules,
+  sanitizeQrImageUrl,
+  sanitizeServiceRates,
+} from './appSettings';
+import { supabase } from './supabase';
+
+export async function fetchSupabaseAdminOverview(): Promise<AdminOverviewResponse> {
+  const [
+    settingsRes,
+    usersRes,
+    ordersRes,
+    paymentsRes,
+    withdrawalsRes,
+    ticketsRes,
+    referralsRes,
+  ] = await Promise.all([
+    supabase.from('app_settings').select('*').eq('id', 'main').maybeSingle(),
+    supabase.from('admin_users').select('*'),
+    supabase.from('admin_orders').select('*').order('created_at', { ascending: false }),
+    supabase.from('admin_payments').select('*').order('created_at', { ascending: false }),
+    supabase.from('admin_withdrawals').select('*').order('created_at', { ascending: false }),
+    supabase.from('admin_tickets').select('*').order('created_at', { ascending: false }),
+    supabase.from('admin_referrals').select('*').order('created_at', { ascending: false }),
+  ]);
+
+  if (settingsRes.error) {
+    throw new Error(`Supabase read failed: ${settingsRes.error.message}`);
+  }
+
+  const row = (settingsRes.data || {}) as Record<string, any>;
+  const qrUrl = sanitizeQrImageUrl(row.qr_image_url ?? row.qrImageUrl ?? '');
+  const bankDetails: BankDetails = sanitizeBankDetails(
+    (row.bank_details ?? row.bankDetails ?? EMPTY_BANK_DETAILS) as Partial<BankDetails>,
+  );
+  const offers: OfferItem[] = sanitizeOffers(Array.isArray(row.offers) ? row.offers : []);
+  const services: ServiceItem[] = sanitizeServiceRates(
+    Array.isArray(row.service_rates) ? row.service_rates : [],
+  );
+  const adSettings: AdSettings = sanitizeAdSettings(
+    (row.ad_settings ?? row.adSettings ?? DEFAULT_AD_SETTINGS) as Partial<AdSettings>,
+    {
+      active_ad_network: row.active_ad_network,
+      adsterra_url: row.adsterra_url,
+      startio_app_id: row.startio_app_id,
+      admob_unit_id: row.admob_unit_id,
+    },
+  );
+  const paymentRules: PaymentRules = sanitizePaymentRules(
+    (row.payment_rules ?? row.paymentRules ?? DEFAULT_PAYMENT_RULES) as Partial<PaymentRules>,
+  );
+  const appControl: AppControlSettings = sanitizeAppControl(
+    (row.app_control ?? row.appControl ?? DEFAULT_APP_CONTROL) as Partial<AppControlSettings>,
+  );
+  const broadcastNotification: BroadcastNotification = sanitizeBroadcastNotification(
+    (row.broadcast_notification ??
+      row.broadcastNotification ??
+      DEFAULT_BROADCAST_NOTIFICATION) as Partial<BroadcastNotification>,
+  );
+
+  const rawSupport = (row.support_settings ?? row.supportSettings ?? {}) as Record<string, any>;
+  const supportSettings: SupportSettings = {
+    whatsappNumber: String(rawSupport.whatsappNumber || ''),
+    telegramHandle: String(rawSupport.telegramHandle || ''),
+    email: String(rawSupport.email || ''),
+    hoursText: String(rawSupport.hoursText || '10:00 AM – 10:00 PM IST'),
+    welcomeMessage: String(rawSupport.welcomeMessage || ''),
+    updatedAt: String(row.updated_at || ''),
+  };
+
+  const rawRef = (row.referral_settings ?? row.referralSettings ?? {}) as Record<string, any>;
+  const referralSettings = {
+    enabled: rawRef.enabled !== false,
+    commissionPercent: Number(rawRef.commissionPercent) || 0,
+    minDepositForBonus: Number(rawRef.minDepositForBonus) || 50,
+    updatedAt: String(row.updated_at || ''),
+  };
+
+  const customers: AdminCustomerRow[] = (usersRes.data || []).map((u: any) => ({
+    guestId: String(u.guest_id || ''),
+    displayName: String(u.display_name || ''),
+    username: String(u.username || ''),
+    contactEmail: String(u.contact_email || ''),
+    contactPhone: String(u.contact_phone || ''),
+    hasProfilePassword: Boolean(u.has_profile_password),
+    walletBalance: Number(u.wallet_balance) || 0,
+    coinBalance: Number(u.coin_balance) || 0,
+    blocked: Boolean(u.blocked),
+    blockedReason: String(u.blocked_reason || ''),
+    orderCount: Number(u.order_count) || 0,
+    pendingPayments: Number(u.pending_payments) || 0,
+    lastActiveAt: String(u.last_active_at || ''),
+    createdAt: String(u.created_at || ''),
+  }));
+
+  const orders: OrderRecord[] = (ordersRes.data || []).map((o: any) => ({
+    id: String(o.id),
+    guestId: String(o.guest_id || ''),
+    serviceId: String(o.service_id || ''),
+    serviceName: String(o.service_name || ''),
+    platform: o.platform || 'instagram',
+    serviceQuality: o.service_quality || 'normal',
+    targetLink: String(o.target_link || ''),
+    quantity: Number(o.quantity) || 1,
+    unitRatePer1000: Number(o.unit_rate_per_1000) || 0,
+    totalAmount: Number(o.total_amount) || 0,
+    status: o.status || 'pending',
+    adminNote: String(o.admin_note || ''),
+    refundedAmount: Number(o.refunded_amount) || 0,
+    createdAt: String(o.created_at || ''),
+    updatedAt: String(o.updated_at || ''),
+  }));
+
+  const payments: PaymentRequestRecord[] = (paymentsRes.data || []).map((p: any) => ({
+    id: String(p.id),
+    guestId: String(p.guest_id || ''),
+    amount: Number(p.amount) || 0,
+    utrReference: String(p.utr_reference || ''),
+    senderNote: String(p.sender_note || ''),
+    status: p.status || 'pending',
+    adminNote: String(p.admin_note || ''),
+    gatewayTxnId: p.gateway_txn_id ? String(p.gateway_txn_id) : undefined,
+    source: p.source || 'manual',
+    createdAt: String(p.created_at || ''),
+    reviewedAt: p.reviewed_at ? String(p.reviewed_at) : null,
+  }));
+
+  const withdrawals: WithdrawalRequestRecord[] = (withdrawalsRes.data || []).map((w: any) => ({
+    id: String(w.id),
+    guestId: String(w.guest_id || ''),
+    amount: Number(w.amount) || 0,
+    upiId: String(w.upi_id || ''),
+    accountHolder: String(w.account_holder || ''),
+    status: w.status || 'pending',
+    adminNote: String(w.admin_note || ''),
+    createdAt: String(w.created_at || ''),
+    reviewedAt: w.reviewed_at ? String(w.reviewed_at) : null,
+  }));
+
+  const tickets: SupportTicketRecord[] = (ticketsRes.data || []).map((t: any) => ({
+    id: String(t.id),
+    guestId: String(t.guest_id || ''),
+    subject: String(t.subject || ''),
+    message: String(t.message || ''),
+    referenceId: String(t.reference_id || ''),
+    status: t.status || 'open',
+    adminReply: String(t.admin_reply || ''),
+    createdAt: String(t.created_at || ''),
+    updatedAt: String(t.updated_at || ''),
+  }));
+
+  const referrals: ReferralRecord[] = (referralsRes.data || []).map((r: any) => ({
+    id: String(r.id),
+    referrerGuestId: String(r.referrer_guest_id || ''),
+    referredGuestId: String(r.referred_guest_id || ''),
+    bonusEarned: Number(r.bonus_earned) || 0,
+    qualifyingDeposits: Number(r.qualifying_deposits) || 0,
+    createdAt: String(r.created_at || ''),
+    lastRewardAt: r.last_reward_at ? String(r.last_reward_at) : null,
+  }));
+
+  return {
+    stats: {
+      totalCustomers: customers.length,
+      activeCustomers: customers.filter((c) => !c.blocked).length,
+      blockedCustomers: customers.filter((c) => Boolean(c.blocked)).length,
+      pendingPayments: payments.filter((p) => p.status === 'pending').length,
+      pendingWithdrawals: withdrawals.filter((w) => w.status === 'pending').length,
+      pendingOrders: orders.filter((o) => o.status === 'pending' || o.status === 'in_progress').length,
+      openTickets: tickets.filter((t) => t.status === 'open').length,
+      totalWalletLiability: customers.reduce((sum, c) => sum + c.walletBalance, 0),
+      approvedDepositsTotal: payments
+        .filter((p) => p.status === 'approved')
+        .reduce((sum, p) => sum + p.amount, 0),
+      totalReferralPayouts: referrals.reduce((sum, r) => sum + r.bonusEarned, 0),
+    },
+    paymentSettings: {
+      qrImageAvailable: Boolean(qrUrl),
+      qrImageUrl: qrUrl || null,
+      upiId: String(row.upi_id ?? row.upiId ?? ''),
+      accountLabel: String(row.account_label ?? row.accountLabel ?? 'STUDIO WALE HUB'),
+      instructions: String(row.instructions ?? ''),
+      updatedAt: String(row.updated_at ?? ''),
+    },
+    paymentRules,
+    supportSettings,
+    referralSettings,
+    broadcastNotification,
+    services,
+    payments,
+    withdrawals,
+    orders,
+    tickets,
+    referrals,
+    transactions: [],
+    customers,
+    bankDetails,
+    offers,
+    adSettings,
+    appControl,
+  };
+}
+
+export async function saveSupabaseDirectAppSettings(payload: {
+  upiId: string;
+  accountLabel: string;
+  qrImageUrl: string;
+  instructions: string;
+  bankDetails: BankDetails;
+  offers: OfferItem[];
+  serviceRates: ServiceItem[];
+  adSettings: AdSettings;
+  paymentRules: PaymentRules;
+  appControl: AppControlSettings;
+  broadcastNotification: BroadcastNotification;
+  supportSettings: Omit<SupportSettings, 'updatedAt'>;
+  referralSettings: { enabled: boolean; commissionPercent: number; minDepositForBonus: number };
+}): Promise<void> {
+  const now = new Date().toISOString();
+  const normalizedAds = sanitizeAdSettings(payload.adSettings);
+  const fullRow: Record<string, any> = {
+    id: 'main',
+    upi_id: payload.upiId,
+    account_label: payload.accountLabel || 'STUDIO WALE HUB',
+    qr_image_url: payload.qrImageUrl || '',
+    instructions: payload.instructions || '',
+    bank_details: payload.bankDetails,
+    offers: payload.offers,
+    service_rates: payload.serviceRates,
+    ad_settings: normalizedAds,
+    active_ad_network: normalizedAds.activeAdNetwork,
+    adsterra_url: normalizedAds.adsterraScriptUrl || '',
+    startio_app_id: normalizedAds.startioAppId || '',
+    admob_unit_id: normalizedAds.rewardedUnitId || normalizedAds.bannerUnitId || normalizedAds.admobAppId || '',
+    payment_rules: payload.paymentRules,
+    app_control: payload.appControl,
+    support_settings: payload.supportSettings,
+    referral_settings: payload.referralSettings,
+    broadcast_notification: payload.broadcastNotification,
+    updated_at: now,
+    updated_by: 'admin-apk-supabase',
+  };
+
+  let { error } = await supabase.from('app_settings').upsert(fullRow);
+  if (error && error.message?.toLowerCase().includes('column')) {
+    const baseRow = { ...fullRow };
+    delete baseRow.active_ad_network;
+    delete baseRow.adsterra_url;
+    delete baseRow.startio_app_id;
+    delete baseRow.admob_unit_id;
+    const retry = await supabase.from('app_settings').upsert(baseRow);
+    error = retry.error;
+  }
+
+  if (error) {
+    throw new Error(
+      `Supabase save failed (${error.message}). Make sure app_settings RLS allows authenticated owner updates.`,
+    );
+  }
+}
