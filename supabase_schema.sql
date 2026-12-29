@@ -48,6 +48,9 @@ create table if not exists admin_users (
   contact_email text default '',
   contact_phone text default '',
   has_profile_password boolean default false,
+  auth_method text default 'guest',
+  is_verified boolean default false,
+  is_guest boolean default true,
   wallet_balance numeric default 0,
   coin_balance numeric default 0,
   blocked boolean default false,
@@ -57,6 +60,10 @@ create table if not exists admin_users (
   last_active_at text default '',
   created_at text default ''
 );
+
+alter table admin_users add column if not exists auth_method text default 'guest';
+alter table admin_users add column if not exists is_verified boolean default false;
+alter table admin_users add column if not exists is_guest boolean default true;
 
 create table if not exists admin_orders (
   id text primary key,

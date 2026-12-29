@@ -185,7 +185,7 @@ export async function syncDbToSupabase(
 
   // 2. admin_users
   if (Array.isArray(db.guests) && db.guests.length > 0) {
-    const userRows = db.guests.map((g: any) => ({
+    const baseUserRows = db.guests.map((g: any) => ({
       guest_id: g.guestId,
       display_name: g.displayName || '',
       username: g.username || '',
@@ -196,12 +196,29 @@ export async function syncDbToSupabase(
       coin_balance: Number(g.coinBalance) || 0,
       blocked: Boolean(g.blocked),
       blocked_reason: g.blockedReason || '',
-      order_count: Number(g.orderCount) || 0,
-      pending_payments: Number(g.pendingPayments) || 0,
+      order_count: Array.isArray(db.orders)
+        ? db.orders.filter((o: any) => o.guestId === g.guestId).length
+        : Number(g.orderCount) || 0,
+      pending_payments: Array.isArray(db.payments)
+        ? db.payments.filter((p: any) => p.guestId === g.guestId && p.status === 'pending').length
+        : Number(g.pendingPayments) || 0,
       last_active_at: g.lastActiveAt || '',
       created_at: g.createdAt || '',
     }));
-    await supabaseServer.from('admin_users').upsert(userRows);
+    const extendedUserRows = baseUserRows.map((row: any, idx: number) => {
+      const g = db.guests[idx];
+      const inferredIsGuest = g.isGuest !== undefined ? Boolean(g.isGuest) : String(g.guestId || '').startsWith('SWH-') && !g.contactEmail && !g.contactPhone;
+      return {
+        ...row,
+        auth_method: g.authMethod || (inferredIsGuest ? 'guest' : g.profilePasswordHash ? 'password' : 'email_otp'),
+        is_verified: Boolean(g.isVerified),
+        is_guest: inferredIsGuest,
+      };
+    });
+    const { error: uErr } = await supabaseServer.from('admin_users').upsert(extendedUserRows);
+    if (uErr && uErr.message?.toLowerCase().includes('column')) {
+      await supabaseServer.from('admin_users').upsert(baseUserRows);
+    }
   }
 
   // 3. admin_orders
@@ -482,6 +499,62 @@ export async function pushOrderNotificationToSupabase(notif: {
   }
 }
 
+export async function syncSingleUserToSupabase(user: {
+  guestId: string;
+  displayName?: string;
+  username?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  hasProfilePassword?: boolean;
+  authMethod?: string;
+  isVerified?: boolean;
+  isGuest?: boolean;
+  walletBalance?: number;
+  coinBalance?: number;
+  blocked?: boolean;
+  blockedReason?: string;
+  orderCount?: number;
+  pendingPayments?: number;
+  lastActiveAt?: string;
+  createdAt?: string;
+}): Promise<void> {
+  if (!isServiceRoleConfigured || !supabaseServer) return;
+  const baseRow: Record<string, any> = {
+    guest_id: user.guestId,
+    display_name: user.displayName || '',
+    username: user.username || '',
+    contact_email: user.contactEmail || '',
+    contact_phone: user.contactPhone || '',
+    has_profile_password: Boolean(user.hasProfilePassword),
+    wallet_balance: Number(user.walletBalance) || 0,
+    coin_balance: Number(user.coinBalance) || 0,
+    blocked: Boolean(user.blocked),
+    blocked_reason: user.blockedReason || '',
+    order_count: Number(user.orderCount) || 0,
+    pending_payments: Number(user.pendingPayments) || 0,
+    last_active_at: user.lastActiveAt || new Date().toISOString(),
+    created_at: user.createdAt || new Date().toISOString(),
+  };
+  const extendedRow: Record<string, any> = {
+    ...baseRow,
+    auth_method: user.authMethod || (user.isGuest === false ? 'email_otp' : 'guest'),
+    is_verified: Boolean(user.isVerified),
+    is_guest: user.isGuest !== false,
+  };
+  try {
+    let { error } = await supabaseServer.from('admin_users').upsert(extendedRow);
+    if (error && error.message?.toLowerCase().includes('column')) {
+      const retry = await supabaseServer.from('admin_users').upsert(baseRow);
+      error = retry.error;
+    }
+    if (error) {
+      console.warn('[Supabase User Sync Warning]:', error.message);
+    }
+  } catch (err: any) {
+    console.warn('[Supabase User Sync Warning]:', err?.message || err);
+  }
+}
+
 export async function savePushTokenToSupabase(payload: {
   token: string;
   audience: 'admin' | 'client';
@@ -501,4 +574,5 @@ export async function savePushTokenToSupabase(payload: {
     console.warn('[Supabase Push Token Save Warning]:', err?.message || err);
   }
 }
+
 

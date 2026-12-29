@@ -13,6 +13,7 @@ import {
   supabaseServer,
   syncDbToSupabase,
   syncSingleOrderToSupabase,
+  syncSingleUserToSupabase,
 } from './server-supabase.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -100,6 +101,11 @@ interface GuestRecord {
   contactPhone?: string;
   contactHint?: string;
   profilePasswordHash?: string | null;
+  authMethod?: 'phone_otp' | 'email_otp' | 'password' | 'guest';
+  isVerified?: boolean;
+  isGuest?: boolean;
+  phoneVerifiedAt?: string;
+  emailVerifiedAt?: string;
   referralCode?: string;
   referredByGuestId?: string | null;
   createdAt: string;
@@ -145,6 +151,13 @@ interface ReferralRecord {
 }
 
 function publicGuestSummary(guest: GuestRecord) {
+  const inferredIsGuest =
+    guest.isGuest !== undefined
+      ? Boolean(guest.isGuest)
+      : guest.guestId.startsWith('SWH-') && !guest.contactEmail && !guest.contactPhone;
+  const authMethod =
+    guest.authMethod ||
+    (inferredIsGuest ? 'guest' : guest.profilePasswordHash ? 'password' : guest.contactPhone ? 'phone_otp' : 'email_otp');
   return {
     guestId: guest.guestId,
     walletBalance: roundMoney(guest.walletBalance),
@@ -158,6 +171,9 @@ function publicGuestSummary(guest: GuestRecord) {
     contactPhone: guest.contactPhone || '',
     contactHint: guest.contactHint || '',
     hasProfilePassword: Boolean(guest.profilePasswordHash),
+    authMethod,
+    isVerified: Boolean(guest.isVerified || guest.phoneVerifiedAt || guest.emailVerifiedAt),
+    isGuest: inferredIsGuest,
     referralCode: guest.referralCode || '',
     referredByGuestId: guest.referredByGuestId || null,
   };
@@ -1065,6 +1081,257 @@ function generateGuestId(): string {
   return candidate;
 }
 
+function generateUserId(): string {
+  let candidate = '';
+  do {
+    candidate = `USR-${randomCodeChars(6)}`;
+  } while (db.guests.some((g) => g.guestId === candidate));
+  return candidate;
+}
+
+// ---------- OTP Auth Helpers (hashed in memory, never logged or returned) ----------
+interface OtpChallenge {
+  otpHash: string;
+  channel: 'phone' | 'email';
+  identifier: string;
+  expiresAt: number;
+  resendAfter: number;
+  attempts: number;
+}
+
+const otpChallenges = new Map<string, OtpChallenge>();
+const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 45 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+
+function cleanupExpiredOtps() {
+  const now = Date.now();
+  for (const [k, v] of otpChallenges.entries()) {
+    if (v.expiresAt <= now) otpChallenges.delete(k);
+  }
+}
+
+function hashOtpCode(channel: 'phone' | 'email', identifier: string, code: string): string {
+  return crypto
+    .createHmac('sha256', db.recoveryPepper)
+    .update(`otp:${channel}:${identifier}:${code}`)
+    .digest('hex');
+}
+
+function normalizePhone10OrIntl(raw: string): string {
+  const digits = normalizePhone(raw);
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits.slice(2);
+  }
+  return digits;
+}
+
+function isSmsProviderConfigured(): boolean {
+  return Boolean(
+    (process.env.FAST2SMS_API_KEY || '').trim() ||
+      ((process.env.MSG91_AUTH_KEY || '').trim() && (process.env.MSG91_TEMPLATE_ID || '').trim()),
+  );
+}
+
+function isEmailProviderConfigured(): boolean {
+  return Boolean((process.env.RESEND_API_KEY || '').trim());
+}
+
+async function sendSmsOtpViaProvider(phoneDigits: string, code: string): Promise<{ sent: boolean; error?: string }> {
+  const fast2smsKey = (process.env.FAST2SMS_API_KEY || '').trim();
+  const indian10 = phoneDigits.length === 12 && phoneDigits.startsWith('91') ? phoneDigits.slice(2) : phoneDigits;
+
+  if (fast2smsKey) {
+    try {
+      const resp = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+        method: 'POST',
+        headers: {
+          authorization: fast2smsKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          route: 'otp',
+          variables_values: code,
+          numbers: indian10,
+        }),
+      });
+      const json = (await resp.json().catch(() => ({}))) as { return?: boolean; message?: string | string[] };
+      if (!resp.ok || json.return === false) {
+        const msg = Array.isArray(json.message) ? json.message.join(', ') : json.message || 'SMS provider error.';
+        return { sent: false, error: msg };
+      }
+      return { sent: true };
+    } catch {
+      return { sent: false, error: 'Failed to reach SMS gateway.' };
+    }
+  }
+
+  const msg91Key = (process.env.MSG91_AUTH_KEY || '').trim();
+  const msg91Tpl = (process.env.MSG91_TEMPLATE_ID || '').trim();
+  if (msg91Key && msg91Tpl) {
+    try {
+      const mobile = phoneDigits.length === 10 ? `91${phoneDigits}` : phoneDigits;
+      const resp = await fetch('https://control.msg91.com/api/v5/otp', {
+        method: 'POST',
+        headers: {
+          authkey: msg91Key,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          template_id: msg91Tpl,
+          mobile,
+          otp: code,
+        }),
+      });
+      if (!resp.ok) {
+        return { sent: false, error: 'MSG91 rejected OTP request.' };
+      }
+      return { sent: true };
+    } catch {
+      return { sent: false, error: 'Failed to reach MSG91 SMS gateway.' };
+    }
+  }
+
+  return { sent: false, error: 'SMS gateway is not configured.' };
+}
+
+async function sendEmailOtpViaResend(email: string, code: string): Promise<{ sent: boolean; error?: string }> {
+  const apiKey = (process.env.RESEND_API_KEY || '').trim();
+  const fromEmail = (process.env.RESEND_FROM_EMAIL || '').trim() || 'STUDIO WALE HUB <onboarding@resend.dev>';
+  if (!apiKey) return { sent: false, error: 'Email OTP provider is not configured.' };
+  try {
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [email],
+        subject: `${code} is your STUDIO WALE HUB Login OTP`,
+        text: `Your one-time login code for STUDIO WALE HUB is ${code}. It expires in 5 minutes. Do not share this code with anyone.`,
+      }),
+    });
+    if (!resp.ok) {
+      return { sent: false, error: 'Could not send OTP email.' };
+    }
+    return { sent: true };
+  } catch {
+    return { sent: false, error: 'Failed to reach email gateway.' };
+  }
+}
+
+function findOrCreateVerifiedUser(params: {
+  channel: 'phone' | 'email';
+  identifier: string;
+  displayName?: string;
+}): { user: GuestRecord; guestKey: string; newAccount: boolean } {
+  const ts = nowIso();
+  const cleanName = sanitizeText(params.displayName || '', 60);
+  const existing = db.guests.find((g) => {
+    if (params.channel === 'email') {
+      return Boolean(g.contactEmail && g.contactEmail.toLowerCase() === params.identifier.toLowerCase());
+    }
+    const stored = normalizePhone10OrIntl(g.contactPhone || '');
+    const target = normalizePhone10OrIntl(params.identifier);
+    return Boolean(stored && target && stored.length >= 10 && stored === target);
+  });
+
+  if (existing) {
+    const newGuestKey = crypto.randomBytes(32).toString('hex');
+    existing.keyHash = sha256Hex(newGuestKey);
+    existing.lastActiveAt = ts;
+    existing.updatedAt = ts;
+    existing.isVerified = true;
+    existing.isGuest = false;
+    existing.authMethod = params.channel === 'phone' ? 'phone_otp' : 'email_otp';
+    if (params.channel === 'phone') {
+      existing.contactPhone = normalizePhone10OrIntl(params.identifier);
+      existing.phoneVerifiedAt = ts;
+    } else {
+      existing.contactEmail = normalizeEmail(params.identifier);
+      existing.emailVerifiedAt = ts;
+    }
+    if (cleanName && !existing.displayName) {
+      existing.displayName = cleanName;
+    }
+    saveDb(db);
+    void syncSingleUserToSupabase({
+      guestId: existing.guestId,
+      displayName: existing.displayName || '',
+      username: existing.username || '',
+      contactEmail: existing.contactEmail || '',
+      contactPhone: existing.contactPhone || '',
+      hasProfilePassword: Boolean(existing.profilePasswordHash),
+      authMethod: existing.authMethod,
+      isVerified: true,
+      isGuest: false,
+      walletBalance: existing.walletBalance,
+      coinBalance: existing.coinBalance || 0,
+      blocked: Boolean(existing.blocked),
+      blockedReason: existing.blockedReason || '',
+      orderCount: db.orders.filter((o) => o.guestId === existing.guestId).length,
+      pendingPayments: db.payments.filter((p) => p.guestId === existing.guestId && p.status === 'pending').length,
+      lastActiveAt: existing.lastActiveAt,
+      createdAt: existing.createdAt,
+    });
+    return { user: existing, guestKey: newGuestKey, newAccount: false };
+  }
+
+  const userId = generateUserId();
+  const guestKey = crypto.randomBytes(32).toString('hex');
+  const recoveryCode = generateRecoveryCode();
+  const record: GuestRecord = {
+    guestId: userId,
+    keyHash: sha256Hex(guestKey),
+    recoveryHash: hashRecoveryCode(recoveryCode),
+    walletBalance: 0,
+    coinBalance: 0,
+    blocked: false,
+    blockedReason: '',
+    lastActiveAt: ts,
+    displayName: cleanName,
+    username: '',
+    contactEmail: params.channel === 'email' ? normalizeEmail(params.identifier) : '',
+    contactPhone: params.channel === 'phone' ? normalizePhone10OrIntl(params.identifier) : '',
+    contactHint: '',
+    profilePasswordHash: null,
+    authMethod: params.channel === 'phone' ? 'phone_otp' : 'email_otp',
+    isVerified: true,
+    isGuest: false,
+    phoneVerifiedAt: params.channel === 'phone' ? ts : '',
+    emailVerifiedAt: params.channel === 'email' ? ts : '',
+    referralCode: generateReferralCode(),
+    referredByGuestId: null,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  db.guests.push(record);
+  saveDb(db);
+  void syncSingleUserToSupabase({
+    guestId: record.guestId,
+    displayName: record.displayName || '',
+    username: '',
+    contactEmail: record.contactEmail || '',
+    contactPhone: record.contactPhone || '',
+    hasProfilePassword: false,
+    authMethod: record.authMethod,
+    isVerified: true,
+    isGuest: false,
+    walletBalance: 0,
+    coinBalance: 0,
+    blocked: false,
+    blockedReason: '',
+    orderCount: 0,
+    pendingPayments: 0,
+    lastActiveAt: ts,
+    createdAt: ts,
+  });
+  return { user: record, guestKey, newAccount: true };
+}
+
 function generateReferralCode(): string {
   let candidate = '';
   do {
@@ -1402,6 +1669,9 @@ app.post('/api/guest/init', (req, res) => {
     username: '',
     contactHint: '',
     profilePasswordHash: null,
+    authMethod: 'guest',
+    isVerified: false,
+    isGuest: true,
     referralCode: generateReferralCode(),
     referredByGuestId: null,
     createdAt: ts,
@@ -1586,6 +1856,249 @@ app.post('/api/guest/login', (req, res) => {
     guest: publicGuestSummary(guest),
     guestKey: newGuestKey,
   });
+});
+
+// Check available OTP providers so client UI behaves transparently
+app.get('/api/auth/providers', (_req, res) => {
+  res.json({
+    emailOtp: true,
+    emailResendConfigured: isEmailProviderConfigured(),
+    phoneSmsConfigured: isSmsProviderConfigured(),
+  });
+});
+
+// Send real 6-digit OTP to Mobile Number or Gmail/Email (falls back to Supabase Auth when provider env is unset)
+app.post('/api/auth/send-otp', async (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`otp-send:${ip}`)) {
+    res.status(429).json({ error: 'Too many OTP requests. Please wait a few minutes.' });
+    return;
+  }
+
+  cleanupExpiredOtps();
+  const channelRaw = String(req.body?.channel || '').trim().toLowerCase();
+  const rawIdentifier = sanitizeText(req.body?.identifier, 120);
+  const channel: 'phone' | 'email' | null =
+    channelRaw === 'phone' || channelRaw === 'email'
+      ? channelRaw
+      : rawIdentifier.includes('@')
+        ? 'email'
+        : 'phone';
+
+  if (!channel || !rawIdentifier) {
+    res.status(400).json({ error: 'Enter a valid Mobile Number or Gmail ID.' });
+    return;
+  }
+
+  const identifier =
+    channel === 'email' ? normalizeEmail(rawIdentifier) : normalizePhone10OrIntl(rawIdentifier);
+
+  if (channel === 'email' && !isValidEmail(identifier)) {
+    res.status(400).json({ error: 'Enter a valid Gmail / Email address.' });
+    return;
+  }
+  if (channel === 'phone' && !isValidPhone(identifier)) {
+    res.status(400).json({ error: 'Enter a valid 10-digit Mobile Number.' });
+    return;
+  }
+
+  // If server gateway env isn't configured, tell the client to use Supabase Auth OTP
+  if (channel === 'phone' && !isSmsProviderConfigured()) {
+    res.json({ ok: false, useSupabaseAuth: true, channel: 'phone', provider: 'supabase' });
+    return;
+  }
+  if (channel === 'email' && !isEmailProviderConfigured()) {
+    res.json({ ok: false, useSupabaseAuth: true, channel: 'email', provider: 'supabase' });
+    return;
+  }
+
+  const key = `${channel}:${identifier}`;
+  const existingChallenge = otpChallenges.get(key);
+  const now = Date.now();
+  if (existingChallenge && existingChallenge.resendAfter > now) {
+    const secs = Math.max(1, Math.ceil((existingChallenge.resendAfter - now) / 1000));
+    res.status(429).json({ error: `Please wait ${secs}s before requesting another OTP.` });
+    return;
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const delivery =
+    channel === 'phone'
+      ? await sendSmsOtpViaProvider(identifier, code)
+      : await sendEmailOtpViaResend(identifier, code);
+
+  if (!delivery.sent) {
+    res.status(502).json({ error: delivery.error || 'Could not deliver OTP right now.' });
+    return;
+  }
+
+  otpChallenges.set(key, {
+    otpHash: hashOtpCode(channel, identifier, code),
+    channel,
+    identifier,
+    expiresAt: now + OTP_TTL_MS,
+    resendAfter: now + OTP_RESEND_COOLDOWN_MS,
+    attempts: 0,
+  });
+
+  res.json({
+    ok: true,
+    channel,
+    provider: channel === 'phone' ? 'sms' : 'resend',
+    expiresInSeconds: Math.round(OTP_TTL_MS / 1000),
+    resendAfterSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+  });
+});
+
+// Verify 6-digit OTP & login or create a verified USR-XXXXXX account
+app.post('/api/auth/verify-otp', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`otp-verify:${ip}`)) {
+    res.status(429).json({ error: 'Too many verification attempts. Please wait a few minutes.' });
+    return;
+  }
+
+  cleanupExpiredOtps();
+  const channelRaw = String(req.body?.channel || '').trim().toLowerCase();
+  const rawIdentifier = sanitizeText(req.body?.identifier, 120);
+  const code = String(req.body?.otp || '').replace(/[^0-9]/g, '');
+  const displayName = sanitizeText(req.body?.displayName, 60);
+
+  const channel: 'phone' | 'email' | null =
+    channelRaw === 'phone' || channelRaw === 'email'
+      ? channelRaw
+      : rawIdentifier.includes('@')
+        ? 'email'
+        : 'phone';
+
+  if (!channel || !rawIdentifier || code.length !== 6) {
+    res.status(400).json({ error: 'Enter the 6-digit OTP code.' });
+    return;
+  }
+
+  const identifier =
+    channel === 'email' ? normalizeEmail(rawIdentifier) : normalizePhone10OrIntl(rawIdentifier);
+  const key = `${channel}:${identifier}`;
+  const challenge = otpChallenges.get(key);
+
+  if (!challenge || challenge.expiresAt <= Date.now()) {
+    otpChallenges.delete(key);
+    res.status(400).json({ error: 'OTP expired or not requested. Please send a new OTP.' });
+    return;
+  }
+
+  if (challenge.attempts >= OTP_MAX_ATTEMPTS) {
+    otpChallenges.delete(key);
+    res.status(429).json({ error: 'Too many wrong OTP attempts. Please request a new OTP.' });
+    return;
+  }
+
+  const expectedHash = challenge.otpHash;
+  const providedHash = hashOtpCode(channel, identifier, code);
+  if (!safeEqualHex(expectedHash, providedHash)) {
+    challenge.attempts += 1;
+    res.status(401).json({ error: 'Incorrect OTP. Please check and try again.' });
+    return;
+  }
+
+  otpChallenges.delete(key);
+  const result = findOrCreateVerifiedUser({ channel, identifier, displayName });
+  if (result.user.blocked) {
+    res.status(403).json({ error: blockedMessage(result.user) });
+    return;
+  }
+
+  res.json({
+    guest: publicGuestSummary(result.user),
+    guestKey: result.guestKey,
+    newAccount: result.newAccount,
+  });
+});
+
+// Verify a real Supabase Auth OTP session token server-side and issue app credentials
+app.post('/api/auth/supabase-login', async (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`supa-login:${ip}`)) {
+    res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
+    return;
+  }
+
+  const accessToken = String(req.body?.accessToken || '').trim();
+  const displayName = sanitizeText(req.body?.displayName, 60);
+  if (!accessToken || accessToken.length < 20 || accessToken.length > 4096) {
+    res.status(400).json({ error: 'Missing Supabase verification token.' });
+    return;
+  }
+
+  const supabaseUrl = (process.env.SUPABASE_URL || 'https://kqgumhehevipqdlboqeh.supabase.co').replace(/\/+$/, '');
+  const supabaseApiKey = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    'sb_publishable_pJnSPwOLX1nd7rPxpVmH2A_W2UUTfkn'
+  ).trim();
+
+  try {
+    const verifyRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        apikey: supabaseApiKey,
+      },
+    });
+    if (!verifyRes.ok) {
+      res.status(401).json({ error: 'OTP verification token is invalid or expired.' });
+      return;
+    }
+    const supaUser = (await verifyRes.json().catch(() => null)) as {
+      email?: string;
+      phone?: string;
+      email_confirmed_at?: string;
+      phone_confirmed_at?: string;
+    } | null;
+
+    const verifiedEmail = supaUser?.email ? normalizeEmail(supaUser.email) : '';
+    const verifiedPhone = supaUser?.phone ? normalizePhone10OrIntl(supaUser.phone) : '';
+
+    if (verifiedEmail && isValidEmail(verifiedEmail)) {
+      const result = findOrCreateVerifiedUser({
+        channel: 'email',
+        identifier: verifiedEmail,
+        displayName,
+      });
+      if (result.user.blocked) {
+        res.status(403).json({ error: blockedMessage(result.user) });
+        return;
+      }
+      res.json({
+        guest: publicGuestSummary(result.user),
+        guestKey: result.guestKey,
+        newAccount: result.newAccount,
+      });
+      return;
+    }
+
+    if (verifiedPhone && isValidPhone(verifiedPhone)) {
+      const result = findOrCreateVerifiedUser({
+        channel: 'phone',
+        identifier: verifiedPhone,
+        displayName,
+      });
+      if (result.user.blocked) {
+        res.status(403).json({ error: blockedMessage(result.user) });
+        return;
+      }
+      res.json({
+        guest: publicGuestSummary(result.user),
+        guestKey: result.guestKey,
+        newAccount: result.newAccount,
+      });
+      return;
+    }
+
+    res.status(400).json({ error: 'Verified email or phone number not found in session.' });
+  } catch {
+    res.status(502).json({ error: 'Could not verify OTP session with auth server.' });
+  }
 });
 
 // Guest dashboard (strictly scoped to authenticated guestId)
@@ -2482,24 +2995,42 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
   );
 
   const customers = db.guests
-    .map((g) => ({
-      guestId: g.guestId,
-      displayName: g.displayName || '',
-      username: g.username || '',
-      contactEmail: g.contactEmail || '',
-      contactPhone: g.contactPhone || '',
-      hasProfilePassword: Boolean(g.profilePasswordHash),
-      walletBalance: roundMoney(g.walletBalance),
-      coinBalance: Math.max(0, Math.round(g.coinBalance ?? 0)),
-      blocked: Boolean(g.blocked),
-      blockedReason: g.blockedReason || '',
-      orderCount: db.orders.filter((o) => o.guestId === g.guestId).length,
-      pendingPayments: db.payments.filter(
-        (p) => p.guestId === g.guestId && p.status === 'pending',
-      ).length,
-      lastActiveAt: g.lastActiveAt || g.updatedAt || g.createdAt,
-      createdAt: g.createdAt,
-    }))
+    .map((g) => {
+      const inferredIsGuest =
+        g.isGuest !== undefined
+          ? Boolean(g.isGuest)
+          : g.guestId.startsWith('SWH-') && !g.contactEmail && !g.contactPhone;
+      const authMethod =
+        g.authMethod ||
+        (inferredIsGuest
+          ? 'guest'
+          : g.profilePasswordHash
+            ? 'password'
+            : g.contactPhone
+              ? 'phone_otp'
+              : 'email_otp');
+      return {
+        guestId: g.guestId,
+        displayName: g.displayName || '',
+        username: g.username || '',
+        contactEmail: g.contactEmail || '',
+        contactPhone: g.contactPhone || '',
+        hasProfilePassword: Boolean(g.profilePasswordHash),
+        authMethod,
+        isVerified: Boolean(g.isVerified || g.phoneVerifiedAt || g.emailVerifiedAt),
+        isGuest: inferredIsGuest,
+        walletBalance: roundMoney(g.walletBalance),
+        coinBalance: Math.max(0, Math.round(g.coinBalance ?? 0)),
+        blocked: Boolean(g.blocked),
+        blockedReason: g.blockedReason || '',
+        orderCount: db.orders.filter((o) => o.guestId === g.guestId).length,
+        pendingPayments: db.payments.filter(
+          (p) => p.guestId === g.guestId && p.status === 'pending',
+        ).length,
+        lastActiveAt: g.lastActiveAt || g.updatedAt || g.createdAt,
+        createdAt: g.createdAt,
+      };
+    })
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
   res.json({

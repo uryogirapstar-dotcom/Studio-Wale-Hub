@@ -5,11 +5,12 @@ import {
   CheckCircle2,
   Copy,
   LogIn,
+  LogOut,
   Mail,
   Phone,
   Save,
+  ShieldCheck,
   UserCircle2,
-  UserPlus,
 } from 'lucide-react';
 import type { GuestAccountSummary, GuestProfileUpdatePayload } from '../types';
 import { formatINR } from '../lib/api';
@@ -177,10 +178,6 @@ export function ProfileView({
     try {
       await onStartNewGuest();
       setConfirmNewGuest(false);
-      setProfileMsg({
-        type: 'ok',
-        text: 'Started a fresh Guest ID.',
-      });
     } catch (err) {
       setProfileMsg({
         type: 'err',
@@ -217,11 +214,23 @@ export function ProfileView({
             <UserCircle2 className="w-7 h-7" />
           </div>
           <div className="min-w-0">
-            <p className="font-display text-lg font-bold text-white truncate">
-              {guest.displayName || 'Guest Customer'}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-display text-lg font-bold text-white truncate">
+                {guest.displayName || (guest.isGuest === false ? 'Verified User' : 'Guest Customer')}
+              </p>
+              {guest.isVerified && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
+                  <ShieldCheck className="w-3 h-3" />
+                  {guest.authMethod === 'phone_otp'
+                    ? 'Mobile OTP Verified'
+                    : guest.authMethod === 'email_otp'
+                      ? 'Gmail OTP Verified'
+                      : 'Verified'}
+                </span>
+              )}
+            </div>
             <div className="text-xs text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-1 mt-0.5">
-              <span className="font-mono tabular-nums">{guest.guestId}</span>
+              <span className="font-mono tabular-nums text-amber-200">{guest.guestId}</span>
               {guest.contactPhone && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -445,32 +454,32 @@ export function ProfileView({
             </button>
           </form>
 
-          {/* Optional: Switch to Fresh Guest ID */}
+          {/* Logout / Switch Account (returns to OTP Login — no guest ID created) */}
           <div className="pt-4 border-t border-violet-300/12">
             {!confirmNewGuest ? (
               <button
                 type="button"
                 onClick={() => setConfirmNewGuest(true)}
-                className="min-h-[44px] w-full rounded-xl border border-violet-300/20 bg-[#0d1129] text-xs font-semibold text-slate-300 hover:border-violet-300/40 hover:text-white inline-flex items-center justify-center gap-2 cursor-pointer"
+                className="min-h-[44px] w-full rounded-xl border border-rose-400/25 bg-rose-500/10 text-xs font-semibold text-rose-200 hover:bg-rose-500/18 inline-flex items-center justify-center gap-2 cursor-pointer"
               >
-                <UserPlus className="w-4 h-4" />
-                Switch to a Fresh Guest ID
+                <LogOut className="w-4 h-4" />
+                Logout / Switch Account
               </button>
             ) : (
               <div className="rounded-2xl border border-amber-400/35 bg-amber-500/10 p-3.5 space-y-2.5">
                 <p className="text-xs text-amber-100 leading-relaxed">
-                  {isRegistered
-                    ? 'You can sign back into this account anytime with your Mobile Number or Gmail ID and password.'
-                    : 'This guest account is not linked yet. Save your Mobile Number or Gmail ID first if you want to return to it later.'}
+                  {guest.isVerified || isRegistered
+                    ? 'Logout hone ke baad aap apni Mobile No. ya Gmail OTP se wapas login kar sakte hain.'
+                    : 'Ye purani guest ID hai. Logout karne se pehle apna Mobile No. ya Gmail save kar lein.'}
                 </p>
                 <div className="flex gap-2">
                   <button
                     type="button"
                     disabled={creatingNewGuest}
                     onClick={handleConfirmNewGuest}
-                    className="flex-1 min-h-[40px] rounded-xl bg-amber-500 hover:bg-amber-400 text-xs font-bold text-slate-950 cursor-pointer disabled:opacity-50"
+                    className="flex-1 min-h-[40px] rounded-xl bg-rose-500 hover:bg-rose-400 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
                   >
-                    {creatingNewGuest ? 'Creating...' : 'Confirm Fresh ID'}
+                    {creatingNewGuest ? 'Logging out...' : 'Confirm Logout'}
                   </button>
                   <button
                     type="button"

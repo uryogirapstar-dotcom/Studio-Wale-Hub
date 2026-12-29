@@ -103,22 +103,45 @@ export async function fetchSupabaseAdminOverview(): Promise<AdminOverviewRespons
     updatedAt: String(row.updated_at || ''),
   };
 
-  const customers: AdminCustomerRow[] = (usersRes.data || []).map((u: any) => ({
-    guestId: String(u.guest_id || ''),
-    displayName: String(u.display_name || ''),
-    username: String(u.username || ''),
-    contactEmail: String(u.contact_email || ''),
-    contactPhone: String(u.contact_phone || ''),
-    hasProfilePassword: Boolean(u.has_profile_password),
-    walletBalance: Number(u.wallet_balance) || 0,
-    coinBalance: Number(u.coin_balance) || 0,
-    blocked: Boolean(u.blocked),
-    blockedReason: String(u.blocked_reason || ''),
-    orderCount: Number(u.order_count) || 0,
-    pendingPayments: Number(u.pending_payments) || 0,
-    lastActiveAt: String(u.last_active_at || ''),
-    createdAt: String(u.created_at || ''),
-  }));
+  const customers: AdminCustomerRow[] = (usersRes.data || [])
+    .map((u: any) => {
+      const id = String(u.guest_id || '');
+      const email = String(u.contact_email || '');
+      const phone = String(u.contact_phone || '');
+      const hasPass = Boolean(u.has_profile_password);
+      const inferredIsGuest =
+        u.is_guest !== undefined && u.is_guest !== null
+          ? Boolean(u.is_guest)
+          : id.startsWith('SWH-') && !email && !phone;
+      const authMethod = (u.auth_method ||
+        (inferredIsGuest
+          ? 'guest'
+          : hasPass
+            ? 'password'
+            : phone
+              ? 'phone_otp'
+              : 'email_otp')) as AdminCustomerRow['authMethod'];
+      return {
+        guestId: id,
+        displayName: String(u.display_name || ''),
+        username: String(u.username || ''),
+        contactEmail: email,
+        contactPhone: phone,
+        hasProfilePassword: hasPass,
+        authMethod,
+        isVerified: Boolean(u.is_verified),
+        isGuest: inferredIsGuest,
+        walletBalance: Number(u.wallet_balance) || 0,
+        coinBalance: Number(u.coin_balance) || 0,
+        blocked: Boolean(u.blocked),
+        blockedReason: String(u.blocked_reason || ''),
+        orderCount: Number(u.order_count) || 0,
+        pendingPayments: Number(u.pending_payments) || 0,
+        lastActiveAt: String(u.last_active_at || ''),
+        createdAt: String(u.created_at || ''),
+      };
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
   const orders: OrderRecord[] = (ordersRes.data || []).map((o: any) => ({
     id: String(o.id),
@@ -481,4 +504,51 @@ export async function refundSupabaseDirectOrder(
     createdAt: now,
   });
 }
+
+export async function mirrorUserToSupabase(user: {
+  guestId: string;
+  displayName?: string;
+  username?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  hasProfilePassword?: boolean;
+  authMethod?: string;
+  isVerified?: boolean;
+  isGuest?: boolean;
+  walletBalance?: number;
+  coinBalance?: number;
+  createdAt?: string;
+}): Promise<void> {
+  if (!user.guestId) return;
+  const now = new Date().toISOString();
+  const baseRow: Record<string, any> = {
+    guest_id: user.guestId,
+    display_name: user.displayName || '',
+    username: user.username || '',
+    contact_email: user.contactEmail || '',
+    contact_phone: user.contactPhone || '',
+    has_profile_password: Boolean(user.hasProfilePassword),
+    wallet_balance: Number(user.walletBalance) || 0,
+    coin_balance: Number(user.coinBalance) || 0,
+    blocked: false,
+    blocked_reason: '',
+    last_active_at: now,
+    created_at: user.createdAt || now,
+  };
+  const extendedRow: Record<string, any> = {
+    ...baseRow,
+    auth_method: user.authMethod || (user.contactPhone ? 'phone_otp' : 'email_otp'),
+    is_verified: Boolean(user.isVerified),
+    is_guest: user.isGuest === true,
+  };
+  try {
+    const { error } = await supabase.from('admin_users').upsert(extendedRow);
+    if (error && error.message?.toLowerCase().includes('column')) {
+      await supabase.from('admin_users').upsert(baseRow);
+    }
+  } catch {
+    // Non-fatal; server sync also handles persistence
+  }
+}
+
 

@@ -206,6 +206,8 @@ export interface CloudAdminSnapshotData {
   meta: CloudAdminMeta | null;
 }
 
+export type AuthMethod = 'phone_otp' | 'email_otp' | 'password' | 'guest';
+
 export interface GuestAccountSummary {
   guestId: string;
   walletBalance: number;
@@ -219,6 +221,9 @@ export interface GuestAccountSummary {
   contactPhone?: string;
   contactHint?: string;
   hasProfilePassword?: boolean;
+  authMethod?: AuthMethod;
+  isVerified?: boolean;
+  isGuest?: boolean;
   referralCode?: string;
   referredByGuestId?: string | null;
 }
@@ -284,6 +289,7 @@ export interface GuestProfileUpdatePayload {
 export interface GuestLoginResponse {
   guest: GuestAccountSummary;
   guestKey: string;
+  newAccount?: boolean;
 }
 
 export interface GuestInitResponse {
@@ -313,6 +319,9 @@ export interface AdminCustomerRow {
   contactEmail?: string;
   contactPhone?: string;
   hasProfilePassword?: boolean;
+  authMethod?: AuthMethod;
+  isVerified?: boolean;
+  isGuest?: boolean;
   walletBalance: number;
   coinBalance?: number;
   blocked?: boolean;

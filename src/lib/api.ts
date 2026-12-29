@@ -186,6 +186,53 @@ export async function loginGuestWithContact(
   });
 }
 
+export async function fetchAuthProviders(): Promise<{
+  emailOtp: boolean;
+  emailResendConfigured: boolean;
+  phoneSmsConfigured: boolean;
+}> {
+  return requestJson('/api/auth/providers');
+}
+
+export async function sendAuthOtp(payload: {
+  channel: 'phone' | 'email';
+  identifier: string;
+}): Promise<{
+  ok: boolean;
+  useSupabaseAuth?: boolean;
+  channel: 'phone' | 'email';
+  provider: string;
+  expiresInSeconds?: number;
+  resendAfterSeconds?: number;
+}> {
+  return requestJson('/api/auth/send-otp', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function verifyAuthOtp(payload: {
+  channel: 'phone' | 'email';
+  identifier: string;
+  otp: string;
+  displayName?: string;
+}): Promise<GuestLoginResponse> {
+  return requestJson('/api/auth/verify-otp', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function exchangeSupabaseOtpSession(payload: {
+  accessToken: string;
+  displayName?: string;
+}): Promise<GuestLoginResponse> {
+  return requestJson('/api/auth/supabase-login', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function rotateGuestRecoveryCode(
   creds: StoredGuestCredentials,
 ): Promise<{ recoveryCode: string }> {

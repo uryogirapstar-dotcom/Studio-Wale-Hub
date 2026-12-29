@@ -19,6 +19,7 @@ import type {
   BankDetails,
   BroadcastNotification,
   GuestAccountSummary,
+  GuestLoginResponse,
   GuestProfileUpdatePayload,
   OfferItem,
   OrderNotificationRecord,
@@ -45,7 +46,6 @@ import {
   fetchReferralSummary,
   fetchSupportTickets,
   formatINR,
-  initGuestSession,
   loadStoredGuest,
   loginGuestWithContact,
   saveStoredGuest,
@@ -65,6 +65,7 @@ import { AddMoneyModal } from './components/AddMoneyModal';
 import { NotificationCenterModal } from './components/NotificationCenterModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { SplashScreen } from './components/SplashScreen';
+import { ClientAuthScreen } from './components/ClientAuthScreen';
 import { RewardAdModal } from './components/RewardAdModal';
 import { AdBanner } from './components/AdBanner';
 import { useAppUpdate } from './hooks/useAppUpdate';
@@ -82,7 +83,10 @@ import {
   startClientOrderWatcher,
   syncNativeOrderMonitor,
 } from './lib/notifications';
-import { mirrorOrderToSupabaseAndNotifyAdmin } from './lib/supabaseAdmin';
+import {
+  mirrorOrderToSupabaseAndNotifyAdmin,
+  mirrorUserToSupabase,
+} from './lib/supabaseAdmin';
 
 const APP_BUILD_MODE: 'client' | 'admin' | 'all' =
   typeof __APP_BUILD_MODE__ !== 'undefined' ? __APP_BUILD_MODE__ : 'all';
@@ -305,14 +309,7 @@ export default function App() {
   );
   const [clientOrderToast, setClientOrderToast] = useState<OrderNotificationRecord | null>(null);
 
-  // Client Real-Time & Closed-APK Order Notifications
-  const [clientNotifications, setClientNotifications] = useState<OrderNotificationRecord[]>([]);
-  const [notifCenterOpen, setNotifCenterOpen] = useState(false);
-  const [notifPermission, setNotifPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
-  const [bgMonitorEnabled, setBgMonitorEnabled] = useState<boolean>(() =>
-    loadBackgroundMonitorPref('client'),
-  );
-  const [clientOrderToast, setClientOrderToast] = useState<OrderNotificationRecord | null>(null);
+
 
   const requireOnline = () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -323,6 +320,7 @@ export default function App() {
   };
 
   const syncGuestDashboard = useCallback(async (activeCreds: StoredGuestCredentials) => {
+    if (!activeCreds || !activeCreds.guestId) return;
     const [dashboard, ticketRes, refRes] = await Promise.all([
       fetchGuestDashboard(activeCreds),
       fetchSupportTickets(activeCreds),
@@ -487,22 +485,27 @@ export default function App() {
         return;
       }
 
-      const initResult = await initGuestSession(stored);
-
-      let activeCreds: StoredGuestCredentials;
-      if (initResult.reused && stored) {
-        activeCreds = stored;
-      } else {
-        activeCreds = {
-          guestId: initResult.guest.guestId,
-          guestKey: initResult.guestKey || '',
-          recoveryCode: initResult.recoveryCode || '',
-        };
-        saveStoredGuest(activeCreds);
+      if (!stored) {
+        // Do NOT auto-create a guest ID — show OTP login screen instead
+        setCreds(null);
+        setGuestSummary(null);
+        return;
       }
 
-      setCreds(activeCreds);
-      await syncGuestDashboard(activeCreds);
+      try {
+        setCreds(stored);
+        await syncGuestDashboard(stored);
+      } catch (sessionErr) {
+        const msg = sessionErr instanceof Error ? sessionErr.message.toLowerCase() : '';
+        if (msg.includes('valid guest session') || msg.includes('401') || msg.includes('unauthorized')) {
+          clearStoredGuest();
+          clearOfflineGuestSnapshot();
+          setCreds(null);
+          setGuestSummary(null);
+          return;
+        }
+        throw sessionErr;
+      }
     } catch (err) {
       if (cached) {
         if (Array.isArray(cached.services)) setServices(cached.services);
@@ -731,17 +734,7 @@ export default function App() {
     await syncGuestDashboard(creds);
   }
 
-  async function handleSaveProfile(payload: GuestProfileUpdatePayload) {
-    requireOnline();
-    if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
-    const res = await updateGuestProfile(creds, payload);
-    setGuestSummary(res.guest);
-    saveOfflineSnapshot({ guestSummary: res.guest });
-  }
-
-  async function handleLoginWithContact(identifier: string, password: string) {
-    requireOnline();
-    const res = await loginGuestWithContact(identifier, password);
+  async function handleClientAuthenticated(res: GuestLoginResponse) {
     const nextCreds: StoredGuestCredentials = {
       guestId: res.guest.guestId,
       guestKey: res.guestKey,
@@ -750,23 +743,73 @@ export default function App() {
     saveStoredGuest(nextCreds);
     setCreds(nextCreds);
     setGuestSummary(res.guest);
+    setWalletBalance(res.guest.walletBalance ?? 0);
+    setBootError(null);
+    resetOverlays();
+    setActiveTab('create');
+    void mirrorUserToSupabase({
+      guestId: res.guest.guestId,
+      displayName: res.guest.displayName,
+      username: res.guest.username,
+      contactEmail: res.guest.contactEmail,
+      contactPhone: res.guest.contactPhone,
+      hasProfilePassword: res.guest.hasProfilePassword,
+      authMethod: res.guest.authMethod,
+      isVerified: res.guest.isVerified,
+      isGuest: res.guest.isGuest,
+      walletBalance: res.guest.walletBalance,
+      coinBalance: res.guest.coinBalance,
+      createdAt: res.guest.createdAt,
+    });
     await syncGuestDashboard(nextCreds);
   }
 
-  async function handleStartNewGuest() {
-    requireOnline();
+  async function handleLogoutClient() {
     clearStoredGuest();
     clearOfflineGuestSnapshot();
-    const initResult = await initGuestSession(null);
-    const nextCreds: StoredGuestCredentials = {
-      guestId: initResult.guest.guestId,
-      guestKey: initResult.guestKey || '',
-      recoveryCode: initResult.recoveryCode || '',
-    };
-    saveStoredGuest(nextCreds);
-    setCreds(nextCreds);
-    setGuestSummary(initResult.guest);
-    await syncGuestDashboard(nextCreds);
+    setCreds(null);
+    setGuestSummary(null);
+    setWalletBalance(0);
+    setOrders([]);
+    setPayments([]);
+    setWithdrawals([]);
+    setTransactions([]);
+    setTickets([]);
+    setReferralSummary(null);
+    resetOverlays();
+    setActiveTab('create');
+  }
+
+  async function handleSaveProfile(payload: GuestProfileUpdatePayload) {
+    requireOnline();
+    if (!creds) throw new Error('Please login first.');
+    const res = await updateGuestProfile(creds, payload);
+    setGuestSummary(res.guest);
+    saveOfflineSnapshot({ guestSummary: res.guest });
+    void mirrorUserToSupabase({
+      guestId: res.guest.guestId,
+      displayName: res.guest.displayName,
+      username: res.guest.username,
+      contactEmail: res.guest.contactEmail,
+      contactPhone: res.guest.contactPhone,
+      hasProfilePassword: res.guest.hasProfilePassword,
+      authMethod: res.guest.authMethod,
+      isVerified: res.guest.isVerified,
+      isGuest: res.guest.isGuest,
+      walletBalance: res.guest.walletBalance,
+      coinBalance: res.guest.coinBalance,
+      createdAt: res.guest.createdAt,
+    });
+  }
+
+  async function handleLoginWithContact(identifier: string, password: string) {
+    requireOnline();
+    const res = await loginGuestWithContact(identifier, password);
+    await handleClientAuthenticated(res);
+  }
+
+  async function handleStartNewGuest() {
+    await handleLogoutClient();
   }
 
   async function handleSubmitTicket(payload: {
@@ -822,33 +865,7 @@ export default function App() {
     }
   }
 
-  async function handleRequestClientNotifPermission() {
-    const res = await ensureNotificationPermission();
-    setNotifPermission(res);
-    if (res === 'granted' && creds?.guestId) {
-      await syncNativeOrderMonitor({
-        audience: 'client',
-        guestId: creds.guestId,
-        backgroundServiceEnabled: bgMonitorEnabled,
-      });
-    }
-  }
 
-  async function handleToggleClientBgMonitor(nextEnabled: boolean) {
-    setBgMonitorEnabled(nextEnabled);
-    saveBackgroundMonitorPref('client', nextEnabled);
-    if (nextEnabled && notifPermission !== 'granted') {
-      const perm = await ensureNotificationPermission();
-      setNotifPermission(perm);
-    }
-    if (creds?.guestId) {
-      await syncNativeOrderMonitor({
-        audience: 'client',
-        guestId: creds.guestId,
-        backgroundServiceEnabled: nextEnabled,
-      });
-    }
-  }
 
   const pendingOrdersCount = orders.filter(
     (o) => o.status === 'pending' || o.status === 'in_progress',
@@ -1150,6 +1167,11 @@ export default function App() {
   // Animated 2.5s Splash Screen on Customer App startup
   if (!isAdminAppMode && showSplash) {
     return <SplashScreen onFinish={() => setShowSplash(false)} />;
+  }
+
+  // Require Mobile/Gmail OTP login before entering Client App — prevents auto Guest ID creation
+  if (!isAdminAppMode && !booting && !bootError && !creds?.guestId) {
+    return <ClientAuthScreen onAuthenticated={handleClientAuthenticated} />;
   }
 
   return (

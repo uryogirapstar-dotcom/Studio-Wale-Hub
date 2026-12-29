@@ -300,6 +300,7 @@ export function AdminPanel({
   const [blockingGuestId, setBlockingGuestId] = useState<string | null>(null);
   const [blockReasonInput, setBlockReasonInput] = useState<Record<string, string>>({});
   const [customerSearch, setCustomerSearch] = useState('');
+  const [customerFilter, setCustomerFilter] = useState<'all' | 'new' | 'verified' | 'guest'>('all');
 
   // Broadcast push notifications & transactions filter
   const [broadcast, setBroadcast] = useState<BroadcastNotification>(DEFAULT_BROADCAST_NOTIFICATION);
@@ -318,15 +319,7 @@ export function AdminPanel({
     loadBackgroundMonitorPref('admin'),
   );
 
-  // Real-time & Closed-APK Order Notifications (Admin)
-  const [adminNotifications, setAdminNotifications] = useState<OrderNotificationRecord[]>(() =>
-    loadNotificationHistory('admin'),
-  );
-  const [notifModalOpen, setNotifModalOpen] = useState(false);
-  const [notifPermission, setNotifPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
-  const [bgMonitorEnabled, setBgMonitorEnabled] = useState<boolean>(() =>
-    loadBackgroundMonitorPref('admin'),
-  );
+
 
   // Change password
   const [curPass, setCurPass] = useState('');
@@ -582,9 +575,29 @@ export function AdminPanel({
       },
     });
 
+    const usersChannel = supabase
+      .channel('swh_admin_users_live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'admin_users' },
+        (payload: any) => {
+          if (payload?.eventType === 'INSERT' && payload?.new?.guest_id) {
+            const newId = String(payload.new.guest_id);
+            const contact = String(payload.new.contact_phone || payload.new.contact_email || '');
+            setToast({
+              type: 'ok',
+              text: `New User ID Joined: ${newId}${contact ? ` (${contact})` : ''}`,
+            });
+          }
+          void loadOverview();
+        },
+      )
+      .subscribe();
+
     return () => {
       stopWatcher();
       cleanPush?.();
+      void supabase.removeChannel(usersChannel);
     };
   }, [token, status?.authenticated, supaSession, bgMonitorEnabled, loadOverview]);
 
@@ -674,36 +687,7 @@ export function AdminPanel({
     };
   }, [token, status?.authenticated, supaSession, bgMonitorEnabled, loadOverview]);
 
-  async function handleRequestAdminNotifPermission() {
-    const res = await ensureNotificationPermission();
-    setNotifPermission(res);
-    if (res === 'granted') {
-      await syncNativeOrderMonitor({
-        audience: 'admin',
-        backgroundServiceEnabled: bgMonitorEnabled,
-      });
-      setToast({ type: 'ok', text: 'Order notifications enabled!' });
-    }
-  }
 
-  async function handleToggleAdminBgMonitor(nextEnabled: boolean) {
-    setBgMonitorEnabled(nextEnabled);
-    saveBackgroundMonitorPref('admin', nextEnabled);
-    if (nextEnabled && notifPermission !== 'granted') {
-      const perm = await ensureNotificationPermission();
-      setNotifPermission(perm);
-    }
-    await syncNativeOrderMonitor({
-      audience: 'admin',
-      backgroundServiceEnabled: nextEnabled,
-    });
-    setToast({
-      type: 'ok',
-      text: nextEnabled
-        ? '24/7 Closed-App Order Alerts ON! APK band hone par bhi naye order ki notification aayegi.'
-        : '24/7 Closed-App Order Alerts paused.',
-    });
-  }
 
   function getAuthRedirectUrl(): string | undefined {
     if (typeof window === 'undefined') return undefined;
@@ -4317,19 +4301,88 @@ export function AdminPanel({
       )}
 
       {/* Section: Customers, Block/Unblock, Wallet & Coin Adjust */}
-      {section === 'wallets' && overview && (
+      {section === 'wallets' && overview && (() => {
+        const nowMs = Date.now();
+        const isNewUser = (iso: string) => {
+          const ts = new Date(iso).getTime();
+          return Number.isFinite(ts) && nowMs - ts <= 48 * 60 * 60 * 1000;
+        };
+        const isGuestAccount = (c: (typeof overview.customers)[number]) =>
+          c.isGuest !== undefined
+            ? Boolean(c.isGuest)
+            : c.guestId.startsWith('SWH-') && !c.contactEmail && !c.contactPhone;
+        const isVerifiedAccount = (c: (typeof overview.customers)[number]) =>
+          Boolean(c.isVerified || c.authMethod === 'phone_otp' || c.authMethod === 'email_otp' || c.guestId.startsWith('USR-'));
+
+        const totalNewCount = overview.customers.filter((c) => isNewUser(c.createdAt)).length;
+        const totalVerifiedCount = overview.customers.filter((c) => isVerifiedAccount(c)).length;
+        const totalGuestCount = overview.customers.filter((c) => isGuestAccount(c)).length;
+
+        const filteredCustomers = [...overview.customers]
+          .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+          .filter((customer) => {
+            if (customerFilter === 'new' && !isNewUser(customer.createdAt)) return false;
+            if (customerFilter === 'verified' && !isVerifiedAccount(customer)) return false;
+            if (customerFilter === 'guest' && !isGuestAccount(customer)) return false;
+            const q = customerSearch.trim().toLowerCase();
+            if (!q) return true;
+            return (
+              customer.guestId.toLowerCase().includes(q) ||
+              (customer.displayName || '').toLowerCase().includes(q) ||
+              (customer.username || '').toLowerCase().includes(q) ||
+              (customer.contactPhone || '').toLowerCase().includes(q) ||
+              (customer.contactEmail || '').toLowerCase().includes(q)
+            );
+          });
+
+        return (
         <section className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <input
-              type="search"
-              value={customerSearch}
-              onChange={(e) => setCustomerSearch(e.target.value)}
-              placeholder="Search by Guest ID, Name, Phone, or Email..."
-              className="input-dark w-full sm:max-w-md min-h-[44px] px-3.5 rounded-xl text-sm"
-            />
-            <span className="text-xs text-slate-400 tabular-nums">
-              Showing {overview.customers.length} users
-            </span>
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <input
+                type="search"
+                value={customerSearch}
+                onChange={(e) => setCustomerSearch(e.target.value)}
+                placeholder="Search by User ID (USR-...), Name, Mobile No, or Gmail..."
+                className="input-dark w-full sm:max-w-md min-h-[44px] px-3.5 rounded-xl text-sm"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void loadOverview()}
+                  className="min-h-[38px] px-3 rounded-xl border border-violet-300/20 bg-[#121636] text-xs font-semibold text-slate-200 hover:border-amber-400/50 cursor-pointer"
+                >
+                  Refresh IDs
+                </button>
+                <span className="text-xs text-slate-400 tabular-nums whitespace-nowrap">
+                  {filteredCustomers.length} / {overview.customers.length} users
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {([
+                { id: 'all', label: `All Users (${overview.customers.length})` },
+                { id: 'new', label: `New 48h (${totalNewCount})` },
+                { id: 'verified', label: `OTP Verified (${totalVerifiedCount})` },
+                { id: 'guest', label: `Old Guest (${totalGuestCount})` },
+              ] as const).map((pill) => (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => setCustomerFilter(pill.id)}
+                  className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                    customerFilter === pill.id
+                      ? pill.id === 'new'
+                        ? 'border-emerald-400/60 bg-emerald-500/22 text-emerald-100'
+                        : 'border-amber-400/60 bg-amber-500/20 text-amber-100'
+                      : 'border-violet-300/18 bg-[#0f1330] text-slate-300 hover:border-violet-300/35'
+                  }`}
+                >
+                  {pill.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           {adjustTarget && (
@@ -4390,49 +4443,91 @@ export function AdminPanel({
             </form>
           )}
 
-          {overview.customers.length === 0 ? (
+          {filteredCustomers.length === 0 ? (
             <div className="glossy-card rounded-3xl p-8 text-center text-slate-400">
-              No guest accounts yet.
+              No matching users found in this filter.
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3">
-              {overview.customers
-                .filter((customer) => {
-                  const q = customerSearch.trim().toLowerCase();
-                  if (!q) return true;
-                  return (
-                    customer.guestId.toLowerCase().includes(q) ||
-                    (customer.displayName || '').toLowerCase().includes(q) ||
-                    (customer.username || '').toLowerCase().includes(q) ||
-                    (customer.contactPhone || '').toLowerCase().includes(q) ||
-                    (customer.contactEmail || '').toLowerCase().includes(q)
-                  );
-                })
-                .map((customer) => (
-                  <div key={customer.guestId} className="glossy-card-soft rounded-2xl p-4 space-y-3">
+              {filteredCustomers.map((customer) => {
+                const isNew = isNewUser(customer.createdAt);
+                const method =
+                  customer.authMethod ||
+                  (isGuestAccount(customer)
+                    ? 'guest'
+                    : customer.contactPhone
+                      ? 'phone_otp'
+                      : customer.contactEmail
+                        ? 'email_otp'
+                        : 'password');
+                const badgeClass =
+                  method === 'phone_otp'
+                    ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                    : method === 'email_otp'
+                      ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
+                      : method === 'password'
+                        ? 'border-violet-400/40 bg-violet-500/15 text-violet-200'
+                        : 'border-amber-400/30 bg-amber-500/10 text-amber-200/90';
+                const badgeLabel =
+                  method === 'phone_otp'
+                    ? 'Mobile OTP'
+                    : method === 'email_otp'
+                      ? 'Gmail OTP'
+                      : method === 'password'
+                        ? 'Password'
+                        : 'Old Guest';
+
+                return (
+                  <div
+                    key={customer.guestId}
+                    className={`glossy-card-soft rounded-2xl p-4 space-y-3 ${
+                      isNew ? 'border border-emerald-400/40' : ''
+                    }`}
+                  >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="min-w-0">
+                      <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <p className="font-mono text-sm font-semibold text-white">
+                          <span className="font-mono text-sm font-bold text-amber-200 tracking-wide">
                             {customer.guestId}
-                            {customer.displayName ? (
-                              <span className="font-sans font-medium text-slate-300 ml-2">
-                                {customer.displayName}
-                              </span>
-                            ) : null}
-                            {customer.username ? (
-                              <span className="text-amber-300 ml-2">@{customer.username}</span>
-                            ) : null}
-                          </p>
+                          </span>
+                          {isNew && (
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-500 text-slate-950 text-[10px] font-extrabold uppercase tracking-wider">
+                              NEW
+                            </span>
+                          )}
+                          <span className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeClass}`}>
+                            {badgeLabel}
+                          </span>
+                          {customer.displayName ? (
+                            <span className="font-sans text-sm font-semibold text-white">
+                              {customer.displayName}
+                            </span>
+                          ) : null}
+                          {customer.username ? (
+                            <span className="text-amber-300 text-xs">@{customer.username}</span>
+                          ) : null}
                           {customer.blocked && (
                             <span className="text-[11px] font-bold text-rose-300 uppercase">
                               · Blocked
                             </span>
                           )}
                         </div>
-                        <p className="text-xs text-slate-400 tabular-nums mt-0.5">
-                          {customer.contactPhone ? `${customer.contactPhone} · ` : ''}
-                          {customer.contactEmail ? `${customer.contactEmail} · ` : ''}
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-200">
+                          {customer.contactPhone && (
+                            <span className="font-mono text-emerald-200">
+                              📱 {customer.contactPhone}
+                            </span>
+                          )}
+                          {customer.contactEmail && (
+                            <span className="text-sky-200 break-all">
+                              ✉️ {customer.contactEmail}
+                            </span>
+                          )}
+                          {!customer.contactPhone && !customer.contactEmail && (
+                            <span className="text-slate-400 italic">No phone/email linked</span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-400 tabular-nums">
                           {customer.orderCount} orders · {customer.pendingPayments} pending · Joined{' '}
                           {formatDateTime(customer.createdAt)}
                         </p>
@@ -4498,11 +4593,13 @@ export function AdminPanel({
                       </button>
                     </div>
                   </div>
-                ))}
+                );
+              })}
             </div>
           )}
         </section>
-      )}
+        );
+      })()}
 
       {/* Section: Global Transaction History */}
       {section === 'transactions' && overview && (
