@@ -99,7 +99,6 @@ import {
 import {
   ADMIN_OWNER_EMAIL,
   ADMIN_OWNER_UID,
-  FIREBASE_AUTH_HANDLER_URL,
   FIREBASE_DATABASE_ID,
   FIREBASE_PROJECT_ID,
   auth,
@@ -114,6 +113,7 @@ import {
   waitForAuthReady,
   type AdminCloudAccessStatus,
 } from '../lib/firebase';
+import { AdminAuthScreen } from './AdminAuthScreen';
 import {
   PLATFORM_META,
   PlatformGlyph,
@@ -194,16 +194,9 @@ export function AdminPanel({
 }: AdminPanelProps) {
   const [status, setStatus] = useState<AdminStatusResponse | null>(null);
   const [checking, setChecking] = useState(true);
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
+  const [firebaseReady, setFirebaseReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
-
-  // Forgot Password recovery (verified via Owner Google Account)
-  const [forgotMode, setForgotMode] = useState(false);
-  const [showPasswordLogin, setShowPasswordLogin] = useState(false);
-  const [resetNewPass, setResetNewPass] = useState('');
-  const [resetConfirmPass, setResetConfirmPass] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
 
@@ -314,20 +307,20 @@ export function AdminPanel({
   useEffect(() => {
     let mounted = true;
     waitForAuthReady()
-      .then((readyUser) => {
+      .then(async (readyUser) => {
         if (!mounted) return;
         setCloudUser(readyUser);
         if (readyUser) {
-          verifyAdminCloudAccess(false)
-            .then((access) => {
-              if (mounted) setCloudAccess(access);
-            })
-            .catch(() => undefined);
+          const access = await verifyAdminCloudAccess(false).catch(() => null);
+          if (mounted) setCloudAccess(access);
         } else {
           setCloudAccess(null);
         }
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (mounted) setFirebaseReady(true);
+      });
 
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setCloudUser(user);
@@ -586,10 +579,10 @@ export function AdminPanel({
   }, [loadStatus]);
 
   useEffect(() => {
-    if (token && status?.authenticated) {
+    if (firebaseReady && token && status?.authenticated && cloudIsOwner) {
       loadOverview();
     }
-  }, [token, status?.authenticated, loadOverview]);
+  }, [firebaseReady, token, status?.authenticated, cloudIsOwner, loadOverview]);
 
   async function handleGoogleAdminLogin() {
     setAuthError(null);
@@ -610,12 +603,12 @@ export function AdminPanel({
         return;
       }
       setCloudUser(user);
-      const [idToken, access] = await Promise.all([
-        user.getIdToken(true),
+      const idToken = await user.getIdToken(true);
+      const [access, res] = await Promise.all([
         verifyAdminCloudAccess(false).catch(() => null),
+        loginAdminWithGoogle(idToken),
       ]);
       if (access) setCloudAccess(access);
-      const res = await loginAdminWithGoogle(idToken);
       hasRestoredFromCloudRef.current = false;
       onTokenChange(res.token);
       setStatus((prev) => ({
@@ -754,54 +747,57 @@ export function AdminPanel({
     }
   }
 
-  async function handleSetupSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleSetupPassword(nextPass: string, nextConfirm: string): Promise<boolean> {
     setAuthError(null);
-    const hasMix = /[A-Z]/.test(password) && /[a-z]/.test(password) && /[0-9]/.test(password);
-    if (password.length < 10 || !hasMix) {
+    const hasMix = /[A-Z]/.test(nextPass) && /[a-z]/.test(nextPass) && /[0-9]/.test(nextPass);
+    if (nextPass.length < 10 || !hasMix) {
       setAuthError('Use at least 10 characters with uppercase, lowercase, and a number.');
-      return;
+      return false;
     }
-    if (password !== confirmPassword) {
+    if (nextPass !== nextConfirm) {
       setAuthError('Passwords do not match.');
-      return;
+      return false;
     }
     setAuthBusy(true);
     try {
-      const res = await setupAdminPassword(password);
+      const res = await setupAdminPassword(nextPass);
       onTokenChange(res.token);
-      setPassword('');
-      setConfirmPassword('');
       setStatus({ configured: true, envManaged: false, authenticated: true });
+      return true;
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Setup failed.');
+      return false;
     } finally {
       setAuthBusy(false);
     }
   }
 
-  async function handleLoginSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleLoginPassword(nextPass: string): Promise<boolean> {
     setAuthError(null);
     setAuthBusy(true);
     try {
-      const res = await loginAdmin(password);
+      const res = await loginAdmin(nextPass);
       onTokenChange(res.token);
-      setPassword('');
       setStatus((prev) => (prev ? { ...prev, authenticated: true } : null));
+      return true;
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Login failed.');
+      return false;
     } finally {
       setAuthBusy(false);
     }
   }
 
   async function handleLogout() {
-    await logoutAdmin(token);
+    await logoutAdmin(token).catch(() => undefined);
     await signOutFirebase().catch(() => undefined);
     hasRestoredFromCloudRef.current = false;
+    setCloudUser(null);
+    setCloudAccess(null);
     setCloudSyncInfo(null);
     setCloudLoaded(false);
+    setAuthError(null);
+    setResetMessage(null);
     onTokenChange(null);
     setOverview(null);
     setStatus((prev) => (prev ? { ...prev, authenticated: false } : null));
@@ -1590,260 +1586,83 @@ export function AdminPanel({
     }
   }
 
-  async function handleForgotPasswordReset(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleForgotPasswordReset(nextPass: string, nextConfirm: string): Promise<boolean> {
     setAuthError(null);
     setResetMessage(null);
-    const hasMix = /[A-Z]/.test(resetNewPass) && /[a-z]/.test(resetNewPass) && /[0-9]/.test(resetNewPass);
-    if (resetNewPass.length < 10 || !hasMix) {
+    const hasMix = /[A-Z]/.test(nextPass) && /[a-z]/.test(nextPass) && /[0-9]/.test(nextPass);
+    if (nextPass.length < 10 || !hasMix) {
       setAuthError('Use at least 10 characters with uppercase, lowercase, and a number.');
-      return;
+      return false;
     }
-    if (resetNewPass !== resetConfirmPass) {
+    if (nextPass !== nextConfirm) {
       setAuthError('New passwords do not match.');
-      return;
+      return false;
     }
     setResetBusy(true);
     try {
       const user = await signInAdminWithGoogle();
       if (!user) {
-        return;
+        return false;
       }
       const authorized = await isAuthorizedAdminUser(user, true);
       if (!authorized) {
         await signOutFirebase();
         setAuthError(`Only the verified owner account (${ADMIN_OWNER_EMAIL}) can reset this password.`);
-        return;
+        return false;
       }
       setCloudUser(user);
-      const idToken = await user.getIdToken(true);
-      const res = await resetAdminPasswordWithGoogle(idToken, resetNewPass);
-      setResetNewPass('');
-      setResetConfirmPass('');
-      setForgotMode(false);
+      const [idToken, access] = await Promise.all([
+        user.getIdToken(true),
+        verifyAdminCloudAccess(false).catch(() => null),
+      ]);
+      if (access) setCloudAccess(access);
+      const res = await resetAdminPasswordWithGoogle(idToken, nextPass);
       onTokenChange(res.token);
       setStatus((prev) => (prev ? { ...prev, configured: true, authenticated: true } : null));
+      setResetMessage('Backup admin password updated and Owner Google account verified.');
+      return true;
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Password reset failed.');
+      return false;
     } finally {
       setResetBusy(false);
     }
   }
 
-  // Auth gate view
-  if (checking) {
+  // Unified Auth & Firebase Sync Gate: require both backend session AND live authorized Firebase Owner session
+  if (checking || !firebaseReady) {
     return (
       <div className="glossy-card rounded-3xl p-8 text-center text-slate-300">
-        Checking admin access...
+        Verifying SW Admin &amp; Firebase session...
       </div>
     );
   }
 
-  if (!token || !status?.authenticated) {
-    const needsSetup = status ? !status.configured : false;
+  const hasBackendSession = Boolean(token && status?.authenticated);
+  if (!hasBackendSession || !cloudIsOwner) {
     return (
-      <div className="max-w-md mx-auto space-y-5">
-        <button
-          type="button"
-          onClick={onBack}
-          className="min-h-[44px] px-4 rounded-xl border border-emerald-400/35 bg-emerald-500/12 text-sm font-medium text-emerald-200 hover:bg-emerald-500/22 inline-flex items-center gap-2 cursor-pointer"
-        >
-          <ExternalLink className="w-4 h-4" />
-          {standalone ? 'Open Client App' : 'Back to App'}
-        </button>
-
-        <div className="glossy-card rounded-3xl p-6 sm:p-8 space-y-5">
-          <div className="flex items-center gap-3">
-            <div className="h-12 w-12 rounded-2xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center text-amber-300 shrink-0">
-              <ShieldCheck className="w-6 h-6" />
-            </div>
-            <div>
-              <h1 className="text-xl sm:text-2xl font-bold text-white">
-                {needsSetup ? 'Set Up Admin Password' : 'Admin Login'}
-              </h1>
-              <p className="text-xs text-slate-400 mt-0.5">
-                {needsSetup
-                  ? 'First-run setup: create a protected admin password.'
-                  : 'Protected access for STUDIO WALE HUB controls.'}
-              </p>
-            </div>
-          </div>
-
-          {authError && (
-            <div role="alert" className="rounded-2xl border border-rose-400/40 bg-rose-500/12 p-3 text-sm text-rose-200">
-              {authError}
-            </div>
-          )}
-
-          {resetMessage && (
-            <div role="status" className="rounded-2xl border border-emerald-400/35 bg-emerald-500/12 p-3 text-sm text-emerald-100">
-              {resetMessage}
-            </div>
-          )}
-
-          {forgotMode && !needsSetup ? (
-            <form onSubmit={handleForgotPasswordReset} className="space-y-4">
-              <p className="text-xs text-slate-300 leading-relaxed">
-                Verify your owner Google account (<span className="text-amber-300 font-semibold">{ADMIN_OWNER_EMAIL}</span>) to securely set a new Admin password.
-              </p>
-              <div>
-                <label htmlFor="reset-new-password" className="block text-sm font-medium text-slate-200 mb-1.5">
-                  New Strong Password (10+ chars, A-Z, a-z, 0-9)
-                </label>
-                <input
-                  id="reset-new-password"
-                  type="password"
-                  required
-                  minLength={10}
-                  autoComplete="new-password"
-                  value={resetNewPass}
-                  onChange={(e) => setResetNewPass(e.target.value)}
-                  className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
-                />
-              </div>
-              <div>
-                <label htmlFor="reset-confirm-password" className="block text-sm font-medium text-slate-200 mb-1.5">
-                  Confirm New Password
-                </label>
-                <input
-                  id="reset-confirm-password"
-                  type="password"
-                  required
-                  autoComplete="new-password"
-                  value={resetConfirmPass}
-                  onChange={(e) => setResetConfirmPass(e.target.value)}
-                  className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={resetBusy}
-                className="gold-button w-full min-h-[50px] rounded-2xl text-sm font-bold transition disabled:opacity-50 cursor-pointer"
-              >
-                {resetBusy ? 'Verifying Google Owner...' : 'Verify with Google & Reset Password'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setForgotMode(false);
-                  setAuthError(null);
-                }}
-                className="w-full min-h-[42px] text-xs font-semibold text-slate-300 hover:text-white underline cursor-pointer"
-              >
-                Back to Admin Login
-              </button>
-            </form>
-          ) : (
-            <div className="space-y-4">
-              {/* Primary Owner Google Sign-In (connects both SW Admin & permanent Firestore sync in one tap) */}
-              <div className="space-y-2.5">
-                <button
-                  type="button"
-                  onClick={handleGoogleAdminLogin}
-                  disabled={cloudAuthBusy}
-                  className="gold-button w-full min-h-[52px] rounded-2xl text-sm sm:text-base font-bold inline-flex items-center justify-center gap-2.5 transition disabled:opacity-50 cursor-pointer"
-                >
-                  <Cloud className="w-5 h-5" />
-                  <span>
-                    {cloudAuthBusy ? 'Signing in with Google...' : 'Sign In with Owner Google Account'}
-                  </span>
-                </button>
-                <p className="text-[11px] text-slate-400 text-center leading-relaxed">
-                  Authorized owner Gmail only: <span className="text-amber-300 font-semibold">{ADMIN_OWNER_EMAIL}</span>
-                  <br />
-                  Automatically enables permanent Firebase Firestore sync for all settings, services, orders, payments &amp; ads.
-                </p>
-              </div>
-
-              <div className="pt-2 border-t border-violet-300/15">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowPasswordLogin((prev) => !prev);
-                    setAuthError(null);
-                  }}
-                  className="w-full min-h-[38px] text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
-                >
-                  {showPasswordLogin
-                    ? 'Hide password login'
-                    : needsSetup
-                      ? 'Or set up a backup admin password'
-                      : 'Or sign in with admin password'}
-                </button>
-              </div>
-
-              {showPasswordLogin && (
-                <form onSubmit={needsSetup ? handleSetupSubmit : handleLoginSubmit} className="space-y-4 pt-1">
-                  <div>
-                    <label htmlFor="admin-password" className="block text-sm font-medium text-slate-200 mb-1.5">
-                      {needsSetup ? 'Strong Admin Password (10+ chars, A-Z, a-z, 0-9)' : 'Admin Password'}
-                    </label>
-                    <input
-                      id="admin-password"
-                      type="password"
-                      required
-                      minLength={needsSetup ? 10 : 1}
-                      autoComplete={needsSetup ? 'new-password' : 'current-password'}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
-                    />
-                  </div>
-
-                  {needsSetup && (
-                    <div>
-                      <label htmlFor="admin-password-confirm" className="block text-sm font-medium text-slate-200 mb-1.5">
-                        Confirm Password
-                      </label>
-                      <input
-                        id="admin-password-confirm"
-                        type="password"
-                        required
-                        autoComplete="new-password"
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm"
-                      />
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={authBusy}
-                    className="w-full min-h-[48px] rounded-2xl border border-violet-300/25 bg-[#121633] hover:border-amber-400/50 text-sm font-semibold text-white transition disabled:opacity-50 cursor-pointer"
-                  >
-                    {authBusy
-                      ? 'Verifying...'
-                      : needsSetup
-                        ? 'Save Backup Password & Enter'
-                        : 'Sign In with Password'}
-                  </button>
-
-                  {!needsSetup && !status?.envManaged && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setForgotMode(true);
-                        setAuthError(null);
-                        setResetMessage(null);
-                      }}
-                      className="w-full min-h-[38px] text-xs font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
-                    >
-                      Forgot Password?
-                    </button>
-                  )}
-                </form>
-              )}
-
-              <p className="text-[10px] text-slate-500 text-center break-all">
-                OAuth handler: {FIREBASE_AUTH_HANDLER_URL}
-              </p>
-            </div>
-          )}
-        </div>
-
-        {standalone && <PWAInstallCard variant="admin" />}
-      </div>
+      <AdminAuthScreen
+        standalone={standalone}
+        onBack={onBack}
+        status={status}
+        hasBackendSession={hasBackendSession}
+        cloudAccess={cloudAccess}
+        activeCloudEmail={activeCloudEmail}
+        authError={authError}
+        resetMessage={resetMessage}
+        cloudAuthBusy={cloudAuthBusy}
+        authBusy={authBusy}
+        resetBusy={resetBusy}
+        onClearMessages={() => {
+          setAuthError(null);
+          setResetMessage(null);
+        }}
+        onGoogleLogin={handleGoogleAdminLogin}
+        onResetAllSessions={handleLogout}
+        onPasswordSetup={handleSetupPassword}
+        onPasswordLogin={handleLoginPassword}
+        onForgotPasswordReset={handleForgotPasswordReset}
+      />
     );
   }
 

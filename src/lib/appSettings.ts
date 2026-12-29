@@ -412,8 +412,6 @@ export async function fetchAppSettingsOnce(): Promise<AppSettingsDoc | null> {
 export async function saveAppSettingsToFirestore(
   input: Omit<AppSettingsDoc, 'updatedAt' | 'updatedBy'>,
 ): Promise<AppSettingsDoc> {
-  const user = await ensureFreshOwnerToken(false);
-
   const upiId = clampStr(input.upiId, 120);
   if (!UPI_REGEX.test(upiId)) {
     throw new Error('Invalid UPI ID format. Use a valid handle like name@ybl or leave blank.');
@@ -451,35 +449,36 @@ export async function saveAppSettingsToFirestore(
     }
   }
 
-  const payload: Record<string, unknown> = {
-    upiId,
-    accountLabel,
-    qrImageUrl,
-    instructions: clampStr(input.instructions, 500),
-    bankDetails: sanitizeBankDetails(input.bankDetails),
-    offers: sanitizeOffers(input.offers),
-    serviceRates: sanitizeServiceRates(input.serviceRates),
-    adSettings,
-    paymentRules,
-    appControl,
-    supportSettings: supportSettings || {
-      whatsappNumber: '',
-      telegramHandle: '',
-      email: '',
-      hoursText: '',
-      welcomeMessage: '',
-    },
-    referralSettings: referralSettings || {
-      enabled: true,
-      commissionPercent: 5,
-      minDepositForBonus: 50,
-    },
-    ...(broadcastNotification ? { broadcastNotification } : {}),
-    updatedAt: serverTimestamp(),
-    updatedBy: user.uid,
-  };
-
   try {
+    const user = await ensureFreshOwnerToken(false);
+    const payload: Record<string, unknown> = {
+      upiId,
+      accountLabel,
+      qrImageUrl,
+      instructions: clampStr(input.instructions, 500),
+      bankDetails: sanitizeBankDetails(input.bankDetails),
+      offers: sanitizeOffers(input.offers),
+      serviceRates: sanitizeServiceRates(input.serviceRates),
+      adSettings,
+      paymentRules,
+      appControl,
+      supportSettings: supportSettings || {
+        whatsappNumber: '',
+        telegramHandle: '',
+        email: '',
+        hoursText: '',
+        welcomeMessage: '',
+      },
+      referralSettings: referralSettings || {
+        enabled: true,
+        commissionPercent: 5,
+        minDepositForBonus: 50,
+      },
+      ...(broadcastNotification ? { broadcastNotification } : {}),
+      updatedAt: serverTimestamp(),
+      updatedBy: user.uid,
+    };
+
     const ref = doc(db, APP_SETTINGS_COLLECTION, APP_SETTINGS_DOC_ID);
     try {
       await setDoc(ref, payload, { merge: false });

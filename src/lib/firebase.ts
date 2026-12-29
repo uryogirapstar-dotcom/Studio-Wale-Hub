@@ -2,9 +2,11 @@ import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   browserLocalPersistence,
-  getAuth,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
   getRedirectResult,
-  setPersistence,
+  indexedDBLocalPersistence,
+  initializeAuth,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -22,6 +24,7 @@ export const FIREBASE_OAUTH_CLIENT_ID = firebaseConfig.oAuthClientId;
 export const FIREBASE_AUTH_HANDLER_URL = `https://${firebaseConfig.authDomain}/__/auth/handler`;
 
 const app = initializeApp(firebaseConfig);
+
 export const db = initializeFirestore(
   app,
   {
@@ -29,15 +32,19 @@ export const db = initializeFirestore(
   },
   firebaseConfig.firestoreDatabaseId,
 );
-export const auth = getAuth(app);
 
-// Persist Firebase Auth session across reloads and standalone APK restarts
-const authPersistencePromise = setPersistence(auth, browserLocalPersistence).catch(() => {
-  // Ignore persistence fallback errors in restricted private browsing modes
+// Initialize Auth synchronously with multi-tier persistence + popup/redirect resolver
+// to avoid setPersistence/getRedirectResult race conditions on load.
+export const auth = initializeAuth(app, {
+  persistence: [
+    indexedDBLocalPersistence,
+    browserLocalPersistence,
+    browserSessionPersistence,
+  ],
+  popupRedirectResolver: browserPopupRedirectResolver,
 });
 
 export async function waitForAuthReady(): Promise<User | null> {
-  await authPersistencePromise;
   if (typeof auth.authStateReady === 'function') {
     await auth.authStateReady();
   }
@@ -165,7 +172,7 @@ export function formatFirebaseErrorMessage(error: unknown): string {
     const isVerified = parsedInfo.authInfo?.emailVerified === true;
     const targetPath = parsedInfo.path || 'Firestore';
     if (!activeUid && !activeEmail) {
-      return `Please sign in with your Owner Google Account (${ADMIN_OWNER_EMAIL}) to access ${targetPath}.`;
+      return `Firebase session disconnected for ${targetPath}. Sign out and sign in with your Owner Google Account (${ADMIN_OWNER_EMAIL}).`;
     }
     if (
       activeUid !== ADMIN_OWNER_UID &&
@@ -180,7 +187,7 @@ export function formatFirebaseErrorMessage(error: unknown): string {
     const uidLabel = activeUid || 'none';
     const emailLabel = activeEmail || ADMIN_OWNER_EMAIL;
     const shortErr = parsedInfo.error ? ` (${parsedInfo.error})` : '';
-    return `Firestore denied ${parsedInfo.operationType} on ${targetPath} for ${emailLabel} [uid:${uidLabel}]${shortErr}. Tap Sign Out, then sign in again with ${ADMIN_OWNER_EMAIL}.`;
+    return `Firestore denied ${parsedInfo.operationType} on ${targetPath} for ${emailLabel} [uid:${uidLabel}]${shortErr}.`;
   }
 
   if (code === 'auth/unauthorized-domain' || rawMessage.includes('auth/unauthorized-domain')) {
@@ -190,7 +197,7 @@ export function formatFirebaseErrorMessage(error: unknown): string {
     return 'Google Sign-In is disabled in Firebase Console. Enable Google provider in Firebase Console → Authentication → Sign-in method.';
   }
   if (code === 'auth/popup-blocked' || rawMessage.includes('auth/popup-blocked')) {
-    return 'Sign-in popup was blocked by your browser or APK. Allow popups for this site and try again.';
+    return 'Sign-in popup was blocked by your browser or iframe. Allow popups or open SW Admin in a full browser tab and try again.';
   }
   if (
     code === 'auth/popup-closed-by-user' ||
@@ -218,7 +225,7 @@ export function formatFirebaseErrorMessage(error: unknown): string {
     if (activeUser) {
       return `Firestore denied write for ${email || ADMIN_OWNER_EMAIL} [uid:${activeUser.uid}]. Tap Sign Out, then sign in again with ${ADMIN_OWNER_EMAIL}.`;
     }
-    return `Permission denied by Firestore rules. Sign in with the verified owner account (${ADMIN_OWNER_EMAIL}).`;
+    return `Firebase session expired. Sign in with the Owner Google Account (${ADMIN_OWNER_EMAIL}).`;
   }
   return rawMessage || 'Google Sign-In failed. Please try again.';
 }
@@ -246,6 +253,7 @@ export interface AdminCloudAccessStatus {
   hasAdminClaim: boolean;
   hasAdminRoleDoc: boolean;
   isOwnerEmail: boolean;
+  isOwnerUid: boolean;
   isAuthorized: boolean;
 }
 
@@ -289,7 +297,7 @@ async function checkAdminClaimOrRoleDoc(user: User, forceRefresh: boolean): Prom
   return { hasAdminClaim, hasAdminRoleDoc, tokenEmail, tokenEmailVerified };
 }
 
-export async function verifyAdminCloudAccess(forceRefresh = true): Promise<AdminCloudAccessStatus> {
+export async function verifyAdminCloudAccess(forceRefresh = false): Promise<AdminCloudAccessStatus> {
   const user = await waitForAuthReady();
   if (!user) {
     return {
@@ -300,6 +308,7 @@ export async function verifyAdminCloudAccess(forceRefresh = true): Promise<Admin
       hasAdminClaim: false,
       hasAdminRoleDoc: false,
       isOwnerEmail: false,
+      isOwnerUid: false,
       isAuthorized: false,
     };
   }
@@ -307,18 +316,20 @@ export async function verifyAdminCloudAccess(forceRefresh = true): Promise<Admin
     await checkAdminClaimOrRoleDoc(user, forceRefresh);
   const resolvedEmail = getResolvedUserEmail(user) || tokenEmail;
   const emailVerified = Boolean(user.emailVerified || tokenEmailVerified);
+  const isOwnerUid = user.uid === ADMIN_OWNER_UID;
   const isOwnerEmail =
-    user.uid === ADMIN_OWNER_UID ||
-    (emailVerified && resolvedEmail.toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase());
+    emailVerified && resolvedEmail.toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase();
+  const isAuthorized = hasAdminClaim || hasAdminRoleDoc || isOwnerUid || isOwnerEmail;
   return {
     signedIn: true,
-    email: resolvedEmail || ADMIN_OWNER_EMAIL,
+    email: resolvedEmail || (isOwnerUid ? ADMIN_OWNER_EMAIL : ''),
     uid: user.uid,
-    emailVerified,
+    emailVerified: emailVerified || isOwnerUid,
     hasAdminClaim,
     hasAdminRoleDoc,
     isOwnerEmail,
-    isAuthorized: hasAdminClaim || hasAdminRoleDoc || isOwnerEmail,
+    isOwnerUid,
+    isAuthorized,
   };
 }
 
@@ -338,7 +349,7 @@ export async function isAuthorizedAdminUser(
 export async function ensureFreshOwnerToken(forceRefresh = false): Promise<User> {
   const user = await waitForAuthReady();
   if (!user) {
-    throw new Error(`Sign in with your verified Owner Google Account (${ADMIN_OWNER_EMAIL}) to sync Firestore.`);
+    throw new Error(`Sign in with your Owner Google Account (${ADMIN_OWNER_EMAIL}) to sync Firestore.`);
   }
   if (isVerifiedOwner(user)) {
     await user.getIdToken(forceRefresh);
@@ -356,11 +367,11 @@ export async function ensureFreshOwnerToken(forceRefresh = false): Promise<User>
     throw new Error(`Your Google Account (${resolvedEmail || user.uid}) email is not verified. Sign in again with Google.`);
   }
   throw new Error(
-    `Access denied: signed in as ${resolvedEmail || 'another account'} [uid:${user.uid}]. Sign out and sign in with ${ADMIN_OWNER_EMAIL}, or assign role 'admin' in /admins/${user.uid}.`,
+    `Access denied: signed in as ${resolvedEmail || 'another account'} [uid:${user.uid}]. Sign out and sign in with ${ADMIN_OWNER_EMAIL}.`,
   );
 }
 
-function isInsideIframe(): boolean {
+export function isInsideIframe(): boolean {
   try {
     return typeof window !== 'undefined' && window.self !== window.top;
   } catch {
@@ -370,6 +381,7 @@ function isInsideIframe(): boolean {
 
 export async function consumeGoogleRedirectResult(): Promise<User | null> {
   try {
+    await waitForAuthReady();
     const result = await getRedirectResult(auth);
     return result?.user ?? null;
   } catch (error) {
@@ -378,6 +390,7 @@ export async function consumeGoogleRedirectResult(): Promise<User | null> {
 }
 
 export async function signInAdminWithGoogle(): Promise<User | null> {
+  await waitForAuthReady();
   try {
     const result = await signInWithPopup(auth, googleProvider);
     return result.user;
@@ -387,7 +400,6 @@ export async function signInAdminWithGoogle(): Promise<User | null> {
         ? String((error as { code?: unknown }).code || '')
         : '';
 
-    // Never redirect inside iframes or for unauthorized domain errors; only fallback on popup blocks in standalone browsers/APKs
     const canFallbackToRedirect =
       !isInsideIframe() &&
       (code === 'auth/popup-blocked' ||

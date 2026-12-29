@@ -96,6 +96,17 @@ export function useAppUpdate() {
     });
   }, []);
 
+  // Clean up any stale dev service worker when running in development preview
+  useEffect(() => {
+    if (import.meta.env.PROD || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      return;
+    }
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .catch(() => undefined);
+  }, []);
+
   // Automatically reload once when a new service worker takes control in production
   useEffect(() => {
     if (!import.meta.env.PROD || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
