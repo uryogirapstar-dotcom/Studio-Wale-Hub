@@ -21,6 +21,7 @@ import type {
   GuestAccountSummary,
   GuestProfileUpdatePayload,
   OfferItem,
+  OrderNotificationRecord,
   OrderRecord,
   PaymentRequestRecord,
   PaymentRules,
@@ -61,11 +62,27 @@ import { ProfileView } from './components/ProfileView';
 import { SupportView } from './components/SupportView';
 import { ReferEarnView } from './components/ReferEarnView';
 import { AddMoneyModal } from './components/AddMoneyModal';
+import { NotificationCenterModal } from './components/NotificationCenterModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { SplashScreen } from './components/SplashScreen';
 import { RewardAdModal } from './components/RewardAdModal';
 import { AdBanner } from './components/AdBanner';
 import { useAppUpdate } from './hooks/useAppUpdate';
+import {
+  clearNotificationHistory,
+  ensureNotificationPermission,
+  getNotificationPermissionStatus,
+  initPushNotificationsIfConfigured,
+  loadBackgroundMonitorPref,
+  loadNotificationHistory,
+  markAllNotificationsRead,
+  reconcileClientOrdersForAlerts,
+  saveBackgroundMonitorPref,
+  sendTestNotification,
+  startClientOrderWatcher,
+  syncNativeOrderMonitor,
+} from './lib/notifications';
+import { mirrorOrderToSupabaseAndNotifyAdmin } from './lib/supabaseAdmin';
 
 const APP_BUILD_MODE: 'client' | 'admin' | 'all' =
   typeof __APP_BUILD_MODE__ !== 'undefined' ? __APP_BUILD_MODE__ : 'all';
@@ -279,6 +296,24 @@ export default function App() {
   const [addMoneyOpen, setAddMoneyOpen] = useState(false);
   const [suggestedAmount, setSuggestedAmount] = useState<number | undefined>(undefined);
 
+  // Client Real-Time & Closed-APK Order Notifications
+  const [clientNotifications, setClientNotifications] = useState<OrderNotificationRecord[]>([]);
+  const [notifCenterOpen, setNotifCenterOpen] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
+  const [bgMonitorEnabled, setBgMonitorEnabled] = useState<boolean>(() =>
+    loadBackgroundMonitorPref('client'),
+  );
+  const [clientOrderToast, setClientOrderToast] = useState<OrderNotificationRecord | null>(null);
+
+  // Client Real-Time & Closed-APK Order Notifications
+  const [clientNotifications, setClientNotifications] = useState<OrderNotificationRecord[]>([]);
+  const [notifCenterOpen, setNotifCenterOpen] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
+  const [bgMonitorEnabled, setBgMonitorEnabled] = useState<boolean>(() =>
+    loadBackgroundMonitorPref('client'),
+  );
+  const [clientOrderToast, setClientOrderToast] = useState<OrderNotificationRecord | null>(null);
+
   const requireOnline = () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       throw new Error(
@@ -296,6 +331,10 @@ export default function App() {
     setGuestSummary(dashboard.guest);
     setWalletBalance(dashboard.guest.walletBalance);
     setOrders(dashboard.orders);
+    reconcileClientOrdersForAlerts(activeCreds.guestId, dashboard.orders, (notif) => {
+      setClientNotifications(loadNotificationHistory(`client_${activeCreds.guestId}`));
+      setClientOrderToast(notif);
+    });
     setPayments(dashboard.payments);
     setWithdrawals(Array.isArray(dashboard.withdrawals) ? dashboard.withdrawals : []);
     setTransactions(dashboard.transactions);
@@ -500,11 +539,75 @@ export default function App() {
     initializeApp();
   }, [initializeApp]);
 
-  // Load per-guest rewards state whenever guestId becomes available
+  // Load per-guest rewards state & notification history whenever guestId becomes available
   useEffect(() => {
     if (!creds?.guestId) return;
     setRewardState(loadRewardState(creds.guestId));
+    setClientNotifications(loadNotificationHistory(`client_${creds.guestId}`));
   }, [creds?.guestId]);
+
+  useEffect(() => {
+    if (!clientOrderToast) return;
+    const t = window.setTimeout(() => setClientOrderToast(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [clientOrderToast]);
+
+  // Client Notification Watcher + Native Closed-App Background Monitor + Guarded FCM
+  useEffect(() => {
+    if (isAdminAppMode || !creds?.guestId) return;
+
+    let cleanPush: (() => void) | undefined;
+
+    void getNotificationPermissionStatus().then((perm) => {
+      setNotifPermission(perm);
+      if (perm === 'prompt') {
+        void ensureNotificationPermission().then((nextPerm) => {
+          setNotifPermission(nextPerm);
+          if (nextPerm === 'granted' && bgMonitorEnabled) {
+            void syncNativeOrderMonitor({
+              audience: 'client',
+              guestId: creds.guestId,
+              backgroundServiceEnabled: true,
+            });
+          }
+        });
+      } else if (perm === 'granted' && bgMonitorEnabled) {
+        void syncNativeOrderMonitor({
+          audience: 'client',
+          guestId: creds.guestId,
+          backgroundServiceEnabled: true,
+        });
+      }
+    });
+
+    void initPushNotificationsIfConfigured({
+      audience: 'client',
+      guestCreds: creds,
+      onPushReceived: (notif) => {
+        setClientNotifications(loadNotificationHistory(`client_${creds.guestId}`));
+        setClientOrderToast(notif);
+      },
+    }).then((cleanup) => {
+      cleanPush = cleanup;
+    });
+
+    const stopWatcher = startClientOrderWatcher({
+      guestId: creds.guestId,
+      creds,
+      onNotification: (notif) => {
+        setClientNotifications(loadNotificationHistory(`client_${creds.guestId}`));
+        setClientOrderToast(notif);
+      },
+      onOrderUpdated: () => {
+        void syncGuestDashboard(creds).catch(() => undefined);
+      },
+    });
+
+    return () => {
+      stopWatcher();
+      cleanPush?.();
+    };
+  }, [isAdminAppMode, creds, bgMonitorEnabled, syncGuestDashboard]);
 
   // Lightweight 1-second ticker only while ad cooldown is active
   useEffect(() => {
@@ -621,7 +724,10 @@ export default function App() {
   }) {
     requireOnline();
     if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
-    await createCustomerOrder(creds, payload);
+    const created = await createCustomerOrder(creds, payload);
+    if (created?.order) {
+      void mirrorOrderToSupabaseAndNotifyAdmin(created.order);
+    }
     await syncGuestDashboard(creds);
   }
 
@@ -686,6 +792,62 @@ export default function App() {
     setShowProfile(false);
     setShowSupport(false);
     setShowRefer(false);
+  }
+
+  async function handleRequestClientNotifPermission() {
+    const res = await ensureNotificationPermission();
+    setNotifPermission(res);
+    if (res === 'granted' && creds?.guestId) {
+      await syncNativeOrderMonitor({
+        audience: 'client',
+        guestId: creds.guestId,
+        backgroundServiceEnabled: bgMonitorEnabled,
+      });
+    }
+  }
+
+  async function handleToggleClientBgMonitor(nextEnabled: boolean) {
+    setBgMonitorEnabled(nextEnabled);
+    saveBackgroundMonitorPref('client', nextEnabled);
+    if (nextEnabled && notifPermission !== 'granted') {
+      const perm = await ensureNotificationPermission();
+      setNotifPermission(perm);
+    }
+    if (creds?.guestId) {
+      await syncNativeOrderMonitor({
+        audience: 'client',
+        guestId: creds.guestId,
+        backgroundServiceEnabled: nextEnabled,
+      });
+    }
+  }
+
+  async function handleRequestClientNotifPermission() {
+    const res = await ensureNotificationPermission();
+    setNotifPermission(res);
+    if (res === 'granted' && creds?.guestId) {
+      await syncNativeOrderMonitor({
+        audience: 'client',
+        guestId: creds.guestId,
+        backgroundServiceEnabled: bgMonitorEnabled,
+      });
+    }
+  }
+
+  async function handleToggleClientBgMonitor(nextEnabled: boolean) {
+    setBgMonitorEnabled(nextEnabled);
+    saveBackgroundMonitorPref('client', nextEnabled);
+    if (nextEnabled && notifPermission !== 'granted') {
+      const perm = await ensureNotificationPermission();
+      setNotifPermission(perm);
+    }
+    if (creds?.guestId) {
+      await syncNativeOrderMonitor({
+        audience: 'client',
+        guestId: creds.guestId,
+        backgroundServiceEnabled: nextEnabled,
+      });
+    }
   }
 
   const pendingOrdersCount = orders.filter(
@@ -1012,6 +1174,24 @@ export default function App() {
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             <button
               type="button"
+              onClick={() => {
+                if (creds?.guestId) {
+                  setClientNotifications(markAllNotificationsRead(`client_${creds.guestId}`));
+                }
+                setNotifCenterOpen(true);
+              }}
+              aria-label="Order Notifications"
+              className="relative h-9 w-9 sm:h-10 sm:w-10 rounded-xl bg-[#121636]/90 border border-violet-300/18 hover:border-amber-400/55 flex items-center justify-center text-amber-200 transition cursor-pointer shrink-0"
+            >
+              <Bell className="w-4 h-4" />
+              {clientNotifications.filter((n) => !n.read).length > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold tabular-nums flex items-center justify-center">
+                  {clientNotifications.filter((n) => !n.read).length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={openCoinWallet}
               aria-label="Open Coin Wallet"
               className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 h-9 sm:h-10 rounded-xl bg-amber-500/12 border border-amber-400/35 hover:border-amber-400/60 transition cursor-pointer"
@@ -1040,6 +1220,29 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {clientOrderToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-[max(4.5rem,env(safe-area-inset-top,0px))] right-3 left-3 sm:left-auto sm:max-w-sm z-50 rounded-2xl border border-amber-400/50 bg-[#0d1230]/95 px-4 py-3 shadow-2xl backdrop-blur-xl flex items-start gap-3"
+        >
+          <Bell className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1">
+            <p className="text-xs sm:text-sm font-bold text-white leading-snug">
+              {clientOrderToast.title}
+            </p>
+            <p className="text-xs text-slate-300 mt-0.5 leading-snug">{clientOrderToast.body}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setClientOrderToast(null)}
+            className="text-xs text-slate-400 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       <OfflineIndicator />
 
@@ -1209,6 +1412,15 @@ export default function App() {
             minWithdrawal={paymentRules.minWithdrawal}
             withdrawals={withdrawals}
             onRequestWithdrawal={handleRequestWithdrawal}
+            unreadNotificationsCount={clientNotifications.filter((n) => !n.read).length}
+            backgroundMonitorEnabled={bgMonitorEnabled}
+            onOpenNotifications={() => {
+              if (creds?.guestId) {
+                setClientNotifications(markAllNotificationsRead(`client_${creds.guestId}`));
+              }
+              setNotifCenterOpen(true);
+            }}
+            onToggleBackgroundMonitor={handleToggleClientBgMonitor}
           />
         ) : (
           <CreateOrderView
@@ -1318,6 +1530,31 @@ export default function App() {
         adSettings={adSettings}
         onClaim={handleClaimAdReward}
         onClose={() => setAdModalMode('none')}
+      />
+
+      {/* Client Order Notifications Modal */}
+      <NotificationCenterModal
+        open={notifCenterOpen}
+        onClose={() => setNotifCenterOpen(false)}
+        audience="client"
+        notifications={clientNotifications}
+        permissionStatus={notifPermission}
+        backgroundMonitorEnabled={bgMonitorEnabled}
+        onRequestPermission={handleRequestClientNotifPermission}
+        onToggleBackgroundMonitor={handleToggleClientBgMonitor}
+        onSendTestNotification={() => {
+          const scope = creds?.guestId ? `client_${creds.guestId}` : 'client_guest';
+          void sendTestNotification('client', scope, () => {
+            setClientNotifications(loadNotificationHistory(scope));
+          });
+        }}
+        onClearAll={() => {
+          if (creds?.guestId) {
+            setClientNotifications(clearNotificationHistory(`client_${creds.guestId}`));
+          } else {
+            setClientNotifications([]);
+          }
+        }}
       />
     </div>
   );

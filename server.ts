@@ -7,9 +7,12 @@ import { fileURLToPath } from 'node:url';
 import {
   hydrateDbFromSupabase,
   isServiceRoleConfigured,
+  pushOrderNotificationToSupabase,
   queueSupabaseSync,
+  savePushTokenToSupabase,
   supabaseServer,
   syncDbToSupabase,
+  syncSingleOrderToSupabase,
 } from './server-supabase.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -229,6 +232,29 @@ interface StoredPaymentSettings {
   updatedAt: string;
 }
 
+interface PushTokenRecord {
+  token: string;
+  audience: 'admin' | 'client';
+  guestId: string;
+  platform: string;
+  updatedAt: string;
+}
+
+interface OrderNotificationRecord {
+  id: string;
+  audience: 'admin' | 'client';
+  guestId: string;
+  orderId: string;
+  eventType: string;
+  status: string;
+  title: string;
+  body: string;
+  amount: number;
+  refundedAmount: number;
+  serviceName: string;
+  createdAt: string;
+}
+
 interface DatabaseSchema {
   version: number;
   recoveryPepper: string;
@@ -253,6 +279,8 @@ interface DatabaseSchema {
   transactions: WalletTransaction[];
   tickets: SupportTicketRecord[];
   referrals: ReferralRecord[];
+  pushTokens?: PushTokenRecord[];
+  orderNotifications?: OrderNotificationRecord[];
   adminSessions?: Array<{ tokenHash: string; expiresAt: number }>;
 }
 
@@ -591,6 +619,8 @@ function createInitialDb(): DatabaseSchema {
     transactions: [],
     tickets: [],
     referrals: [],
+    pushTokens: [],
+    orderNotifications: [],
     adminSessions: [],
   };
 }
@@ -725,6 +755,8 @@ function loadDb(): DatabaseSchema {
     transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
     tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
     referrals: Array.isArray(parsed.referrals) ? parsed.referrals : [],
+    pushTokens: Array.isArray(parsed.pushTokens) ? parsed.pushTokens : [],
+    orderNotifications: Array.isArray(parsed.orderNotifications) ? parsed.orderNotifications : [],
     adminSessions: validAdminSessions,
   };
 
@@ -758,6 +790,200 @@ function persistAdminSessions(): void {
     .filter(([, expiresAt]) => expiresAt > Date.now())
     .map(([tokenHash, expiresAt]) => ({ tokenHash, expiresAt }));
   saveDb(db);
+}
+
+let cachedFcmAccessToken: { token: string; projectId: string; expiresAt: number } | null = null;
+
+function base64UrlEncode(input: string | Buffer): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+async function getFcmAccessContext(): Promise<{ accessToken: string; projectId: string } | null> {
+  const raw = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!raw) return null;
+
+  if (cachedFcmAccessToken && cachedFcmAccessToken.expiresAt > Date.now() + 60_000) {
+    return {
+      accessToken: cachedFcmAccessToken.token,
+      projectId: cachedFcmAccessToken.projectId,
+    };
+  }
+
+  try {
+    const jsonText = raw.startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf8');
+    const sa = JSON.parse(jsonText) as {
+      client_email?: string;
+      private_key?: string;
+      project_id?: string;
+    };
+    if (!sa.client_email || !sa.private_key || !sa.project_id) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const payload = base64UrlEncode(
+      JSON.stringify({
+        iss: sa.client_email,
+        scope: 'https://www.googleapis.com/auth/firebase.messaging',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat: nowSec,
+        exp: nowSec + 3600,
+      }),
+    );
+    const unsigned = `${header}.${payload}`;
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(unsigned);
+    const signature = base64UrlEncode(signer.sign(sa.private_key));
+    const assertion = `${unsigned}.${signature}`;
+
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion,
+      }),
+    });
+    if (!tokenRes.ok) return null;
+    const tokenJson = (await tokenRes.json()) as { access_token?: string; expires_in?: number };
+    if (!tokenJson.access_token) return null;
+
+    cachedFcmAccessToken = {
+      token: tokenJson.access_token,
+      projectId: sa.project_id,
+      expiresAt: Date.now() + Math.max(300, Number(tokenJson.expires_in) || 3500) * 1000,
+    };
+    return { accessToken: cachedFcmAccessToken.token, projectId: cachedFcmAccessToken.projectId };
+  } catch {
+    return null;
+  }
+}
+
+async function sendFcmPushForNotification(notif: OrderNotificationRecord): Promise<void> {
+  const ctx = await getFcmAccessContext();
+  if (!ctx) return;
+
+  const targetTokens = new Set<string>();
+  for (const row of db.pushTokens || []) {
+    if (!row?.token) continue;
+    if (notif.audience === 'admin' && row.audience === 'admin') {
+      targetTokens.add(row.token);
+    } else if (
+      notif.audience === 'client' &&
+      row.audience === 'client' &&
+      row.guestId === notif.guestId
+    ) {
+      targetTokens.add(row.token);
+    }
+  }
+
+  if (supabaseServer) {
+    try {
+      const query = supabaseServer
+        .from('push_tokens')
+        .select('token')
+        .eq('audience', notif.audience);
+      const { data } =
+        notif.audience === 'client'
+          ? await query.eq('guest_id', notif.guestId)
+          : await query;
+      for (const r of data || []) {
+        if (typeof r?.token === 'string' && r.token) targetTokens.add(r.token);
+      }
+    } catch {
+      // Ignore if push_tokens table doesn't exist yet
+    }
+  }
+
+  if (targetTokens.size === 0) return;
+
+  const endpoint = `https://fcm.googleapis.com/v1/projects/${ctx.projectId}/messages:send`;
+  const channelId = notif.audience === 'admin' ? 'swh_orders_admin' : 'swh_orders_client';
+
+  await Promise.all(
+    Array.from(targetTokens).map(async (fcmToken) => {
+      try {
+        await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ctx.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            message: {
+              token: fcmToken,
+              notification: {
+                title: notif.title,
+                body: notif.body,
+              },
+              android: {
+                priority: 'HIGH',
+                notification: {
+                  channel_id: channelId,
+                  sound: 'default',
+                  default_vibrate_timings: true,
+                },
+              },
+              data: {
+                notificationId: notif.id,
+                orderId: notif.orderId,
+                status: String(notif.status),
+                eventType: notif.eventType,
+                audience: notif.audience,
+                guestId: notif.guestId,
+              },
+            },
+          }),
+        });
+      } catch {
+        // Ignore single-device FCM failure
+      }
+    }),
+  );
+}
+
+function dispatchOrderNotification(input: {
+  audience: 'admin' | 'client';
+  guestId: string;
+  orderId: string;
+  eventType: string;
+  status: string;
+  title: string;
+  body: string;
+  amount: number;
+  refundedAmount: number;
+  serviceName: string;
+}): OrderNotificationRecord {
+  const notif: OrderNotificationRecord = {
+    id: generateEntityId('NTF'),
+    audience: input.audience,
+    guestId: input.guestId,
+    orderId: input.orderId,
+    eventType: input.eventType,
+    status: input.status,
+    title: input.title,
+    body: input.body,
+    amount: Number(input.amount) || 0,
+    refundedAmount: Number(input.refundedAmount) || 0,
+    serviceName: input.serviceName || '',
+    createdAt: nowIso(),
+  };
+
+  if (!Array.isArray(db.orderNotifications)) {
+    db.orderNotifications = [];
+  }
+  db.orderNotifications.unshift(notif);
+  if (db.orderNotifications.length > 250) {
+    db.orderNotifications = db.orderNotifications.slice(0, 250);
+  }
+  saveDb(db);
+
+  void pushOrderNotificationToSupabase(notif);
+  void sendFcmPushForNotification(notif);
+  return notif;
 }
 
 // Simple per-IP rate limiter for sensitive auth/recovery endpoints
@@ -1964,11 +2190,96 @@ app.post('/api/orders', requireGuest, (req, res) => {
   });
 
   saveDb(db);
+  void syncSingleOrderToSupabase(order);
+  dispatchOrderNotification({
+    audience: 'admin',
+    guestId: guest.guestId,
+    orderId: order.id,
+    eventType: 'new_order',
+    status: order.status,
+    title: `New Order! ₹${totalAmount.toFixed(2)}`,
+    body: `${service.name} · Qty ${quantityNum.toLocaleString('en-IN')} (${guest.guestId})`,
+    amount: totalAmount,
+    refundedAmount: 0,
+    serviceName: service.name,
+  });
 
   res.status(201).json({
     order,
     walletBalance: guest.walletBalance,
   });
+});
+
+// Register device push notification token (Client Guest or Admin)
+app.post('/api/push/register', (req, res) => {
+  const pushToken = sanitizeText(req.body?.token, 400);
+  const audienceRaw = req.body?.audience === 'admin' ? 'admin' : 'client';
+  const platform = sanitizeText(req.body?.platform, 40) || 'android';
+  if (!pushToken || pushToken.length < 10) {
+    res.status(400).json({ error: 'Valid push token is required.' });
+    return;
+  }
+
+  let verifiedGuestId = '';
+  if (audienceRaw === 'admin') {
+    const adminBearer = getBearerToken(req);
+    if (!isValidAdminToken(adminBearer)) {
+      res.status(401).json({ error: 'Admin authentication required.' });
+      return;
+    }
+  } else {
+    const guest = authenticateGuest(req);
+    if (!guest) {
+      res.status(401).json({ error: 'Valid guest session required.' });
+      return;
+    }
+    verifiedGuestId = guest.guestId;
+  }
+
+  if (!Array.isArray(db.pushTokens)) {
+    db.pushTokens = [];
+  }
+  const ts = nowIso();
+  const existing = db.pushTokens.find((p) => p.token === pushToken);
+  if (existing) {
+    existing.audience = audienceRaw;
+    existing.guestId = verifiedGuestId;
+    existing.platform = platform;
+    existing.updatedAt = ts;
+  } else {
+    db.pushTokens.push({
+      token: pushToken,
+      audience: audienceRaw,
+      guestId: verifiedGuestId,
+      platform,
+      updatedAt: ts,
+    });
+  }
+  saveDb(db);
+  void savePushTokenToSupabase({
+    token: pushToken,
+    audience: audienceRaw,
+    guestId: verifiedGuestId,
+    platform,
+  });
+  res.json({ ok: true });
+});
+
+// Client Notification Feed
+app.get('/api/notifications/client', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const items = (db.orderNotifications || [])
+    .filter((n) => n.audience === 'client' && n.guestId === guest.guestId)
+    .slice(0, 50);
+  res.json({ notifications: items });
+});
+
+// Admin Notification Feed
+app.get('/api/notifications/admin', requireAdmin, (_req, res) => {
+  const items = (db.orderNotifications || [])
+    .filter((n) => n.audience === 'admin')
+    .slice(0, 80);
+  res.json({ notifications: items });
 });
 
 // ========================
@@ -3075,6 +3386,38 @@ app.patch('/api/admin/orders/:id', requireAdmin, (req, res) => {
   }
   order.updatedAt = nowIso();
   saveDb(db);
+  void syncSingleOrderToSupabase(order);
+
+  if (nextStatus) {
+    const title =
+      nextStatus === 'completed'
+        ? 'Order Completed!'
+        : nextStatus === 'pending'
+          ? 'Order Pending'
+          : nextStatus === 'in_progress'
+            ? 'Order In Progress'
+            : 'Order Cancelled';
+    const body =
+      nextStatus === 'completed'
+        ? `${order.serviceName} (${order.id}) successfully complete ho gaya hai!`
+        : nextStatus === 'pending'
+          ? `${order.serviceName} (${order.id}) abhi Pending queue me hai.`
+          : nextStatus === 'in_progress'
+            ? `${order.serviceName} (${order.id}) ab process ho raha hai.`
+            : `${order.serviceName} (${order.id}) cancel kar diya gaya hai.`;
+    dispatchOrderNotification({
+      audience: 'client',
+      guestId: order.guestId,
+      orderId: order.id,
+      eventType: `status_${nextStatus}`,
+      status: nextStatus,
+      title,
+      body,
+      amount: order.totalAmount,
+      refundedAmount: order.refundedAmount,
+      serviceName: order.serviceName,
+    });
+  }
 
   res.json({ order });
 });
@@ -3128,6 +3471,19 @@ app.post('/api/admin/orders/:id/refund', requireAdmin, (req, res) => {
   });
 
   saveDb(db);
+  void syncSingleOrderToSupabase(order);
+  dispatchOrderNotification({
+    audience: 'client',
+    guestId: order.guestId,
+    orderId: order.id,
+    eventType: 'refunded',
+    status: 'refunded',
+    title: `Order Refunded · ₹${requested.toFixed(2)}`,
+    body: `${order.serviceName} (${order.id}) ka refund ₹${requested.toFixed(2)} aapke wallet me credit ho gaya hai.`,
+    amount: order.totalAmount,
+    refundedAmount: requested,
+    serviceName: order.serviceName,
+  });
   res.json({ order, walletBalance: guest.walletBalance });
 });
 
@@ -3347,7 +3703,7 @@ async function startServer(): Promise<void> {
 
     app.get('/api/version', (_req, res) => {
       setNoStoreHeaders(res);
-      res.json({ buildId: serverBuildId, version: '1.0.1', versionCode: 2 });
+      res.json({ buildId: serverBuildId, version: '1.0.2', versionCode: 3 });
     });
 
     app.use(

@@ -3,6 +3,7 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Banknote,
+  BellRing,
   CalendarCheck2,
   Check,
   Coins,
@@ -74,6 +75,10 @@ interface MenuViewProps {
     upiId: string;
     accountHolder: string;
   }) => Promise<void>;
+  unreadNotificationsCount?: number;
+  backgroundMonitorEnabled?: boolean;
+  onOpenNotifications?: () => void;
+  onToggleBackgroundMonitor?: (enabled: boolean) => void;
 }
 
 function isSafeHttpsUrl(url?: string): url is string {
@@ -100,7 +105,7 @@ export function MenuView({
   onApplyUpdate,
   privacyPolicyUrl,
   supportLink,
-  appVersionLabel = '1.0.1 (v2)',
+  appVersionLabel = '1.0.2 (v3)',
   coinBalance = 0,
   totalAdsWatched = 0,
   totalAdCoinsEarned = 0,
@@ -123,6 +128,10 @@ export function MenuView({
   minWithdrawal = 50,
   withdrawals = [],
   onRequestWithdrawal,
+  unreadNotificationsCount = 0,
+  backgroundMonitorEnabled = true,
+  onOpenNotifications,
+  onToggleBackgroundMonitor,
 }: MenuViewProps) {
   const [copiedId, setCopiedId] = useState(false);
   const [wdAmount, setWdAmount] = useState('');
@@ -227,6 +236,98 @@ export function MenuView({
           Open Profile
         </button>
       </section>
+
+      {/* Order Status Notifications (Pending / Completed / Refunded — Even When APK Closed) */}
+      {onOpenNotifications && (
+        <section className="glossy-card-soft rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-amber-400/30">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="h-11 w-11 rounded-2xl bg-amber-500/18 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
+              <BellRing className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-semibold text-white">Order Alerts &amp; Notifications</h2>
+                {unreadNotificationsCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold tabular-nums">
+                    {unreadNotificationsCount} new
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Pending, Completed aur Refund alerts ({backgroundMonitorEnabled ? '24/7 ON' : 'Paused'}).
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onToggleBackgroundMonitor && (
+              <button
+                type="button"
+                onClick={() => onToggleBackgroundMonitor(!backgroundMonitorEnabled)}
+                className={`min-h-[42px] px-3.5 rounded-xl border text-xs font-bold whitespace-nowrap cursor-pointer ${
+                  backgroundMonitorEnabled
+                    ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
+                    : 'border-slate-500/35 bg-slate-800/60 text-slate-300'
+                }`}
+              >
+                {backgroundMonitorEnabled ? '24/7 ON' : '24/7 OFF'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenNotifications}
+              className="min-h-[42px] px-4 rounded-xl border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-bold text-amber-200 whitespace-nowrap cursor-pointer"
+            >
+              Open Alerts
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Order Status Notifications (Pending / Completed / Refunded — Even When APK Closed) */}
+      {onOpenNotifications && (
+        <section className="glossy-card-soft rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-amber-400/30">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="h-11 w-11 rounded-2xl bg-amber-500/18 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
+              <BellRing className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-semibold text-white">Order Alerts &amp; Notifications</h2>
+                {unreadNotificationsCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold tabular-nums">
+                    {unreadNotificationsCount} new
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Pending, Completed aur Refund alerts ({backgroundMonitorEnabled ? '24/7 ON' : 'Paused'}).
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onToggleBackgroundMonitor && (
+              <button
+                type="button"
+                onClick={() => onToggleBackgroundMonitor(!backgroundMonitorEnabled)}
+                className={`min-h-[42px] px-3.5 rounded-xl border text-xs font-bold whitespace-nowrap cursor-pointer ${
+                  backgroundMonitorEnabled
+                    ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
+                    : 'border-slate-500/35 bg-slate-800/60 text-slate-300'
+                }`}
+              >
+                {backgroundMonitorEnabled ? '24/7 ON' : '24/7 OFF'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenNotifications}
+              className="min-h-[42px] px-4 rounded-xl border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-bold text-amber-200 whitespace-nowrap cursor-pointer"
+            >
+              Open Alerts
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Dedicated Coin Wallet (Ad Coins & Earnings Ledger) */}
       <section

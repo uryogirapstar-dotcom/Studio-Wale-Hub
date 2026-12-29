@@ -1,0 +1,753 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const rootDir = process.cwd();
+const androidDir = path.join(rootDir, 'android');
+
+if (!fs.existsSync(androidDir)) {
+  console.error('android/ directory not found. Run npx cap add android first.');
+  process.exit(1);
+}
+
+const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+const appSettingsSrc = fs.readFileSync(path.join(rootDir, 'src/lib/appSettings.ts'), 'utf8');
+const capConfig = JSON.parse(fs.readFileSync(path.join(rootDir, 'capacitor.config.json'), 'utf8'));
+
+const codeMatch = appSettingsSrc.match(/APP_VERSION_CODE\s*=\s*(\d+)/);
+const versionCode = codeMatch ? codeMatch[1] : '3';
+const versionName = pkgJson.version || '1.0.2';
+const appId = String(capConfig.appId || 'com.studiowalehub.app').trim();
+const pkgPath = appId.split('.').join('/');
+
+// 1. Patch android/app/build.gradle versionCode & versionName
+const gradlePath = path.join(androidDir, 'app/build.gradle');
+let gradle = fs.readFileSync(gradlePath, 'utf8');
+gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
+gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${versionName}"`);
+fs.writeFileSync(gradlePath, gradle);
+console.log(`Patched build.gradle -> versionName=${versionName}, versionCode=${versionCode}`);
+
+// 2. Write optional google-services.json if provided via GitHub Secret
+const rawGoogleServices = (process.env.GOOGLE_SERVICES_JSON || '').trim();
+if (rawGoogleServices) {
+  const gsText = rawGoogleServices.startsWith('{')
+    ? rawGoogleServices
+    : Buffer.from(rawGoogleServices, 'base64').toString('utf8');
+  JSON.parse(gsText); // Validate JSON before writing
+  fs.writeFileSync(path.join(androidDir, 'app/google-services.json'), gsText, 'utf8');
+  console.log('Wrote android/app/google-services.json for FCM push notifications.');
+}
+
+// 3. Patch safe-area activity_main.xml & dark status/nav bar styles
+const layoutPath = path.join(androidDir, 'app/src/main/res/layout/activity_main.xml');
+fs.writeFileSync(
+  layoutPath,
+  `<?xml version="1.0" encoding="utf-8"?>
+<androidx.coordinatorlayout.widget.CoordinatorLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#070917"
+    android:fitsSystemWindows="true"
+    tools:context=".MainActivity">
+    <WebView
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#070917" />
+</androidx.coordinatorlayout.widget.CoordinatorLayout>
+`,
+  'utf8',
+);
+
+const stylesPath = path.join(androidDir, 'app/src/main/res/values/styles.xml');
+fs.writeFileSync(
+  stylesPath,
+  `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+        <item name="colorPrimary">@color/colorPrimary</item>
+        <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+        <item name="colorAccent">@color/colorAccent</item>
+    </style>
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:background">@null</item>
+        <item name="android:windowBackground">#070917</item>
+        <item name="android:statusBarColor">#070917</item>
+        <item name="android:navigationBarColor">#070917</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="android:background">@drawable/splash</item>
+    </style>
+</resources>
+`,
+  'utf8',
+);
+
+const stylesV35Dir = path.join(androidDir, 'app/src/main/res/values-v35');
+fs.mkdirSync(stylesV35Dir, { recursive: true });
+fs.writeFileSync(
+  path.join(stylesV35Dir, 'styles.xml'),
+  `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:background">@null</item>
+        <item name="android:windowBackground">#070917</item>
+        <item name="android:statusBarColor">#070917</item>
+        <item name="android:navigationBarColor">#070917</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+</resources>
+`,
+  'utf8',
+);
+
+// 4. Patch AndroidManifest.xml with notification, boot, job scheduler, and dataSync foreground service entries
+const manifestPath = path.join(androidDir, 'app/src/main/AndroidManifest.xml');
+let manifest = fs.readFileSync(manifestPath, 'utf8');
+
+const requiredPermissions = [
+  'android.permission.POST_NOTIFICATIONS',
+  'android.permission.RECEIVE_BOOT_COMPLETED',
+  'android.permission.WAKE_LOCK',
+  'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
+];
+for (const perm of requiredPermissions) {
+  if (!manifest.includes(perm)) {
+    manifest = manifest.replace(
+      '</manifest>',
+      `    <uses-permission android:name="${perm}" />\n</manifest>`,
+    );
+  }
+}
+
+const serviceDeclarations = `
+        <service
+            android:name=".OrderSyncJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="true" />
+        <service
+            android:name=".OrderMonitorService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+`;
+
+if (!manifest.includes('OrderSyncJobService')) {
+  manifest = manifest.replace('</application>', `${serviceDeclarations}    </application>`);
+}
+fs.writeFileSync(manifestPath, manifest, 'utf8');
+
+// 5. Write native Java classes for Closed-APK Order Notifications
+const javaDir = path.join(androidDir, 'app/src/main/java', pkgPath);
+fs.mkdirSync(javaDir, { recursive: true });
+
+fs.writeFileSync(
+  path.join(javaDir, 'OrderPoller.java'),
+  `package ${appId};
+
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import androidx.core.app.NotificationCompat;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class OrderPoller {
+    public static final String PREFS_NAME = "SwhOrderMonitorPrefs";
+    public static final String KEY_MODE = "mode";
+    public static final String KEY_GUEST_ID = "guestId";
+    public static final String KEY_SUPA_URL = "supabaseUrl";
+    public static final String KEY_SUPA_KEY = "supabaseAnonKey";
+    public static final String KEY_ENABLED = "enabled";
+    private static final String KEY_ADMIN_SEEDED = "admin_seeded";
+    private static final String KEY_ADMIN_SEEN_IDS = "admin_seen_ids";
+    private static final String KEY_CLIENT_MAP_PREFIX = "client_status_map_";
+
+    public static final String ADMIN_CHANNEL_ID = "swh_orders_admin";
+    public static final String CLIENT_CHANNEL_ID = "swh_orders_client";
+    public static final String MONITOR_CHANNEL_ID = "swh_bg_monitor";
+    public static final int JOB_ID = 4721;
+
+    private OrderPoller() {}
+
+    public static void ensureChannels(Context ctx) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+
+        NotificationChannel adminCh = new NotificationChannel(
+            ADMIN_CHANNEL_ID,
+            "New Order Alerts (Admin)",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        adminCh.setDescription("Instant alert whenever a customer places a new order");
+        adminCh.enableVibration(true);
+        nm.createNotificationChannel(adminCh);
+
+        NotificationChannel clientCh = new NotificationChannel(
+            CLIENT_CHANNEL_ID,
+            "Order Status Updates",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        clientCh.setDescription("Alerts when your order is Pending, Completed, or Refunded");
+        clientCh.enableVibration(true);
+        nm.createNotificationChannel(clientCh);
+
+        NotificationChannel monitorCh = new NotificationChannel(
+            MONITOR_CHANNEL_ID,
+            "Live Order Monitor",
+            NotificationManager.IMPORTANCE_LOW
+        );
+        monitorCh.setDescription("Keeps background order notifications active");
+        monitorCh.setShowBadge(false);
+        nm.createNotificationChannel(monitorCh);
+    }
+
+    public static boolean hasNotificationPermission(Context ctx) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true;
+        return ctx.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static void schedulePeriodicJob(Context ctx) {
+        try {
+            JobScheduler scheduler = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (scheduler == null) return;
+            ComponentName component = new ComponentName(ctx, OrderSyncJobService.class);
+            JobInfo info = new JobInfo.Builder(JOB_ID, component)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPeriodic(15 * 60 * 1000L)
+                .setPersisted(true)
+                .build();
+            scheduler.schedule(info);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void cancelPeriodicJob(Context ctx) {
+        try {
+            JobScheduler scheduler = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (scheduler != null) scheduler.cancel(JOB_ID);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void pollOnce(Context ctx) {
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_ENABLED, false)) return;
+
+        String mode = prefs.getString(KEY_MODE, "client");
+        String guestId = prefs.getString(KEY_GUEST_ID, "");
+        String supaUrl = prefs.getString(KEY_SUPA_URL, "");
+        String supaKey = prefs.getString(KEY_SUPA_KEY, "");
+        if (supaUrl.isEmpty() || supaKey.isEmpty()) return;
+
+        ensureChannels(ctx);
+
+        try {
+            String endpoint;
+            if ("admin".equals(mode)) {
+                endpoint = supaUrl
+                    + "/rest/v1/admin_orders?select=id,guest_id,service_name,quantity,total_amount,status,created_at&order=created_at.desc&limit=35";
+            } else {
+                if (guestId.isEmpty()) return;
+                endpoint = supaUrl
+                    + "/rest/v1/admin_orders?select=id,guest_id,service_name,total_amount,refunded_amount,status,updated_at&guest_id=eq."
+                    + URLEncoder.encode(guestId, "UTF-8")
+                    + "&order=created_at.desc&limit=35";
+            }
+
+            URL url = new URL(endpoint);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("apikey", supaKey);
+            conn.setRequestProperty("Authorization", "Bearer " + supaKey);
+            conn.setRequestProperty("Accept", "application/json");
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                conn.disconnect();
+                return;
+            }
+
+            BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line);
+            }
+            reader.close();
+            conn.disconnect();
+
+            JSONArray rows = new JSONArray(sb.toString());
+            if ("admin".equals(mode)) {
+                handleAdminRows(ctx, prefs, rows);
+            } else {
+                handleClientRows(ctx, prefs, guestId, rows);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void handleAdminRows(Context ctx, SharedPreferences prefs, JSONArray rows) {
+        try {
+            boolean seeded = prefs.getBoolean(KEY_ADMIN_SEEDED, false);
+            JSONArray storedArr = new JSONArray(prefs.getString(KEY_ADMIN_SEEN_IDS, "[]"));
+            Set<String> seen = new HashSet<>();
+            for (int i = 0; i < storedArr.length(); i++) {
+                String id = storedArr.optString(i, "");
+                if (!id.isEmpty()) seen.add(id);
+            }
+
+            if (!seeded) {
+                JSONArray nextArr = new JSONArray();
+                for (int i = 0; i < rows.length(); i++) {
+                    String id = rows.getJSONObject(i).optString("id", "");
+                    if (!id.isEmpty()) nextArr.put(id);
+                }
+                prefs.edit()
+                    .putBoolean(KEY_ADMIN_SEEDED, true)
+                    .putString(KEY_ADMIN_SEEN_IDS, nextArr.toString())
+                    .apply();
+                return;
+            }
+
+            boolean changed = false;
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.getJSONObject(i);
+                String id = row.optString("id", "");
+                if (id.isEmpty() || seen.contains(id)) continue;
+                seen.add(id);
+                changed = true;
+
+                String serviceName = row.optString("service_name", "New Service");
+                String guestId = row.optString("guest_id", "");
+                int qty = row.optInt("quantity", 1);
+                double amount = row.optDouble("total_amount", 0.0);
+
+                String title = String.format(Locale.US, "New Order! \\u20B9%.2f", amount);
+                String body = serviceName + " \\u00B7 Qty " + qty + (guestId.isEmpty() ? "" : " (" + guestId + ")");
+                postNotification(ctx, ADMIN_CHANNEL_ID, ("ADMIN-" + id).hashCode(), title, body);
+            }
+
+            if (changed) {
+                JSONArray nextArr = new JSONArray();
+                int count = 0;
+                for (String s : seen) {
+                    nextArr.put(s);
+                    count++;
+                    if (count >= 400) break;
+                }
+                prefs.edit().putString(KEY_ADMIN_SEEN_IDS, nextArr.toString()).apply();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void handleClientRows(
+        Context ctx,
+        SharedPreferences prefs,
+        String guestId,
+        JSONArray rows
+    ) {
+        try {
+            String mapKey = KEY_CLIENT_MAP_PREFIX + guestId;
+            String rawMap = prefs.getString(mapKey, "");
+            if (rawMap.isEmpty()) {
+                JSONObject initial = new JSONObject();
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject row = rows.getJSONObject(i);
+                    String id = row.optString("id", "");
+                    if (!id.isEmpty()) {
+                        initial.put(id, row.optString("status", "pending"));
+                    }
+                }
+                prefs.edit().putString(mapKey, initial.toString()).apply();
+                return;
+            }
+
+            JSONObject map = new JSONObject(rawMap);
+            boolean changed = false;
+
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.getJSONObject(i);
+                String id = row.optString("id", "");
+                String status = row.optString("status", "").toLowerCase(Locale.US);
+                if (id.isEmpty() || status.isEmpty()) continue;
+
+                String prevStatus = map.optString(id, "");
+                if (status.equals(prevStatus)) continue;
+
+                map.put(id, status);
+                changed = true;
+
+                String serviceName = row.optString("service_name", "Order");
+                double amount = row.optDouble("total_amount", 0.0);
+                double refunded = row.optDouble("refunded_amount", amount);
+                if (refunded <= 0.0) refunded = amount;
+
+                String title = null;
+                String body = null;
+                if ("completed".equals(status)) {
+                    title = "Order Completed! \\u00B7 " + serviceName;
+                    body = "Order " + id + " successfully Complete ho gaya hai.";
+                } else if ("refunded".equals(status)) {
+                    title = String.format(Locale.US, "Order Refunded \\u00B7 \\u20B9%.2f", refunded);
+                    body = serviceName + " (" + id + ") ka refund wallet me credit ho gaya hai.";
+                } else if ("pending".equals(status)) {
+                    title = "Order Pending \\u00B7 " + serviceName;
+                    body = String.format(Locale.US, "Order %s (\\u20B9%.2f) abhi Pending queue me hai.", id, amount);
+                } else if ("in_progress".equals(status)) {
+                    title = "Order In Progress \\u00B7 " + serviceName;
+                    body = "Order " + id + " ab process ho raha hai.";
+                } else if ("cancelled".equals(status)) {
+                    title = "Order Cancelled \\u00B7 " + serviceName;
+                    body = "Order " + id + " cancel ho gaya hai.";
+                }
+
+                if (title != null && body != null) {
+                    postNotification(ctx, CLIENT_CHANNEL_ID, ("ORD-" + id + "-" + status).hashCode(), title, body);
+                }
+            }
+
+            if (changed) {
+                prefs.edit().putString(mapKey, map.toString()).apply();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void postNotification(
+        Context ctx,
+        String channelId,
+        int notificationId,
+        String title,
+        String body
+    ) {
+        if (!hasNotificationPermission(ctx)) return;
+        try {
+            Intent launchIntent = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+            if (launchIntent == null) {
+                launchIntent = new Intent(ctx, MainActivity.class);
+            }
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pi = PendingIntent.getActivity(ctx, Math.abs(notificationId), launchIntent, flags);
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, channelId)
+                .setSmallIcon(ctx.getApplicationInfo().icon)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(true)
+                .setContentIntent(pi);
+
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(Math.abs(notificationId), builder.build());
+            }
+        } catch (SecurityException ignored) {
+        } catch (Throwable ignored) {}
+    }
+}
+`,
+  'utf8',
+);
+
+fs.writeFileSync(
+  path.join(javaDir, 'OrderSyncJobService.java'),
+  `package ${appId};
+
+import android.app.job.JobParameters;
+import android.app.job.JobService;
+
+public class OrderSyncJobService extends JobService {
+    @Override
+    public boolean onStartJob(final JobParameters params) {
+        new Thread(() -> {
+            try {
+                OrderPoller.pollOnce(getApplicationContext());
+            } finally {
+                jobFinished(params, false);
+            }
+        }).start();
+        return true;
+    }
+
+    @Override
+    public boolean onStopJob(JobParameters params) {
+        return true;
+    }
+}
+`,
+  'utf8',
+);
+
+fs.writeFileSync(
+  path.join(javaDir, 'OrderMonitorService.java'),
+  `package ${appId};
+
+import android.app.Notification;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import androidx.core.app.NotificationCompat;
+
+public class OrderMonitorService extends Service {
+    private static final int FG_NOTIFICATION_ID = 9001;
+    private static final long POLL_INTERVAL_MS = 15000L;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean running = false;
+
+    private final Runnable pollTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!running) return;
+            new Thread(() -> OrderPoller.pollOnce(getApplicationContext())).start();
+            handler.postDelayed(this, POLL_INTERVAL_MS);
+        }
+    };
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        SharedPreferences prefs = getSharedPreferences(OrderPoller.PREFS_NAME, Context.MODE_PRIVATE);
+        if (!prefs.getBoolean(OrderPoller.KEY_ENABLED, false)) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        OrderPoller.ensureChannels(this);
+
+        Intent launchIntent = getPackageManager().getLaunchIntentForPackage(getPackageName());
+        if (launchIntent == null) launchIntent = new Intent(this, MainActivity.class);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent pi = PendingIntent.getActivity(this, FG_NOTIFICATION_ID, launchIntent, piFlags);
+
+        String mode = prefs.getString(OrderPoller.KEY_MODE, "client");
+        String subtitle = "admin".equals(mode)
+            ? "Listening for new customer orders even when closed"
+            : "Listening for Pending, Completed & Refund updates";
+
+        Notification notification = new NotificationCompat.Builder(this, OrderPoller.MONITOR_CHANNEL_ID)
+            .setSmallIcon(getApplicationInfo().icon)
+            .setContentTitle("STUDIO WALE HUB Alerts Active")
+            .setContentText(subtitle)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(FG_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(FG_NOTIFICATION_ID, notification);
+        }
+
+        if (!running) {
+            running = true;
+            handler.post(pollTask);
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        running = false;
+        handler.removeCallbacks(pollTask);
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+}
+`,
+  'utf8',
+);
+
+fs.writeFileSync(
+  path.join(javaDir, 'BootReceiver.java'),
+  `package ${appId};
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+
+public class BootReceiver extends BroadcastReceiver {
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        if (context == null) return;
+        SharedPreferences prefs = context.getSharedPreferences(OrderPoller.PREFS_NAME, Context.MODE_PRIVATE);
+        if (prefs.getBoolean(OrderPoller.KEY_ENABLED, false)) {
+            OrderPoller.schedulePeriodicJob(context.getApplicationContext());
+        }
+    }
+}
+`,
+  'utf8',
+);
+
+fs.writeFileSync(
+  path.join(javaDir, 'SwhOrderMonitorPlugin.java'),
+  `package ${appId};
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.Build;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+@CapacitorPlugin(name = "SwhOrderMonitor")
+public class SwhOrderMonitorPlugin extends Plugin {
+    @PluginMethod
+    public void configure(PluginCall call) {
+        Context ctx = getContext();
+        String mode = call.getString("mode", "client");
+        String guestId = call.getString("guestId", "");
+        String supabaseUrl = call.getString("supabaseUrl", "");
+        String supabaseAnonKey = call.getString("supabaseAnonKey", "");
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+
+        SharedPreferences prefs = ctx.getSharedPreferences(OrderPoller.PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit()
+            .putString(OrderPoller.KEY_MODE, mode)
+            .putString(OrderPoller.KEY_GUEST_ID, guestId)
+            .putString(OrderPoller.KEY_SUPA_URL, supabaseUrl)
+            .putString(OrderPoller.KEY_SUPA_KEY, supabaseAnonKey)
+            .putBoolean(OrderPoller.KEY_ENABLED, enabled)
+            .apply();
+
+        if (enabled) {
+            OrderPoller.ensureChannels(ctx);
+            OrderPoller.schedulePeriodicJob(ctx);
+        } else {
+            OrderPoller.cancelPeriodicJob(ctx);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void startBackgroundMonitor(PluginCall call) {
+        Context ctx = getContext();
+        SharedPreferences prefs = ctx.getSharedPreferences(OrderPoller.PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit().putBoolean(OrderPoller.KEY_ENABLED, true).apply();
+        OrderPoller.ensureChannels(ctx);
+        OrderPoller.schedulePeriodicJob(ctx);
+
+        boolean started = false;
+        if (OrderPoller.hasNotificationPermission(ctx)) {
+            try {
+                Intent svcIntent = new Intent(ctx, OrderMonitorService.class);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ctx.startForegroundService(svcIntent);
+                } else {
+                    ctx.startService(svcIntent);
+                }
+                started = true;
+            } catch (Throwable ignored) {}
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("running", started);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void stopBackgroundMonitor(PluginCall call) {
+        Context ctx = getContext();
+        SharedPreferences prefs = ctx.getSharedPreferences(OrderPoller.PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit().putBoolean(OrderPoller.KEY_ENABLED, false).apply();
+        OrderPoller.cancelPeriodicJob(ctx);
+        try {
+            ctx.stopService(new Intent(ctx, OrderMonitorService.class));
+        } catch (Throwable ignored) {}
+
+        JSObject ret = new JSObject();
+        ret.put("running", false);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void isMonitorRunning(PluginCall call) {
+        Context ctx = getContext();
+        SharedPreferences prefs = ctx.getSharedPreferences(OrderPoller.PREFS_NAME, Context.MODE_PRIVATE);
+        JSObject ret = new JSObject();
+        ret.put("running", prefs.getBoolean(OrderPoller.KEY_ENABLED, false));
+        call.resolve(ret);
+    }
+}
+`,
+  'utf8',
+);
+
+fs.writeFileSync(
+  path.join(javaDir, 'MainActivity.java'),
+  `package ${appId};
+
+import android.os.Bundle;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(SwhOrderMonitorPlugin.class);
+        super.onCreate(savedInstanceState);
+    }
+}
+`,
+  'utf8',
+);
+
+console.log(`Injected Android closed-app notification classes for ${appId} in ${javaDir}`);

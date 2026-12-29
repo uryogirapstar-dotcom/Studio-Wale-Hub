@@ -17,8 +17,8 @@ import { supabase } from './supabase';
 
 export type Unsubscribe = () => void;
 
-export const APP_VERSION_CODE = 2;
-export const APP_VERSION_NAME = '1.0.1';
+export const APP_VERSION_CODE = 3;
+export const APP_VERSION_NAME = '1.0.2';
 export const APP_SETTINGS_COLLECTION = 'app_settings';
 export const APP_SETTINGS_DOC_ID = 'main';
 export const OFFERS_TABLE = 'offers';
@@ -59,7 +59,7 @@ export const DEFAULT_APP_CONTROL: AppControlSettings = {
   maintenanceMessage: 'App is temporarily under maintenance. We will be back shortly.',
   forceUpdateEnabled: false,
   minVersionCode: 1,
-  latestVersionName: '1.0.1',
+  latestVersionName: '1.0.2',
   updateUrl: '',
   privacyPolicyUrl: '',
   supportLink: '',

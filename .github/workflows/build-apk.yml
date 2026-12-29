@@ -66,13 +66,21 @@ jobs:
           TARGET_APP: ${{ matrix.target }}
           APP_ID: ${{ matrix.app_id }}
           APP_NAME: ${{ matrix.app_name }}
+          GOOGLE_SERVICES_JSON_CLIENT: ${{ secrets.GOOGLE_SERVICES_JSON_CLIENT }}
+          GOOGLE_SERVICES_JSON_ADMIN: ${{ secrets.GOOGLE_SERVICES_JSON_ADMIN }}
         run: |
           set -euo pipefail
           rm -rf dist dist-client dist-admin
           if [ "$TARGET_APP" = "admin" ]; then
+            if [ -n "$GOOGLE_SERVICES_JSON_ADMIN" ]; then
+              export VITE_FCM_ENABLED="true"
+            fi
             npm run build:admin
             cp -r dist-admin dist
           else
+            if [ -n "$GOOGLE_SERVICES_JSON_CLIENT" ]; then
+              export VITE_FCM_ENABLED="true"
+            fi
             npm run build:client
             cp -r dist-client dist
           fi
@@ -86,95 +94,19 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Patch Android version and safe-area status bar
+      - name: Patch Android version, safe-area, and closed-app notification service
+        env:
+          TARGET_APP: ${{ matrix.target }}
+          GOOGLE_SERVICES_JSON_CLIENT: ${{ secrets.GOOGLE_SERVICES_JSON_CLIENT }}
+          GOOGLE_SERVICES_JSON_ADMIN: ${{ secrets.GOOGLE_SERVICES_JSON_ADMIN }}
         run: |
           set -euo pipefail
-          node -e '
-            const fs = require("fs");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const appSettings = fs.readFileSync("src/lib/appSettings.ts", "utf8");
-            const codeMatch = appSettings.match(/APP_VERSION_CODE\s*=\s*(\d+)/);
-            const versionCode = codeMatch ? codeMatch[1] : "2";
-            const versionName = pkg.version || "1.0.1";
-
-            // 1. Update android/app/build.gradle versionCode & versionName
-            const gradlePath = "android/app/build.gradle";
-            let gradle = fs.readFileSync(gradlePath, "utf8");
-            gradle = gradle.replace(/versionCode\s+\d+/, "versionCode " + versionCode);
-            gradle = gradle.replace(/versionName\s+"[^"]*"/, "versionName \"" + versionName + "\"");
-            fs.writeFileSync(gradlePath, gradle);
-            console.log("Patched build.gradle -> versionName=" + versionName + ", versionCode=" + versionCode);
-
-            // 2. Add fitsSystemWindows and dark background to activity_main.xml so WebView never hides under status bar
-            const layoutPath = "android/app/src/main/res/layout/activity_main.xml";
-            const layoutXml = [
-              "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
-              "<androidx.coordinatorlayout.widget.CoordinatorLayout xmlns:android=\"http://schemas.android.com/apk/res/android\"",
-              "    xmlns:app=\"http://schemas.android.com/apk/res-auto\"",
-              "    xmlns:tools=\"http://schemas.android.com/tools\"",
-              "    android:layout_width=\"match_parent\"",
-              "    android:layout_height=\"match_parent\"",
-              "    android:background=\"#070917\"",
-              "    android:fitsSystemWindows=\"true\"",
-              "    tools:context=\".MainActivity\">",
-              "    <WebView",
-              "        android:layout_width=\"match_parent\"",
-              "        android:layout_height=\"match_parent\"",
-              "        android:background=\"#070917\" />",
-              "</androidx.coordinatorlayout.widget.CoordinatorLayout>",
-              ""
-            ].join("\n");
-            fs.writeFileSync(layoutPath, layoutXml);
-
-            // 3. Dark status bar / nav bar / light icons in values/styles.xml
-            const stylesPath = "android/app/src/main/res/values/styles.xml";
-            const stylesXml = [
-              "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
-              "<resources>",
-              "    <style name=\"AppTheme\" parent=\"Theme.AppCompat.Light.DarkActionBar\">",
-              "        <item name=\"colorPrimary\">@color/colorPrimary</item>",
-              "        <item name=\"colorPrimaryDark\">@color/colorPrimaryDark</item>",
-              "        <item name=\"colorAccent\">@color/colorAccent</item>",
-              "    </style>",
-              "    <style name=\"AppTheme.NoActionBar\" parent=\"Theme.AppCompat.DayNight.NoActionBar\">",
-              "        <item name=\"windowActionBar\">false</item>",
-              "        <item name=\"windowNoTitle\">true</item>",
-              "        <item name=\"android:background\">@null</item>",
-              "        <item name=\"android:windowBackground\">#070917</item>",
-              "        <item name=\"android:statusBarColor\">#070917</item>",
-              "        <item name=\"android:navigationBarColor\">#070917</item>",
-              "        <item name=\"android:windowLightStatusBar\">false</item>",
-              "    </style>",
-              "    <style name=\"AppTheme.NoActionBarLaunch\" parent=\"Theme.SplashScreen\">",
-              "        <item name=\"android:background\">@drawable/splash</item>",
-              "    </style>",
-              "</resources>",
-              ""
-            ].join("\n");
-            fs.writeFileSync(stylesPath, stylesXml);
-
-            // 4. Opt out of forced edge-to-edge overlap on Android 15 (API 35)
-            fs.mkdirSync("android/app/src/main/res/values-v35", { recursive: true });
-            const stylesV35Xml = [
-              "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
-              "<resources>",
-              "    <style name=\"AppTheme.NoActionBar\" parent=\"Theme.AppCompat.DayNight.NoActionBar\">",
-              "        <item name=\"windowActionBar\">false</item>",
-              "        <item name=\"windowNoTitle\">true</item>",
-              "        <item name=\"android:background\">@null</item>",
-              "        <item name=\"android:windowBackground\">#070917</item>",
-              "        <item name=\"android:statusBarColor\">#070917</item>",
-              "        <item name=\"android:navigationBarColor\">#070917</item>",
-              "        <item name=\"android:windowLightStatusBar\">false</item>",
-              "        <item name=\"android:windowLightNavigationBar\">false</item>",
-              "        <item name=\"android:windowOptOutEdgeToEdgeEnforcement\">true</item>",
-              "    </style>",
-              "</resources>",
-              ""
-            ].join("\n");
-            fs.writeFileSync("android/app/src/main/res/values-v35/styles.xml", stylesV35Xml);
-            console.log("Patched activity_main.xml, values/styles.xml, and values-v35/styles.xml");
-          '
+          if [ "$TARGET_APP" = "admin" ]; then
+            export GOOGLE_SERVICES_JSON="$GOOGLE_SERVICES_JSON_ADMIN"
+          else
+            export GOOGLE_SERVICES_JSON="$GOOGLE_SERVICES_JSON_CLIENT"
+          fi
+          node scripts/patch-android-apk.mjs
 
       - name: Build Release APK with Gradle
         working-directory: android

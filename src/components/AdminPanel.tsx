@@ -46,6 +46,7 @@ import type {
   BankDetails,
   BroadcastNotification,
   OfferItem,
+  OrderNotificationRecord,
   OrderRecord,
   OrderStatus,
   PaymentRules,
@@ -99,9 +100,25 @@ import {
 import { ADMIN_OWNER_EMAIL, supabase } from '../lib/supabase';
 import {
   fetchSupabaseAdminOverview,
+  refundSupabaseDirectOrder,
   saveSupabaseDirectAppSettings,
+  updateSupabaseDirectOrderStatus,
 } from '../lib/supabaseAdmin';
+import {
+  clearNotificationHistory,
+  ensureNotificationPermission,
+  getNotificationPermissionStatus,
+  initPushNotificationsIfConfigured,
+  loadBackgroundMonitorPref,
+  loadNotificationHistory,
+  markAllNotificationsRead,
+  saveBackgroundMonitorPref,
+  sendTestNotification,
+  startAdminOrderWatcher,
+  syncNativeOrderMonitor,
+} from '../lib/notifications';
 import { AdminAuthScreen } from './AdminAuthScreen';
+import { NotificationCenterModal } from './NotificationCenterModal';
 import {
   PLATFORM_META,
   PlatformGlyph,
@@ -290,6 +307,26 @@ export function AdminPanel({
   const [txnFilter, setTxnFilter] = useState<'all' | 'credit' | 'debit' | 'refund'>('all');
   const [txnSearch, setTxnSearch] = useState('');
   const [testingSupabaseWrite, setTestingSupabaseWrite] = useState(false);
+
+  // Real-time & Closed-APK Order Notifications (Admin)
+  const [adminNotifications, setAdminNotifications] = useState<OrderNotificationRecord[]>(() =>
+    loadNotificationHistory('admin'),
+  );
+  const [notifModalOpen, setNotifModalOpen] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
+  const [bgMonitorEnabled, setBgMonitorEnabled] = useState<boolean>(() =>
+    loadBackgroundMonitorPref('admin'),
+  );
+
+  // Real-time & Closed-APK Order Notifications (Admin)
+  const [adminNotifications, setAdminNotifications] = useState<OrderNotificationRecord[]>(() =>
+    loadNotificationHistory('admin'),
+  );
+  const [notifModalOpen, setNotifModalOpen] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
+  const [bgMonitorEnabled, setBgMonitorEnabled] = useState<boolean>(() =>
+    loadBackgroundMonitorPref('admin'),
+  );
 
   // Change password
   const [curPass, setCurPass] = useState('');
@@ -495,6 +532,178 @@ export function AdminPanel({
       loadOverview();
     }
   }, [token, status?.authenticated, supaSession, loadOverview]);
+
+  useEffect(() => {
+    const authed = Boolean((token && status?.authenticated) || supaSession);
+    if (!authed) return;
+
+    let cleanPush: (() => void) | undefined;
+
+    void getNotificationPermissionStatus().then((perm) => {
+      setNotifPermission(perm);
+      if (perm === 'prompt') {
+        void ensureNotificationPermission().then((nextPerm) => {
+          setNotifPermission(nextPerm);
+          if (nextPerm === 'granted' && bgMonitorEnabled) {
+            void syncNativeOrderMonitor({
+              audience: 'admin',
+              backgroundServiceEnabled: true,
+            });
+          }
+        });
+      } else if (perm === 'granted' && bgMonitorEnabled) {
+        void syncNativeOrderMonitor({
+          audience: 'admin',
+          backgroundServiceEnabled: true,
+        });
+      }
+    });
+
+    void initPushNotificationsIfConfigured({
+      audience: 'admin',
+      adminToken: token,
+      onPushReceived: (notif) => {
+        setAdminNotifications(loadNotificationHistory('admin'));
+        setToast({ type: 'ok', text: `${notif.title} — ${notif.body}` });
+      },
+    }).then((cleanup) => {
+      cleanPush = cleanup;
+    });
+
+    const stopWatcher = startAdminOrderWatcher({
+      token,
+      scope: 'admin',
+      onNotification: (notif) => {
+        setAdminNotifications(loadNotificationHistory('admin'));
+        setToast({ type: 'ok', text: `${notif.title} — ${notif.body}` });
+      },
+      onNewOrderDetected: () => {
+        void loadOverview();
+      },
+    });
+
+    return () => {
+      stopWatcher();
+      cleanPush?.();
+    };
+  }, [token, status?.authenticated, supaSession, bgMonitorEnabled, loadOverview]);
+
+  async function handleRequestAdminNotifPermission() {
+    const res = await ensureNotificationPermission();
+    setNotifPermission(res);
+    if (res === 'granted') {
+      await syncNativeOrderMonitor({
+        audience: 'admin',
+        backgroundServiceEnabled: bgMonitorEnabled,
+      });
+      setToast({ type: 'ok', text: 'Order notifications enabled!' });
+    }
+  }
+
+  async function handleToggleAdminBgMonitor(nextEnabled: boolean) {
+    setBgMonitorEnabled(nextEnabled);
+    saveBackgroundMonitorPref('admin', nextEnabled);
+    if (nextEnabled && notifPermission !== 'granted') {
+      const perm = await ensureNotificationPermission();
+      setNotifPermission(perm);
+    }
+    await syncNativeOrderMonitor({
+      audience: 'admin',
+      backgroundServiceEnabled: nextEnabled,
+    });
+    setToast({
+      type: 'ok',
+      text: nextEnabled
+        ? '24/7 Closed-App Order Alerts ON! APK band hone par bhi naye order ki notification aayegi.'
+        : '24/7 Closed-App Order Alerts paused.',
+    });
+  }
+
+  useEffect(() => {
+    const authed = Boolean((token && status?.authenticated) || supaSession);
+    if (!authed) return;
+
+    let cleanPush: (() => void) | undefined;
+
+    void getNotificationPermissionStatus().then((perm) => {
+      setNotifPermission(perm);
+      if (perm === 'prompt') {
+        void ensureNotificationPermission().then((nextPerm) => {
+          setNotifPermission(nextPerm);
+          if (nextPerm === 'granted' && bgMonitorEnabled) {
+            void syncNativeOrderMonitor({
+              audience: 'admin',
+              backgroundServiceEnabled: true,
+            });
+          }
+        });
+      } else if (perm === 'granted' && bgMonitorEnabled) {
+        void syncNativeOrderMonitor({
+          audience: 'admin',
+          backgroundServiceEnabled: true,
+        });
+      }
+    });
+
+    void initPushNotificationsIfConfigured({
+      audience: 'admin',
+      adminToken: token,
+      onPushReceived: (notif) => {
+        setAdminNotifications(loadNotificationHistory('admin'));
+        setToast({ type: 'ok', text: `${notif.title} — ${notif.body}` });
+      },
+    }).then((cleanup) => {
+      cleanPush = cleanup;
+    });
+
+    const stopWatcher = startAdminOrderWatcher({
+      token,
+      scope: 'admin',
+      onNotification: (notif) => {
+        setAdminNotifications(loadNotificationHistory('admin'));
+        setToast({ type: 'ok', text: `${notif.title} — ${notif.body}` });
+      },
+      onNewOrderDetected: () => {
+        void loadOverview();
+      },
+    });
+
+    return () => {
+      stopWatcher();
+      cleanPush?.();
+    };
+  }, [token, status?.authenticated, supaSession, bgMonitorEnabled, loadOverview]);
+
+  async function handleRequestAdminNotifPermission() {
+    const res = await ensureNotificationPermission();
+    setNotifPermission(res);
+    if (res === 'granted') {
+      await syncNativeOrderMonitor({
+        audience: 'admin',
+        backgroundServiceEnabled: bgMonitorEnabled,
+      });
+      setToast({ type: 'ok', text: 'Order notifications enabled!' });
+    }
+  }
+
+  async function handleToggleAdminBgMonitor(nextEnabled: boolean) {
+    setBgMonitorEnabled(nextEnabled);
+    saveBackgroundMonitorPref('admin', nextEnabled);
+    if (nextEnabled && notifPermission !== 'granted') {
+      const perm = await ensureNotificationPermission();
+      setNotifPermission(perm);
+    }
+    await syncNativeOrderMonitor({
+      audience: 'admin',
+      backgroundServiceEnabled: nextEnabled,
+    });
+    setToast({
+      type: 'ok',
+      text: nextEnabled
+        ? '24/7 Closed-App Order Alerts ON! APK band hone par bhi naye order ki notification aayegi.'
+        : '24/7 Closed-App Order Alerts paused.',
+    });
+  }
 
   function getAuthRedirectUrl(): string | undefined {
     if (typeof window === 'undefined') return undefined;
@@ -1342,16 +1551,26 @@ export function AdminPanel({
   }
 
   async function handleOrderStatus(order: OrderRecord, nextStatus: Exclude<OrderStatus, 'refunded'>) {
-    if (!token) {
+    if (!token && !supaSession) {
       requireBackendToast();
       return;
     }
     setBanner(null);
+    const noteText = orderNotes[order.id] ?? order.adminNote;
     try {
-      await updateAdminOrder(token, order.id, {
-        status: nextStatus,
-        adminNote: orderNotes[order.id] ?? order.adminNote,
-      });
+      if (token) {
+        try {
+          await updateAdminOrder(token, order.id, {
+            status: nextStatus,
+            adminNote: noteText,
+          });
+        } catch (err) {
+          if (!supaSession) throw err;
+          await updateSupabaseDirectOrderStatus(order, nextStatus, noteText);
+        }
+      } else {
+        await updateSupabaseDirectOrderStatus(order, nextStatus, noteText);
+      }
       await loadOverview();
       onPublicDataChanged();
       setBanner({ type: 'ok', text: `Order ${order.id} updated to ${nextStatus.replace('_', ' ')}.` });
@@ -1361,15 +1580,25 @@ export function AdminPanel({
   }
 
   async function handleRefundOrder(order: OrderRecord) {
-    if (!token) {
+    if (!token && !supaSession) {
       requireBackendToast();
       return;
     }
     setBanner(null);
+    const reasonText = orderNotes[order.id] || `Refund issued by admin (${order.id})`;
     try {
-      await refundAdminOrder(token, order.id, {
-        reason: orderNotes[order.id] || `Refund issued by admin (${order.id})`,
-      });
+      if (token) {
+        try {
+          await refundAdminOrder(token, order.id, {
+            reason: reasonText,
+          });
+        } catch (err) {
+          if (!supaSession) throw err;
+          await refundSupabaseDirectOrder(order, reasonText);
+        }
+      } else {
+        await refundSupabaseDirectOrder(order, reasonText);
+      }
       await loadOverview();
       onPublicDataChanged();
       setBanner({ type: 'ok', text: `Refunded ${formatINR(order.totalAmount)} to ${order.guestId}.` });
@@ -1795,6 +2024,38 @@ export function AdminPanel({
           )}
           <button
             type="button"
+            onClick={() => {
+              setAdminNotifications(markAllNotificationsRead('admin'));
+              setNotifModalOpen(true);
+            }}
+            className="relative min-h-[44px] px-4 rounded-xl border border-amber-400/35 bg-amber-500/14 text-sm font-semibold text-amber-200 hover:bg-amber-500/24 inline-flex items-center gap-2 cursor-pointer"
+          >
+            <Bell className="w-4 h-4" />
+            <span>Alerts</span>
+            {adminNotifications.filter((n) => !n.read).length > 0 && (
+              <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold tabular-nums leading-none">
+                {adminNotifications.filter((n) => !n.read).length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAdminNotifications(markAllNotificationsRead('admin'));
+              setNotifModalOpen(true);
+            }}
+            className="relative min-h-[44px] px-4 rounded-xl border border-amber-400/35 bg-amber-500/14 text-sm font-semibold text-amber-200 hover:bg-amber-500/24 inline-flex items-center gap-2 cursor-pointer"
+          >
+            <Bell className="w-4 h-4" />
+            <span>Alerts</span>
+            {adminNotifications.filter((n) => !n.read).length > 0 && (
+              <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold tabular-nums leading-none">
+                {adminNotifications.filter((n) => !n.read).length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             onClick={loadOverview}
             disabled={loadingOverview}
             className="min-h-[44px] px-4 rounded-xl border border-violet-300/22 bg-[#111532] text-sm font-medium text-slate-200 hover:border-violet-300/40 inline-flex items-center gap-2 cursor-pointer"
@@ -1812,6 +2073,44 @@ export function AdminPanel({
           </button>
         </div>
       </div>
+
+      <NotificationCenterModal
+        open={notifModalOpen}
+        onClose={() => setNotifModalOpen(false)}
+        audience="admin"
+        notifications={adminNotifications}
+        permissionStatus={notifPermission}
+        backgroundMonitorEnabled={bgMonitorEnabled}
+        onRequestPermission={handleRequestAdminNotifPermission}
+        onToggleBackgroundMonitor={handleToggleAdminBgMonitor}
+        onSendTestNotification={() => {
+          void sendTestNotification('admin', 'admin', () => {
+            setAdminNotifications(loadNotificationHistory('admin'));
+          });
+        }}
+        onClearAll={() => {
+          setAdminNotifications(clearNotificationHistory('admin'));
+        }}
+      />
+
+      <NotificationCenterModal
+        open={notifModalOpen}
+        onClose={() => setNotifModalOpen(false)}
+        audience="admin"
+        notifications={adminNotifications}
+        permissionStatus={notifPermission}
+        backgroundMonitorEnabled={bgMonitorEnabled}
+        onRequestPermission={handleRequestAdminNotifPermission}
+        onToggleBackgroundMonitor={handleToggleAdminBgMonitor}
+        onSendTestNotification={() => {
+          void sendTestNotification('admin', 'admin', () => {
+            setAdminNotifications(loadNotificationHistory('admin'));
+          });
+        }}
+        onClearAll={() => {
+          setAdminNotifications(clearNotificationHistory('admin'));
+        }}
+      />
 
       {standalone && <PWAInstallCard variant="admin" />}
 

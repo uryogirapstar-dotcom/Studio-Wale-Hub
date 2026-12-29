@@ -140,6 +140,13 @@ create policy "Public read app_settings"
   to anon, authenticated
   using (true);
 
+drop policy if exists "Owner write app_settings" on app_settings;
+create policy "Owner write app_settings"
+  on app_settings for all
+  to authenticated
+  using (lower(coalesce(auth.jwt() ->> 'email', '')) = 'uryogirapstar@gmail.com')
+  with check (lower(coalesce(auth.jwt() ->> 'email', '')) = 'uryogirapstar@gmail.com');
+
 drop policy if exists "Service role full access app_settings" on app_settings;
 create policy "Service role full access app_settings"
   on app_settings for all
@@ -153,12 +160,24 @@ create policy "Public read offers"
   to anon, authenticated
   using (true);
 
+drop policy if exists "Owner write offers" on offers;
+create policy "Owner write offers"
+  on offers for all
+  to authenticated
+  using (lower(coalesce(auth.jwt() ->> 'email', '')) = 'uryogirapstar@gmail.com')
+  with check (lower(coalesce(auth.jwt() ->> 'email', '')) = 'uryogirapstar@gmail.com');
+
 drop policy if exists "Service role full access offers" on offers;
 create policy "Service role full access offers"
   on offers for all
   to service_role
   using (true)
   with check (true);
+
+-- Ensure default main settings row exists
+insert into app_settings (id, account_label)
+values ('main', 'STUDIO WALE HUB')
+on conflict (id) do nothing;
 
 -- Keep operational admin tables managed by service_role
 alter table admin_users disable row level security;
@@ -168,7 +187,36 @@ alter table admin_withdrawals disable row level security;
 alter table admin_tickets disable row level security;
 alter table admin_referrals disable row level security;
 
--- 6. Enable Supabase Realtime Replication
+-- 6. Real-time & Closed-APK Order Notifications + Push Tokens
+create table if not exists order_notifications (
+  id text primary key,
+  audience text not null default 'client',
+  guest_id text default '',
+  order_id text not null default '',
+  event_type text not null default 'status_update',
+  status text not null default 'pending',
+  title text not null default '',
+  body text not null default '',
+  amount numeric default 0,
+  refunded_amount numeric default 0,
+  service_name text default '',
+  created_at text not null default ''
+);
+
+create table if not exists push_tokens (
+  token text primary key,
+  audience text not null default 'client',
+  guest_id text default '',
+  platform text default 'android',
+  updated_at timestamptz default timezone('utc'::text, now())
+);
+
+grant all on order_notifications to anon, authenticated, service_role;
+grant all on push_tokens to anon, authenticated, service_role;
+alter table order_notifications disable row level security;
+alter table push_tokens disable row level security;
+
+-- 7. Enable Supabase Realtime Replication
 do $$
 begin
   alter publication supabase_realtime add table app_settings;
@@ -202,5 +250,10 @@ end $$;
 do $$
 begin
   alter publication supabase_realtime add table admin_tickets;
+exception when others then null;
+end $$;
+do $$
+begin
+  alter publication supabase_realtime add table order_notifications;
 exception when others then null;
 end $$;

@@ -11,6 +11,7 @@ import type {
   GuestLoginResponse,
   GuestProfileUpdatePayload,
   OfferItem,
+  OrderNotificationRecord,
   OrderRecord,
   OrderStatus,
   PaymentRequestRecord,
@@ -88,11 +89,19 @@ export class ApiError extends Error {
   }
 }
 
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (!RAW_API_BASE) return path;
+  if (path.startsWith('http://') || path.startsWith('https://')) return path;
+  return `${RAW_API_BASE}${path.startsWith('/') ? '' : '/'}${path}`;
+}
+
 async function requestJson<T>(
   url: string,
   options: RequestInit = {},
 ): Promise<T> {
-  const response = await fetch(url, {
+  const response = await fetch(resolveApiUrl(url), {
     ...options,
     headers: {
       'Content-Type': 'application/json',
@@ -640,6 +649,47 @@ export async function fetchSupabaseStatus(token: string | null): Promise<{
 export async function triggerSupabaseSync(token: string): Promise<{ ok: boolean; message: string }> {
   return requestJson('/api/admin/supabase-sync', {
     method: 'POST',
+    headers: adminHeaders(token),
+  });
+}
+
+export async function registerDevicePushToken(payload: {
+  pushToken: string;
+  audience: 'admin' | 'client';
+  guestCreds?: StoredGuestCredentials | null;
+  adminToken?: string | null;
+  platform?: string;
+}): Promise<{ ok: boolean }> {
+  const headers: Record<string, string> = {};
+  if (payload.audience === 'admin' && payload.adminToken) {
+    headers.Authorization = `Bearer ${payload.adminToken}`;
+  } else if (payload.audience === 'client' && payload.guestCreds) {
+    headers['X-Guest-Id'] = payload.guestCreds.guestId;
+    headers['X-Guest-Key'] = payload.guestCreds.guestKey;
+  }
+  return requestJson('/api/push/register', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      token: payload.pushToken,
+      audience: payload.audience,
+      platform: payload.platform || 'android',
+    }),
+  });
+}
+
+export async function fetchClientNotifications(
+  creds: StoredGuestCredentials,
+): Promise<{ notifications: OrderNotificationRecord[] }> {
+  return requestJson('/api/notifications/client', {
+    headers: guestHeaders(creds),
+  });
+}
+
+export async function fetchAdminNotifications(
+  token: string,
+): Promise<{ notifications: OrderNotificationRecord[] }> {
+  return requestJson('/api/notifications/admin', {
     headers: adminHeaders(token),
   });
 }

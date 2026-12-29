@@ -269,7 +269,12 @@ export async function saveSupabaseDirectAppSettings(payload: {
   };
 
   let { error } = await supabase.from('app_settings').upsert(fullRow);
-  if (error && error.message?.toLowerCase().includes('column')) {
+  const missingCol =
+    error &&
+    (error.message?.toLowerCase().includes('column') ||
+      error.code === '42703' ||
+      error.code === 'PGRST204');
+  if (missingCol) {
     const baseRow = { ...fullRow };
     delete baseRow.active_ad_network;
     delete baseRow.adsterra_url;
@@ -280,8 +285,200 @@ export async function saveSupabaseDirectAppSettings(payload: {
   }
 
   if (error) {
+    const isRls =
+      error.code === '42501' || error.message?.toLowerCase().includes('row-level security');
     throw new Error(
-      `Supabase save failed (${error.message}). Make sure app_settings RLS allows authenticated owner updates.`,
+      isRls
+        ? 'Supabase RLS blocked save. Run the owner write policy in Supabase SQL Editor (supabase_schema.sql) once, then tap Save again.'
+        : `Supabase save failed (${error.message}).`,
     );
   }
 }
+
+export async function pushSupabaseOrderNotification(payload: {
+  id?: string;
+  audience: 'admin' | 'client';
+  guestId: string;
+  orderId: string;
+  eventType: string;
+  status: string;
+  title: string;
+  body: string;
+  amount?: number;
+  refundedAmount?: number;
+  serviceName?: string;
+  createdAt?: string;
+}): Promise<void> {
+  const id =
+    payload.id ||
+    `NTF-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+  const createdAt = payload.createdAt || new Date().toISOString();
+  try {
+    await supabase.from('order_notifications').upsert({
+      id,
+      audience: payload.audience,
+      guest_id: payload.guestId || '',
+      order_id: payload.orderId,
+      event_type: payload.eventType,
+      status: payload.status,
+      title: payload.title,
+      body: payload.body,
+      amount: Number(payload.amount) || 0,
+      refunded_amount: Number(payload.refundedAmount) || 0,
+      service_name: payload.serviceName || '',
+      created_at: createdAt,
+    });
+  } catch {
+    // Non-fatal if order_notifications table isn't created yet; admin_orders still triggers notifications
+  }
+}
+
+export async function mirrorOrderToSupabaseAndNotifyAdmin(order: OrderRecord): Promise<void> {
+  try {
+    await supabase.from('admin_orders').upsert({
+      id: order.id,
+      guest_id: order.guestId,
+      service_id: order.serviceId,
+      service_name: order.serviceName,
+      platform: order.platform || 'instagram',
+      service_quality: order.serviceQuality || 'normal',
+      target_link: order.targetLink || '',
+      quantity: Number(order.quantity) || 1,
+      unit_rate_per_1000: Number(order.unitRatePer1000) || 1,
+      total_amount: Number(order.totalAmount) || 0,
+      status: order.status || 'pending',
+      admin_note: order.adminNote || '',
+      refunded_amount: Number(order.refundedAmount) || 0,
+      created_at: order.createdAt || new Date().toISOString(),
+      updated_at: order.updatedAt || new Date().toISOString(),
+    });
+  } catch {
+    // Ignore transient network errors
+  }
+
+  await pushSupabaseOrderNotification({
+    id: `NTF-NEW-${order.id}`,
+    audience: 'admin',
+    guestId: order.guestId,
+    orderId: order.id,
+    eventType: 'new_order',
+    status: order.status || 'pending',
+    title: `New Order! ₹${Number(order.totalAmount || 0).toFixed(2)}`,
+    body: `${order.serviceName} · Qty ${Number(order.quantity || 0).toLocaleString('en-IN')} (${order.guestId})`,
+    amount: order.totalAmount,
+    refundedAmount: 0,
+    serviceName: order.serviceName,
+    createdAt: order.createdAt,
+  });
+}
+
+export async function updateSupabaseDirectOrderStatus(
+  order: OrderRecord,
+  nextStatus: 'pending' | 'in_progress' | 'completed' | 'cancelled',
+  adminNote: string,
+): Promise<void> {
+  const now = new Date().toISOString();
+  const { error } = await supabase
+    .from('admin_orders')
+    .update({
+      status: nextStatus,
+      admin_note: adminNote,
+      updated_at: now,
+    })
+    .eq('id', order.id);
+
+  if (error) {
+    throw new Error(`Supabase order update failed: ${error.message}`);
+  }
+
+  const label =
+    nextStatus === 'completed'
+      ? 'Order Completed!'
+      : nextStatus === 'pending'
+        ? 'Order Pending'
+        : nextStatus === 'in_progress'
+          ? 'Order In Progress'
+          : 'Order Cancelled';
+
+  const body =
+    nextStatus === 'completed'
+      ? `${order.serviceName} (${order.id}) successfully complete ho gaya hai!`
+      : nextStatus === 'pending'
+        ? `${order.serviceName} (${order.id}) abhi Pending queue me hai.`
+        : nextStatus === 'in_progress'
+          ? `${order.serviceName} (${order.id}) ab process ho raha hai.`
+          : `${order.serviceName} (${order.id}) cancel kar diya gaya hai.`;
+
+  await pushSupabaseOrderNotification({
+    id: `NTF-${order.id}-${nextStatus}-${Date.now()}`,
+    audience: 'client',
+    guestId: order.guestId,
+    orderId: order.id,
+    eventType: `status_${nextStatus}`,
+    status: nextStatus,
+    title: label,
+    body,
+    amount: order.totalAmount,
+    refundedAmount: order.refundedAmount || 0,
+    serviceName: order.serviceName,
+    createdAt: now,
+  });
+}
+
+export async function refundSupabaseDirectOrder(
+  order: OrderRecord,
+  reason: string,
+): Promise<void> {
+  if (order.status === 'refunded') {
+    throw new Error('This order has already been refunded.');
+  }
+  const now = new Date().toISOString();
+  const refundAmt = Math.max(0, Number(order.totalAmount || 0) - Number(order.refundedAmount || 0));
+  const { error } = await supabase
+    .from('admin_orders')
+    .update({
+      status: 'refunded',
+      refunded_amount: Number(order.totalAmount || refundAmt),
+      admin_note: reason,
+      updated_at: now,
+    })
+    .eq('id', order.id);
+
+  if (error) {
+    throw new Error(`Supabase refund update failed: ${error.message}`);
+  }
+
+  // Credit customer wallet balance in admin_users if record exists
+  try {
+    const { data: userRow } = await supabase
+      .from('admin_users')
+      .select('wallet_balance')
+      .eq('guest_id', order.guestId)
+      .maybeSingle();
+    if (userRow) {
+      const currentBal = Number(userRow.wallet_balance) || 0;
+      await supabase
+        .from('admin_users')
+        .update({ wallet_balance: Math.round((currentBal + refundAmt) * 100) / 100 })
+        .eq('guest_id', order.guestId);
+    }
+  } catch {
+    // Non-fatal wallet row update
+  }
+
+  await pushSupabaseOrderNotification({
+    id: `NTF-${order.id}-refunded-${Date.now()}`,
+    audience: 'client',
+    guestId: order.guestId,
+    orderId: order.id,
+    eventType: 'refunded',
+    status: 'refunded',
+    title: `Order Refunded · ₹${refundAmt.toFixed(2)}`,
+    body: `${order.serviceName} (${order.id}) ka refund ₹${refundAmt.toFixed(2)} aapke wallet me credit ho gaya hai.`,
+    amount: order.totalAmount,
+    refundedAmount: refundAmt,
+    serviceName: order.serviceName,
+    createdAt: now,
+  });
+}
+

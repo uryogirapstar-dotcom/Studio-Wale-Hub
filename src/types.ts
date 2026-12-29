@@ -357,3 +357,21 @@ export interface AdminOverviewResponse {
 
 export type AppTab = 'orders' | 'create' | 'menu';
 export type MenuSection = 'overview' | 'wallet' | 'recovery' | 'admin';
+
+export type NotificationAudience = 'admin' | 'client';
+
+export interface OrderNotificationRecord {
+  id: string;
+  audience: NotificationAudience;
+  guestId: string;
+  orderId: string;
+  eventType: string;
+  status: OrderStatus | string;
+  title: string;
+  body: string;
+  amount: number;
+  refundedAmount: number;
+  serviceName: string;
+  createdAt: string;
+  read?: boolean;
+}

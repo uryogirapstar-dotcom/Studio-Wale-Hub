@@ -405,3 +405,100 @@ export async function hydrateDbFromSupabase(
     return false;
   }
 }
+
+export async function syncSingleOrderToSupabase(order: {
+  id: string;
+  guestId: string;
+  serviceId: string;
+  serviceName: string;
+  platform: string;
+  serviceQuality?: string;
+  targetLink: string;
+  quantity: number;
+  unitRatePer1000: number;
+  totalAmount: number;
+  status: string;
+  adminNote?: string;
+  refundedAmount?: number;
+  createdAt: string;
+  updatedAt: string;
+}): Promise<void> {
+  if (!isServiceRoleConfigured || !supabaseServer) return;
+  try {
+    await supabaseServer.from('admin_orders').upsert({
+      id: order.id,
+      guest_id: order.guestId,
+      service_id: order.serviceId,
+      service_name: order.serviceName,
+      platform: order.platform || 'instagram',
+      service_quality: order.serviceQuality || 'normal',
+      target_link: order.targetLink || '',
+      quantity: Number(order.quantity) || 1,
+      unit_rate_per_1000: Number(order.unitRatePer1000) || 1,
+      total_amount: Number(order.totalAmount) || 0,
+      status: order.status || 'pending',
+      admin_note: order.adminNote || '',
+      refunded_amount: Number(order.refundedAmount) || 0,
+      created_at: order.createdAt || '',
+      updated_at: order.updatedAt || '',
+    });
+  } catch (err: any) {
+    console.warn('[Supabase Order Sync Warning]:', err?.message || err);
+  }
+}
+
+export async function pushOrderNotificationToSupabase(notif: {
+  id: string;
+  audience: 'admin' | 'client';
+  guestId: string;
+  orderId: string;
+  eventType: string;
+  status: string;
+  title: string;
+  body: string;
+  amount: number;
+  refundedAmount: number;
+  serviceName: string;
+  createdAt: string;
+}): Promise<void> {
+  if (!isServiceRoleConfigured || !supabaseServer) return;
+  try {
+    await supabaseServer.from('order_notifications').upsert({
+      id: notif.id,
+      audience: notif.audience,
+      guest_id: notif.guestId || '',
+      order_id: notif.orderId,
+      event_type: notif.eventType,
+      status: notif.status,
+      title: notif.title,
+      body: notif.body,
+      amount: Number(notif.amount) || 0,
+      refunded_amount: Number(notif.refundedAmount) || 0,
+      service_name: notif.serviceName || '',
+      created_at: notif.createdAt,
+    });
+  } catch (err: any) {
+    console.warn('[Supabase Notification Sync Warning]:', err?.message || err);
+  }
+}
+
+export async function savePushTokenToSupabase(payload: {
+  token: string;
+  audience: 'admin' | 'client';
+  guestId?: string;
+  platform?: string;
+}): Promise<void> {
+  if (!isServiceRoleConfigured || !supabaseServer) return;
+  try {
+    await supabaseServer.from('push_tokens').upsert({
+      token: payload.token,
+      audience: payload.audience,
+      guest_id: payload.guestId || '',
+      platform: payload.platform || 'android',
+      updated_at: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.warn('[Supabase Push Token Save Warning]:', err?.message || err);
+  }
+}
+
