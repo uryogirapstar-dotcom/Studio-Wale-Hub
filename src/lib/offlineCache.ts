@@ -2,6 +2,7 @@ import type {
   AdSettings,
   AppControlSettings,
   BankDetails,
+  BroadcastNotification,
   GuestAccountSummary,
   OfferItem,
   OrderRecord,
@@ -14,6 +15,7 @@ import type {
   SupportSettings,
   SupportTicketRecord,
   WalletTransaction,
+  WithdrawalRequestRecord,
 } from '../types';
 
 const OFFLINE_CACHE_KEY = 'swh_offline_snapshot_v1';
@@ -29,10 +31,12 @@ export interface OfflineSnapshot {
   adSettings?: AdSettings;
   paymentRules?: PaymentRules;
   appControl?: AppControlSettings;
+  broadcastNotification?: BroadcastNotification | null;
   guestSummary?: GuestAccountSummary | null;
   walletBalance?: number;
   orders?: OrderRecord[];
   payments?: PaymentRequestRecord[];
+  withdrawals?: WithdrawalRequestRecord[];
   transactions?: WalletTransaction[];
   tickets?: SupportTicketRecord[];
   referralSummary?: ReferralSummaryResponse | null;
@@ -79,6 +83,7 @@ export function clearOfflineGuestSnapshot(): void {
       adSettings: current.adSettings,
       paymentRules: current.paymentRules,
       appControl: current.appControl,
+      broadcastNotification: current.broadcastNotification,
     };
     window.localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(next));
   } catch {

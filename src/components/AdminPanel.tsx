@@ -1,14 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  ArrowDownLeft,
   ArrowLeft,
+  ArrowUpRight,
+  Ban,
+  Banknote,
+  Bell,
   Building2,
   CheckCircle2,
   Cloud,
+  Coins,
   CreditCard,
   ExternalLink,
   Gift,
   Headphones,
+  History,
   LogOut,
   Megaphone,
   Plus,
@@ -16,11 +23,13 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Send,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
+  UserCheck,
   Users,
   XCircle,
 } from 'lucide-react';
@@ -31,6 +40,7 @@ import type {
   AdminStatusResponse,
   AppControlSettings,
   BankDetails,
+  BroadcastNotification,
   OfferItem,
   OrderRecord,
   OrderStatus,
@@ -41,10 +51,12 @@ import type {
   TicketStatus,
 } from '../types';
 import {
+  adjustAdminCustomer,
   approveAdminPayment,
+  approveAdminWithdrawal,
+  blockAdminCustomer,
   changeAdminPassword,
   createAdminService,
-  creditCustomerWallet,
   deleteAdminService,
   fetchAdminOverview,
   fetchAdminStatus,
@@ -55,8 +67,11 @@ import {
   logoutAdmin,
   refundAdminOrder,
   rejectAdminPayment,
+  rejectAdminWithdrawal,
   resetAdminPasswordWithGoogle,
   restoreAdminFromCloud,
+  saveAdminBroadcast,
+  saveAdminPaymentRules,
   saveAdminPaymentSettings,
   saveAdminReferralSettings,
   saveAdminSupportSettings,
@@ -70,10 +85,12 @@ import {
   APP_VERSION_CODE,
   DEFAULT_AD_SETTINGS,
   DEFAULT_APP_CONTROL,
+  DEFAULT_BROADCAST_NOTIFICATION,
   DEFAULT_PAYMENT_RULES,
   EMPTY_BANK_DETAILS,
   fetchAppSettingsOnce,
   saveAppSettingsToFirestore,
+  sanitizeBroadcastNotification,
 } from '../lib/appSettings';
 import {
   loadAdminSnapshotFromFirestore,
@@ -81,13 +98,21 @@ import {
 } from '../lib/cloudStore';
 import {
   ADMIN_OWNER_EMAIL,
+  ADMIN_OWNER_UID,
   FIREBASE_AUTH_HANDLER_URL,
+  FIREBASE_DATABASE_ID,
+  FIREBASE_PROJECT_ID,
   auth,
   consumeGoogleRedirectResult,
   formatFirebaseErrorMessage,
+  getResolvedUserEmail,
+  isAuthorizedAdminUser,
   isVerifiedOwner,
   signInAdminWithGoogle,
   signOutFirebase,
+  verifyAdminCloudAccess,
+  waitForAuthReady,
+  type AdminCloudAccessStatus,
 } from '../lib/firebase';
 import {
   PLATFORM_META,
@@ -113,28 +138,36 @@ interface AdminPanelProps {
 
 type AdminSection =
   | 'payments'
+  | 'withdrawals'
   | 'orders'
   | 'services'
   | 'qr'
   | 'offers'
   | 'ads'
   | 'control'
+  | 'notifications'
   | 'support'
   | 'referrals'
-  | 'wallets';
+  | 'wallets'
+  | 'transactions'
+  | 'profile';
 
 const ADMIN_SECTION_KEY = 'swh_admin_section_v1';
 const VALID_ADMIN_SECTIONS: AdminSection[] = [
   'payments',
+  'withdrawals',
   'orders',
   'services',
   'qr',
   'offers',
   'ads',
   'control',
+  'notifications',
   'support',
   'referrals',
   'wallets',
+  'transactions',
+  'profile',
 ];
 
 function loadSavedAdminSection(): AdminSection {
@@ -238,12 +271,26 @@ export function AdminPanel({
 
   // Order note edits
   const [orderNotes, setOrderNotes] = useState<Record<string, string>>({});
-  // Payment note edits
+  // Payment & withdrawal note edits
   const [paymentNotes, setPaymentNotes] = useState<Record<string, string>>({});
-  // Manual wallet credit
-  const [creditTarget, setCreditTarget] = useState<string | null>(null);
-  const [creditAmount, setCreditAmount] = useState('');
-  const [creditReason, setCreditReason] = useState('');
+  const [withdrawalNotes, setWithdrawalNotes] = useState<Record<string, string>>({});
+  // Manual wallet / coin adjustment & block management
+  const [adjustTarget, setAdjustTarget] = useState<string | null>(null);
+  const [adjustType, setAdjustType] = useState<'wallet' | 'coins'>('wallet');
+  const [adjustAction, setAdjustAction] = useState<'add' | 'deduct'>('add');
+  const [adjustAmount, setAdjustAmount] = useState('');
+  const [adjustReason, setAdjustReason] = useState('');
+  const [blockingGuestId, setBlockingGuestId] = useState<string | null>(null);
+  const [blockReasonInput, setBlockReasonInput] = useState<Record<string, string>>({});
+  const [customerSearch, setCustomerSearch] = useState('');
+
+  // Broadcast push notifications & transactions filter
+  const [broadcast, setBroadcast] = useState<BroadcastNotification>(DEFAULT_BROADCAST_NOTIFICATION);
+  const [savingBroadcast, setSavingBroadcast] = useState(false);
+  const [txnFilter, setTxnFilter] = useState<'all' | 'credit' | 'debit' | 'refund'>('all');
+  const [txnSearch, setTxnSearch] = useState('');
+  const [cloudAccess, setCloudAccess] = useState<AdminCloudAccessStatus | null>(null);
+  const [testingFirestoreWrite, setTestingFirestoreWrite] = useState(false);
 
   // Change password
   const [curPass, setCurPass] = useState('');
@@ -265,10 +312,37 @@ export function AdminPanel({
   const [savingRef, setSavingRef] = useState(false);
 
   useEffect(() => {
+    let mounted = true;
+    waitForAuthReady()
+      .then((readyUser) => {
+        if (!mounted) return;
+        setCloudUser(readyUser);
+        if (readyUser) {
+          verifyAdminCloudAccess(false)
+            .then((access) => {
+              if (mounted) setCloudAccess(access);
+            })
+            .catch(() => undefined);
+        } else {
+          setCloudAccess(null);
+        }
+      })
+      .catch(() => undefined);
+
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setCloudUser(user);
+      if (user) {
+        verifyAdminCloudAccess(false)
+          .then(setCloudAccess)
+          .catch(() => undefined);
+      } else {
+        setCloudAccess(null);
+      }
     });
-    return unsubscribe;
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
   }, []);
 
   // Complete Google Sign-In redirect flow if standalone mobile/APK used redirect fallback
@@ -277,14 +351,20 @@ export function AdminPanel({
     consumeGoogleRedirectResult()
       .then(async (redirectUser) => {
         if (!active || !redirectUser) return;
-        if (!isVerifiedOwner(redirectUser)) {
+        const authorized = await isAuthorizedAdminUser(redirectUser, true);
+        if (!authorized) {
           await signOutFirebase();
           if (active) {
             setAuthError(`Access denied. Only ${ADMIN_OWNER_EMAIL} can sign in to SW Admin.`);
           }
           return;
         }
-        const idToken = await redirectUser.getIdToken(true);
+        setCloudUser(redirectUser);
+        const [idToken, access] = await Promise.all([
+          redirectUser.getIdToken(true),
+          verifyAdminCloudAccess(false).catch(() => null),
+        ]);
+        if (active && access) setCloudAccess(access);
         const res = await loginAdminWithGoogle(idToken);
         if (!active) return;
         onTokenChange(res.token);
@@ -304,7 +384,18 @@ export function AdminPanel({
     };
   }, [onTokenChange]);
 
-  const cloudIsOwner = isVerifiedOwner(cloudUser);
+  const cloudIsOwner = isVerifiedOwner(cloudUser) || Boolean(cloudAccess?.isAuthorized);
+  const activeCloudEmail = getResolvedUserEmail(cloudUser) || cloudAccess?.email || '';
+
+  const ensureLiveCloudAdmin = useCallback(async (): Promise<boolean> => {
+    if (cloudIsOwner) return true;
+    const readyUser = await waitForAuthReady();
+    if (!readyUser) return false;
+    setCloudUser(readyUser);
+    const access = await verifyAdminCloudAccess(false).catch(() => null);
+    if (access) setCloudAccess(access);
+    return Boolean(access?.isAuthorized) || (await isAuthorizedAdminUser(readyUser, false));
+  }, [cloudIsOwner]);
 
   const loadStatus = useCallback(async () => {
     setChecking(true);
@@ -325,12 +416,18 @@ export function AdminPanel({
     if (!token) return;
     setLoadingOverview(true);
     try {
-      const [initialData, cloud] = await Promise.all([
+      const [initialData, cloud, accessStatus] = await Promise.all([
         fetchAdminOverview(token),
         fetchAppSettingsOnce().catch(() => null),
+        verifyAdminCloudAccess(false).catch(() => null),
       ]);
       let data = initialData;
-      const activeOwner = isVerifiedOwner(auth.currentUser);
+      if (auth.currentUser) {
+        setCloudUser(auth.currentUser);
+      }
+      if (accessStatus) setCloudAccess(accessStatus);
+      const activeOwner =
+        isVerifiedOwner(auth.currentUser) || Boolean(accessStatus?.isAuthorized);
 
       // Load and merge persisted Firestore admin collections when Owner Google session is active
       if (activeOwner && !hasRestoredFromCloudRef.current) {
@@ -342,6 +439,9 @@ export function AdminPanel({
           );
           const hasMissingPayments = cloudRecords.payments.some(
             (cp) => !data.payments.some((sp) => sp.id === cp.id),
+          );
+          const hasMissingWithdrawals = (cloudRecords.withdrawals || []).some(
+            (cw) => !(data.withdrawals || []).some((sw) => sw.id === cw.id),
           );
           const hasMissingTickets = cloudRecords.tickets.some(
             (ct) => !data.tickets.some((st) => st.id === ct.id),
@@ -358,6 +458,7 @@ export function AdminPanel({
           if (
             hasMissingOrders ||
             hasMissingPayments ||
+            hasMissingWithdrawals ||
             hasMissingTickets ||
             hasMissingReferrals ||
             shouldRestoreSettings
@@ -377,6 +478,7 @@ export function AdminPanel({
                 : {}),
               orders: cloudRecords.orders,
               payments: cloudRecords.payments,
+              withdrawals: cloudRecords.withdrawals,
               tickets: cloudRecords.tickets,
               referrals: cloudRecords.referrals,
             }).catch(() => undefined);
@@ -406,10 +508,18 @@ export function AdminPanel({
         setAdSettings(cloud.adSettings ?? DEFAULT_AD_SETTINGS);
         setPaymentRules(cloud.paymentRules ?? DEFAULT_PAYMENT_RULES);
         setAppControl(cloud.appControl ?? DEFAULT_APP_CONTROL);
+        setBroadcast(
+          cloud.broadcastNotification
+            ? cloud.broadcastNotification
+            : data.broadcastNotification ?? DEFAULT_BROADCAST_NOTIFICATION,
+        );
         setCloudServices(cloud.serviceRates.length > 0 ? cloud.serviceRates : data.services);
-        // Quietly keep server.ts order pricing synced with Firestore rates after restarts
+        // Quietly keep server.ts order pricing & paymentRules synced with Firestore after restarts
         if (cloud.serviceRates.length > 0) {
           syncAdminServicesFromCloud(token, cloud.serviceRates).catch(() => undefined);
+        }
+        if (cloud.paymentRules) {
+          saveAdminPaymentRules(token, cloud.paymentRules).catch(() => undefined);
         }
         setSupWhatsapp(cloud.supportSettings?.whatsappNumber ?? data.supportSettings.whatsappNumber);
         setSupTelegram(cloud.supportSettings?.telegramHandle ?? data.supportSettings.telegramHandle);
@@ -435,6 +545,8 @@ export function AdminPanel({
             ? data.paymentSettings.qrImageUrl
             : '',
         );
+        if (data.paymentRules) setPaymentRules(data.paymentRules);
+        if (data.broadcastNotification) setBroadcast(data.broadcastNotification);
         setCloudServices(data.services);
         setSupWhatsapp(data.supportSettings.whatsappNumber);
         setSupTelegram(data.supportSettings.telegramHandle);
@@ -489,14 +601,20 @@ export function AdminPanel({
         // Redirect flow started on standalone browser/APK
         return;
       }
-      if (!isVerifiedOwner(user)) {
+      const authorized = await isAuthorizedAdminUser(user, true);
+      if (!authorized) {
         await signOutFirebase();
         setAuthError(
           `Access denied. Only the verified owner account (${ADMIN_OWNER_EMAIL}) can sign in to SW Admin.`,
         );
         return;
       }
-      const idToken = await user.getIdToken(true);
+      setCloudUser(user);
+      const [idToken, access] = await Promise.all([
+        user.getIdToken(true),
+        verifyAdminCloudAccess(false).catch(() => null),
+      ]);
+      if (access) setCloudAccess(access);
       const res = await loginAdminWithGoogle(idToken);
       hasRestoredFromCloudRef.current = false;
       onTokenChange(res.token);
@@ -521,7 +639,8 @@ export function AdminPanel({
         // Redirect flow started
         return;
       }
-      if (!isVerifiedOwner(user)) {
+      const authorized = await isAuthorizedAdminUser(user, true);
+      if (!authorized) {
         await signOutFirebase();
         setBanner({
           type: 'err',
@@ -530,8 +649,11 @@ export function AdminPanel({
         return;
       }
 
-      // Force-refresh ID token immediately so Firestore rules see the verified owner email claim
+      setCloudUser(user);
+      // Force-refresh ID token immediately so Firestore rules see the verified owner email/UID claim
       await user.getIdToken(true);
+      const access = await verifyAdminCloudAccess(false).catch(() => null);
+      if (access) setCloudAccess(access);
 
       hasRestoredFromCloudRef.current = false;
       const existing = await fetchAppSettingsOnce().catch(() => null);
@@ -575,7 +697,7 @@ export function AdminPanel({
         }
         setBanner({
           type: 'ok',
-          text: `Connected as ${user.email}. Loaded existing data & synced permanently with Firestore.`,
+          text: `Connected as ${getResolvedUserEmail(user) || ADMIN_OWNER_EMAIL}. Loaded existing data & synced permanently with Firestore.`,
         });
         return;
       }
@@ -614,12 +736,12 @@ export function AdminPanel({
         onPublicDataChanged();
         setBanner({
           type: 'ok',
-          text: `Connected as ${user.email} and saved ${targetServices.length} services, settings, users & orders permanently into Firestore.`,
+          text: `Connected as ${getResolvedUserEmail(user) || ADMIN_OWNER_EMAIL} and saved ${targetServices.length} services, settings, users & orders permanently into Firestore.`,
         });
       } else {
         setBanner({
           type: 'ok',
-          text: `Connected to Firestore permanently as ${user.email}.`,
+          text: `Connected to Firestore permanently as ${getResolvedUserEmail(user) || ADMIN_OWNER_EMAIL}.`,
         });
       }
     } catch (err) {
@@ -717,6 +839,7 @@ export function AdminPanel({
       adSettings?: AdSettings;
       paymentRules?: PaymentRules;
       appControl?: AppControlSettings;
+      broadcastNotification?: BroadcastNotification;
       supportSettings?: {
         whatsappNumber: string;
         telegramHandle: string;
@@ -742,6 +865,7 @@ export function AdminPanel({
         adSettings: overrides?.adSettings ?? adSettings,
         paymentRules: overrides?.paymentRules ?? paymentRules,
         appControl: overrides?.appControl ?? appControl,
+        broadcastNotification: overrides?.broadcastNotification ?? broadcast,
         supportSettings: overrides?.supportSettings ?? {
           whatsappNumber: supWhatsapp.trim(),
           telegramHandle: supTelegram.trim(),
@@ -768,6 +892,7 @@ export function AdminPanel({
       adSettings,
       paymentRules,
       appControl,
+      broadcast,
       supWhatsapp,
       supTelegram,
       supEmail,
@@ -785,14 +910,17 @@ export function AdminPanel({
     setSavingQr(true);
     setBanner(null);
     try {
-      const serverRes = await saveAdminPaymentSettings(token, {
-        upiId,
-        accountLabel,
-        instructions,
-        qrImageUrl: removeQr ? '' : qrImageUrl.trim(),
-        qrDataUrl: pendingQrDataUrl || undefined,
-        removeQr,
-      });
+      const [serverRes] = await Promise.all([
+        saveAdminPaymentSettings(token, {
+          upiId,
+          accountLabel,
+          instructions,
+          qrImageUrl: removeQr ? '' : qrImageUrl.trim(),
+          qrDataUrl: pendingQrDataUrl || undefined,
+          removeQr,
+        }),
+        saveAdminPaymentRules(token, paymentRules),
+      ]);
       setPendingQrDataUrl(null);
       const nextQrUrl = removeQr
         ? ''
@@ -802,7 +930,8 @@ export function AdminPanel({
             : '');
       if (removeQr) setQrImageUrl('');
 
-      if (cloudIsOwner) {
+      const hasCloudOwner = await ensureLiveCloudAdmin();
+      if (hasCloudOwner) {
         await persistCloudSnapshot({
           upiId: upiId.trim(),
           accountLabel: accountLabel.trim() || 'STUDIO WALE HUB',
@@ -851,7 +980,7 @@ export function AdminPanel({
 
   async function handleSaveOffer(e: React.FormEvent) {
     e.preventDefault();
-    if (!cloudIsOwner) {
+    if (!(await ensureLiveCloudAdmin())) {
       setBanner({
         type: 'err',
         text: 'Connect your Owner Google Account first to save Offers permanently in Firestore.',
@@ -887,7 +1016,7 @@ export function AdminPanel({
   }
 
   async function handleDeleteOffer(id: string) {
-    if (!cloudIsOwner) {
+    if (!(await ensureLiveCloudAdmin())) {
       setBanner({
         type: 'err',
         text: 'Connect your Owner Google Account first to update Offers in Firestore.',
@@ -907,7 +1036,7 @@ export function AdminPanel({
 
   async function handleSaveAdSettings(e: React.FormEvent) {
     e.preventDefault();
-    if (!cloudIsOwner) {
+    if (!(await ensureLiveCloudAdmin())) {
       setBanner({
         type: 'err',
         text: 'Connect your Owner Google Account first to save Ad Settings permanently in Firestore.',
@@ -917,6 +1046,9 @@ export function AdminPanel({
     setSavingAds(true);
     setBanner(null);
     try {
+      if (token) {
+        await saveAdminPaymentRules(token, paymentRules).catch(() => undefined);
+      }
       await persistCloudSnapshot({ adSettings, paymentRules });
       setCloudLoaded(true);
       setBanner({
@@ -932,7 +1064,7 @@ export function AdminPanel({
 
   async function handleSaveAppControl(e: React.FormEvent) {
     e.preventDefault();
-    if (!cloudIsOwner) {
+    if (!(await ensureLiveCloudAdmin())) {
       setBanner({
         type: 'err',
         text: 'Connect your Owner Google Account first to save App Control settings permanently in Firestore.',
@@ -960,7 +1092,7 @@ export function AdminPanel({
 
   async function handlePushAllToFirestore() {
     if (!overview) return;
-    if (!cloudIsOwner) {
+    if (!(await ensureLiveCloudAdmin())) {
       setBanner({
         type: 'err',
         text: 'Connect your Owner Google Account first to sync all settings to Firestore.',
@@ -1060,7 +1192,8 @@ export function AdminPanel({
       }
 
       setCloudServices(nextServices);
-      if (cloudIsOwner) {
+      const hasCloudOwner = await ensureLiveCloudAdmin();
+      if (hasCloudOwner) {
         await persistCloudSnapshot({ serviceRates: nextServices });
         setCloudLoaded(true);
         setBanner({
@@ -1093,7 +1226,8 @@ export function AdminPanel({
       const baseList = cloudServices.length > 0 ? cloudServices : overview.services;
       const nextServices = baseList.filter((s) => s.id !== id);
       setCloudServices(nextServices);
-      if (cloudIsOwner) {
+      const hasCloudOwner = await ensureLiveCloudAdmin();
+      if (hasCloudOwner) {
         await persistCloudSnapshot({ serviceRates: nextServices });
         setBanner({ type: 'ok', text: 'Service deleted from server & Firestore.' });
       } else {
@@ -1165,25 +1299,171 @@ export function AdminPanel({
     }
   }
 
-  async function handleManualCredit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!token || !creditTarget) return;
+  async function handleApproveWithdrawal(id: string) {
+    if (!token) return;
     setBanner(null);
     try {
-      await creditCustomerWallet(
-        token,
-        creditTarget,
-        Number(creditAmount),
-        creditReason.trim() || 'Manual admin credit',
-      );
-      setCreditTarget(null);
-      setCreditAmount('');
-      setCreditReason('');
+      await approveAdminWithdrawal(token, id, withdrawalNotes[id] || 'UPI payout completed.');
       await loadOverview();
       onPublicDataChanged();
-      setBanner({ type: 'ok', text: `Wallet credited for ${creditTarget}.` });
+      setBanner({ type: 'ok', text: `Withdrawal ${id} marked Paid & Approved.` });
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Credit failed.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Withdrawal approval failed.' });
+    }
+  }
+
+  async function handleRejectWithdrawal(id: string) {
+    if (!token) return;
+    setBanner(null);
+    try {
+      await rejectAdminWithdrawal(
+        token,
+        id,
+        withdrawalNotes[id] || 'Withdrawal rejected and refunded to wallet.',
+      );
+      await loadOverview();
+      onPublicDataChanged();
+      setBanner({ type: 'ok', text: `Withdrawal ${id} rejected and refunded to customer wallet.` });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Withdrawal rejection failed.' });
+    }
+  }
+
+  async function handleToggleCustomerBlock(guestId: string, currentlyBlocked: boolean) {
+    if (!token) return;
+    setBlockingGuestId(guestId);
+    setBanner(null);
+    try {
+      const reason = !currentlyBlocked ? blockReasonInput[guestId]?.trim() || 'Suspended by Admin' : '';
+      await blockAdminCustomer(token, guestId, !currentlyBlocked, reason);
+      await loadOverview();
+      onPublicDataChanged();
+      setBanner({
+        type: 'ok',
+        text: !currentlyBlocked
+          ? `User ${guestId} has been blocked.`
+          : `User ${guestId} has been unblocked.`,
+      });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Could not update user status.' });
+    } finally {
+      setBlockingGuestId(null);
+    }
+  }
+
+  async function handleManualAdjust(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !adjustTarget) return;
+    setBanner(null);
+    try {
+      const numAmount = Number(adjustAmount);
+      if (!Number.isFinite(numAmount) || numAmount <= 0) {
+        setBanner({ type: 'err', text: 'Enter a valid positive amount.' });
+        return;
+      }
+      await adjustAdminCustomer(token, adjustTarget, {
+        target: adjustType,
+        action: adjustAction,
+        amount: numAmount,
+        reason:
+          adjustReason.trim() ||
+          `Admin ${adjustAction === 'add' ? 'credit' : 'deduct'} (${adjustType})`,
+      });
+      const updatedTarget = adjustTarget;
+      const label = adjustType === 'coins' ? 'Coins' : 'Wallet (₹)';
+      setAdjustTarget(null);
+      setAdjustAmount('');
+      setAdjustReason('');
+      await loadOverview();
+      onPublicDataChanged();
+      setBanner({
+        type: 'ok',
+        text: `${label} ${adjustAction === 'add' ? 'added' : 'deducted'} for ${updatedTarget}.`,
+      });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Adjustment failed.' });
+    }
+  }
+
+  async function handleSaveBroadcast(e: React.FormEvent, pauseOnly = false) {
+    e.preventDefault();
+    if (!token) return;
+    setSavingBroadcast(true);
+    setBanner(null);
+    try {
+      const nextPayload = sanitizeBroadcastNotification({
+        ...broadcast,
+        id: broadcast.id || `BCAST-${Date.now().toString(36).toUpperCase()}`,
+        active: pauseOnly ? false : broadcast.active,
+        createdAt: new Date().toISOString(),
+      });
+      if (!pauseOnly && (!nextPayload.title || !nextPayload.message)) {
+        setBanner({ type: 'err', text: 'Enter both a notification title and message.' });
+        setSavingBroadcast(false);
+        return;
+      }
+      if (!pauseOnly) {
+        nextPayload.id = `BCAST-${Date.now().toString(36).toUpperCase()}`;
+      }
+      await saveAdminBroadcast(token, nextPayload);
+      setBroadcast(nextPayload);
+      const hasCloudOwner = await ensureLiveCloudAdmin();
+      if (hasCloudOwner) {
+        await persistCloudSnapshot({ broadcastNotification: nextPayload });
+        setCloudLoaded(true);
+      }
+      onPublicDataChanged();
+      setBanner({
+        type: 'ok',
+        text: pauseOnly
+          ? 'Broadcast notification paused across Client App.'
+          : hasCloudOwner
+            ? 'Live notification published to Client App & Firestore!'
+            : 'Notification published to server (connect Owner Google Account for permanent Firestore push).',
+      });
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Could not publish notification.',
+      });
+    } finally {
+      setSavingBroadcast(false);
+    }
+  }
+
+  async function handleVerifyAndTestFirestoreWrite() {
+    setTestingFirestoreWrite(true);
+    setBanner(null);
+    try {
+      const statusRes = await verifyAdminCloudAccess(true);
+      setCloudAccess(statusRes);
+      if (!statusRes.signedIn) {
+        setBanner({
+          type: 'err',
+          text: `Not signed in to Firebase Google Auth. Tap "Sign In with Google" first (${ADMIN_OWNER_EMAIL}).`,
+        });
+        return;
+      }
+      if (!statusRes.isAuthorized) {
+        setBanner({
+          type: 'err',
+          text: `Signed in as ${statusRes.email} [uid:${statusRes.uid}], which does NOT have Admin role or Owner Gmail permission.`,
+        });
+        return;
+      }
+      await persistCloudSnapshot();
+      setCloudLoaded(true);
+      setBanner({
+        type: 'ok',
+        text: `Firestore write verified! Saved app_settings/main as ${statusRes.email} [uid:${statusRes.uid}] with zero permission errors.`,
+      });
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? formatFirebaseErrorMessage(err) : 'Firestore write verification failed.',
+      });
+    } finally {
+      setTestingFirestoreWrite(false);
     }
   }
 
@@ -1215,7 +1495,8 @@ export function AdminPanel({
         welcomeMessage: supWelcome.trim(),
       };
       await saveAdminSupportSettings(token, nextSupport);
-      if (cloudIsOwner) {
+      const hasCloudOwner = await ensureLiveCloudAdmin();
+      if (hasCloudOwner) {
         await persistCloudSnapshot({ supportSettings: nextSupport });
         setCloudLoaded(true);
       }
@@ -1223,7 +1504,7 @@ export function AdminPanel({
       onPublicDataChanged();
       setBanner({
         type: 'ok',
-        text: cloudIsOwner
+        text: hasCloudOwner
           ? 'Support settings saved permanently to Firestore.'
           : 'Support settings saved.',
       });
@@ -1259,7 +1540,8 @@ export function AdminPanel({
         minDepositForBonus: Number(refMinDeposit),
       };
       await saveAdminReferralSettings(token, nextReferral);
-      if (cloudIsOwner) {
+      const hasCloudOwner = await ensureLiveCloudAdmin();
+      if (hasCloudOwner) {
         await persistCloudSnapshot({ referralSettings: nextReferral });
         setCloudLoaded(true);
       }
@@ -1267,7 +1549,7 @@ export function AdminPanel({
       onPublicDataChanged();
       setBanner({
         type: 'ok',
-        text: cloudIsOwner
+        text: hasCloudOwner
           ? 'Referral settings saved permanently to Firestore.'
           : 'Referral settings saved.',
       });
@@ -1282,7 +1564,7 @@ export function AdminPanel({
     const nextEnabled = !adSettings.enabled;
     const nextAds = { ...adSettings, enabled: nextEnabled };
     setAdSettings(nextAds);
-    if (!cloudIsOwner) {
+    if (!(await ensureLiveCloudAdmin())) {
       setBanner({
         type: 'err',
         text: `Ads switched ${nextEnabled ? 'ON' : 'OFF'} locally. Tap "Sign In with Google" above to save permanently to Firestore!`,
@@ -1327,11 +1609,13 @@ export function AdminPanel({
       if (!user) {
         return;
       }
-      if (!isVerifiedOwner(user)) {
+      const authorized = await isAuthorizedAdminUser(user, true);
+      if (!authorized) {
         await signOutFirebase();
         setAuthError(`Only the verified owner account (${ADMIN_OWNER_EMAIL}) can reset this password.`);
         return;
       }
+      setCloudUser(user);
       const idToken = await user.getIdToken(true);
       const res = await resetAdminPasswordWithGoogle(idToken, resetNewPass);
       setResetNewPass('');
@@ -1721,15 +2005,15 @@ export function AdminPanel({
             <p className="text-sm font-semibold text-white">
               {cloudIsOwner
                 ? 'Permanent Firestore Sync Active'
-                : cloudUser?.email
-                  ? `Wrong Google Account (${cloudUser.email})`
+                : activeCloudEmail
+                  ? `Wrong Google Account (${activeCloudEmail})`
                   : 'Connect Owner Google Account for Permanent Save'}
             </p>
             <p className="text-xs text-slate-300 leading-relaxed">
               {cloudIsOwner
-                ? `Signed in as ${cloudUser?.email}. ${cloudLoaded ? cloudSyncInfo || 'UPI, QR URL, Bank, Offers, Rates, Ads, Users & Orders synced with Firestore.' : 'Tap Sync Now to initialize Firestore storage.'}`
-                : cloudUser?.email
-                  ? `Currently signed in as ${cloudUser.email}. Only ${ADMIN_OWNER_EMAIL} has Admin Firestore access — tap below to switch.`
+                ? `Signed in as ${activeCloudEmail || ADMIN_OWNER_EMAIL}. ${cloudLoaded ? cloudSyncInfo || 'UPI, QR URL, Bank, Offers, Rates, Ads, Users & Orders synced with Firestore.' : 'Tap Sync Now to initialize Firestore storage.'}`
+                : activeCloudEmail
+                  ? `Currently signed in as ${activeCloudEmail}. Only ${ADMIN_OWNER_EMAIL} has Admin Firestore access — tap below to switch.`
                   : `Sign in with ${ADMIN_OWNER_EMAIL} so all settings, services, ads, users, orders & payments persist permanently in Firestore.`}
             </p>
           </div>
@@ -1760,10 +2044,14 @@ export function AdminPanel({
       {/* Live Analytics Dashboard KPI Strip */}
       {overview && (() => {
         const completedOrders = overview.orders.filter((o) => o.status === 'completed').length;
-        const pendingRequests = overview.stats.pendingPayments + overview.stats.pendingOrders;
+        const pendingWithdrawalsCount = overview.stats.pendingWithdrawals ?? (overview.withdrawals || []).filter((w) => w.status === 'pending').length;
+        const pendingRequests =
+          overview.stats.pendingPayments + overview.stats.pendingOrders + pendingWithdrawalsCount;
         const activeServicesCount = (cloudServices.length > 0 ? cloudServices : overview.services).filter(
           (s) => s.active,
         ).length;
+        const activeCustomersCount = overview.stats.activeCustomers ?? overview.customers.filter((c) => !c.blocked).length;
+        const blockedCustomersCount = overview.stats.blockedCustomers ?? overview.customers.filter((c) => c.blocked).length;
         return (
           <div className="space-y-3">
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -1771,6 +2059,9 @@ export function AdminPanel({
                 <p className="text-xs text-slate-400">Total Users</p>
                 <p className="font-display text-2xl sm:text-3xl font-bold text-white tabular-nums mt-1">
                   {overview.stats.totalCustomers}
+                </p>
+                <p className="text-[11px] text-emerald-300 mt-0.5 tabular-nums">
+                  {activeCustomersCount} active (7d)
                 </p>
               </div>
               <div className="glossy-card rounded-2xl p-4 border-emerald-400/25">
@@ -1792,11 +2083,17 @@ export function AdminPanel({
                 </p>
               </div>
             </div>
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
               <div className="glossy-card-soft rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
                 <span className="text-xs text-slate-400">Pending Payments</span>
                 <span className="font-mono text-sm font-bold text-amber-300 tabular-nums">
                   {overview.stats.pendingPayments}
+                </span>
+              </div>
+              <div className="glossy-card-soft rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
+                <span className="text-xs text-slate-400">Withdrawals</span>
+                <span className="font-mono text-sm font-bold text-emerald-300 tabular-nums">
+                  {pendingWithdrawalsCount} pending
                 </span>
               </div>
               <div className="glossy-card-soft rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
@@ -1812,9 +2109,9 @@ export function AdminPanel({
                 </span>
               </div>
               <div className="glossy-card-soft rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
-                <span className="text-xs text-slate-400">Active Services</span>
+                <span className="text-xs text-slate-400">Services / Blocked</span>
                 <span className="font-mono text-sm font-bold text-emerald-300 tabular-nums">
-                  {activeServicesCount}
+                  {activeServicesCount} / <span className="text-rose-300">{blockedCustomersCount}</span>
                 </span>
               </div>
             </div>
@@ -1847,15 +2144,19 @@ export function AdminPanel({
         {(
           [
             { id: 'payments', label: 'Payments', icon: CreditCard },
+            { id: 'withdrawals', label: 'Withdrawals', icon: Banknote },
             { id: 'orders', label: 'Orders & Refunds', icon: RotateCcw },
             { id: 'services', label: 'Services & Prices', icon: Plus },
             { id: 'qr', label: 'UPI / QR / Bank', icon: QrCode },
             { id: 'offers', label: 'Offers', icon: Sparkles },
-            { id: 'ads', label: 'Ad Settings', icon: Megaphone },
+            { id: 'ads', label: 'Rewards & Ads', icon: Megaphone },
+            { id: 'notifications', label: 'Notifications', icon: Bell },
             { id: 'control', label: 'App Control', icon: SlidersHorizontal },
+            { id: 'wallets', label: 'Customers', icon: Users },
+            { id: 'transactions', label: 'Transactions', icon: History },
             { id: 'support', label: 'Support', icon: Headphones },
             { id: 'referrals', label: 'Refer & Earn', icon: Gift },
-            { id: 'wallets', label: 'Customers', icon: Users },
+            { id: 'profile', label: 'Profile & Security', icon: UserCheck },
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
@@ -1945,6 +2246,84 @@ export function AdminPanel({
                   pay.adminNote && (
                     <p className="text-xs text-slate-400 pt-2 border-t border-violet-300/10">
                       Admin note: {pay.adminNote}
+                    </p>
+                  )
+                )}
+              </div>
+            ))
+          )}
+        </section>
+      )}
+
+      {/* Section: Withdrawals Management */}
+      {section === 'withdrawals' && overview && (
+        <section className="space-y-3">
+          {(overview.withdrawals || []).length === 0 ? (
+            <div className="glossy-card rounded-3xl p-8 text-center text-slate-400">
+              No withdrawal requests submitted yet.
+            </div>
+          ) : (
+            (overview.withdrawals || []).map((wd) => (
+              <div key={wd.id} className="glossy-card rounded-2xl p-4 sm:p-5 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                  <div>
+                    <p className="font-display text-xl font-bold text-emerald-300 tabular-nums">
+                      {formatINR(wd.amount)}
+                    </p>
+                    <p className="text-xs text-slate-300 font-mono tabular-nums mt-0.5">
+                      {wd.id} · Guest: {wd.guestId} · UPI: {wd.upiId}
+                      {wd.accountHolder ? ` (${wd.accountHolder})` : ''} · {formatDateTime(wd.createdAt)}
+                    </p>
+                  </div>
+                  <span
+                    className={`text-sm font-semibold capitalize ${
+                      wd.status === 'approved'
+                        ? 'text-emerald-300'
+                        : wd.status === 'rejected'
+                          ? 'text-rose-300'
+                          : 'text-amber-300'
+                    }`}
+                  >
+                    {wd.status === 'pending'
+                      ? 'Pending Payout'
+                      : wd.status === 'approved'
+                        ? 'Approved & Paid'
+                        : 'Rejected & Refunded'}
+                  </span>
+                </div>
+
+                {wd.status === 'pending' ? (
+                  <div className="pt-3 border-t border-violet-300/12 flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="text"
+                      placeholder="UTR / payout note for customer"
+                      value={withdrawalNotes[wd.id] || ''}
+                      onChange={(e) =>
+                        setWithdrawalNotes((prev) => ({ ...prev, [wd.id]: e.target.value }))
+                      }
+                      className="input-dark flex-1 min-h-[44px] px-3.5 rounded-xl text-sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleApproveWithdrawal(wd.id)}
+                      className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-semibold text-white inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      Approve (Mark Paid)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRejectWithdrawal(wd.id)}
+                      className="min-h-[44px] px-4 rounded-xl border border-rose-400/35 bg-rose-500/12 hover:bg-rose-500/22 text-sm font-semibold text-rose-200 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <XCircle className="w-4 h-4" />
+                      Reject &amp; Refund
+                    </button>
+                  </div>
+                ) : (
+                  wd.adminNote && (
+                    <p className="text-xs text-slate-400 pt-2 border-t border-violet-300/10">
+                      Admin note: {wd.adminNote}
                     </p>
                   )
                 )}
@@ -3355,48 +3734,176 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* Section: Customers & Manual Wallet Credit */}
+      {/* Section: Push Broadcast Notifications */}
+      {section === 'notifications' && (
+        <div className="max-w-2xl space-y-4">
+          <form onSubmit={(e) => handleSaveBroadcast(e, false)} className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Push Notification Broadcast</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Send a real-time announcement banner to all Client App users immediately via Firestore &amp; server sync.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-sm font-semibold text-white cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={broadcast.active}
+                  onChange={(e) => setBroadcast((prev) => ({ ...prev, active: e.target.checked }))}
+                  className="h-5 w-5 accent-amber-400"
+                />
+                <span>{broadcast.active ? 'Live' : 'Paused'}</span>
+              </label>
+            </div>
+
+            <div>
+              <label htmlFor="bcast-level" className="block text-xs font-medium text-slate-300 mb-1">
+                Alert Type
+              </label>
+              <select
+                id="bcast-level"
+                value={broadcast.level}
+                onChange={(e) =>
+                  setBroadcast((prev) => ({
+                    ...prev,
+                    level: e.target.value as BroadcastNotification['level'],
+                  }))
+                }
+                className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm"
+              >
+                <option value="info">Info Update (Blue)</option>
+                <option value="promo">Special Offer / Promo (Gold)</option>
+                <option value="alert">Important Alert (Red)</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="bcast-title" className="block text-xs font-medium text-slate-300 mb-1">
+                Notification Title
+              </label>
+              <input
+                id="bcast-title"
+                type="text"
+                maxLength={120}
+                required
+                value={broadcast.title}
+                onChange={(e) => setBroadcast((prev) => ({ ...prev, title: e.target.value }))}
+                placeholder="e.g., Bonus 10% Wallet Offer Live!"
+                className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="bcast-msg" className="block text-xs font-medium text-slate-300 mb-1">
+                Notification Message
+              </label>
+              <textarea
+                id="bcast-msg"
+                rows={3}
+                maxLength={500}
+                required
+                value={broadcast.message}
+                onChange={(e) => setBroadcast((prev) => ({ ...prev, message: e.target.value }))}
+                placeholder="Write the message users will see at the top of STUDIO WALE HUB..."
+                className="input-dark w-full p-3.5 rounded-xl text-sm"
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-2.5">
+              <button
+                type="submit"
+                disabled={savingBroadcast}
+                className="gold-button flex-1 min-h-[48px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <Send className="w-4 h-4" />
+                {savingBroadcast ? 'Publishing...' : 'Publish Live Notification'}
+              </button>
+              {broadcast.active && (
+                <button
+                  type="button"
+                  disabled={savingBroadcast}
+                  onClick={(e) => handleSaveBroadcast(e, true)}
+                  className="min-h-[48px] px-4 rounded-2xl border border-rose-400/35 bg-rose-500/12 text-sm font-semibold text-rose-200 cursor-pointer disabled:opacity-50"
+                >
+                  Pause Notification
+                </button>
+              )}
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Section: Customers, Block/Unblock, Wallet & Coin Adjust */}
       {section === 'wallets' && overview && (
         <section className="space-y-4">
-          {creditTarget && (
-            <form onSubmit={handleManualCredit} className="glossy-card rounded-2xl p-4 sm:p-5 space-y-3 border-amber-400/40">
-              <p className="text-sm font-semibold text-white">
-                Manual Wallet Credit · <span className="font-mono text-amber-300">{creditTarget}</span>
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <input
+              type="search"
+              value={customerSearch}
+              onChange={(e) => setCustomerSearch(e.target.value)}
+              placeholder="Search by Guest ID, Name, Phone, or Email..."
+              className="input-dark w-full sm:max-w-md min-h-[44px] px-3.5 rounded-xl text-sm"
+            />
+            <span className="text-xs text-slate-400 tabular-nums">
+              Showing {overview.customers.length} users
+            </span>
+          </div>
+
+          {adjustTarget && (
+            <form onSubmit={handleManualAdjust} className="glossy-card rounded-2xl p-4 sm:p-5 space-y-3 border-amber-400/40">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-semibold text-white">
+                  Add / Deduct Balance · <span className="font-mono text-amber-300">{adjustTarget}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setAdjustTarget(null)}
+                  className="text-xs text-slate-400 hover:text-white underline cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <select
+                  value={adjustType}
+                  onChange={(e) => setAdjustType(e.target.value as 'wallet' | 'coins')}
+                  className="input-dark min-h-[44px] px-3 rounded-xl text-sm"
+                >
+                  <option value="wallet">Wallet (₹)</option>
+                  <option value="coins">Coins</option>
+                </select>
+                <select
+                  value={adjustAction}
+                  onChange={(e) => setAdjustAction(e.target.value as 'add' | 'deduct')}
+                  className="input-dark min-h-[44px] px-3 rounded-xl text-sm"
+                >
+                  <option value="add">Add (+)</option>
+                  <option value="deduct">Deduct (-)</option>
+                </select>
                 <input
                   type="number"
-                  min={0.01}
-                  step="0.01"
+                  min={adjustType === 'coins' ? 1 : 0.01}
+                  step={adjustType === 'coins' ? '1' : '0.01'}
                   required
-                  placeholder="Amount (₹)"
-                  value={creditAmount}
-                  onChange={(e) => setCreditAmount(e.target.value)}
+                  placeholder={adjustType === 'coins' ? 'Coins' : 'Amount (₹)'}
+                  value={adjustAmount}
+                  onChange={(e) => setAdjustAmount(e.target.value)}
                   className="input-dark min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
                 />
                 <input
                   type="text"
-                  placeholder="Reason / reference"
-                  value={creditReason}
-                  onChange={(e) => setCreditReason(e.target.value)}
+                  placeholder="Reason / note"
+                  value={adjustReason}
+                  onChange={(e) => setAdjustReason(e.target.value)}
                   className="input-dark min-h-[44px] px-3.5 rounded-xl text-sm"
                 />
-                <div className="flex gap-2">
-                  <button
-                    type="submit"
-                    className="gold-button flex-1 min-h-[44px] rounded-xl text-sm font-bold cursor-pointer"
-                  >
-                    Credit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCreditTarget(null)}
-                    className="min-h-[44px] px-3 rounded-xl border border-violet-300/20 text-xs text-slate-300 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
               </div>
+              <button
+                type="submit"
+                className="gold-button min-h-[44px] px-5 rounded-xl text-sm font-bold cursor-pointer"
+              >
+                {adjustAction === 'add' ? 'Add' : 'Deduct'} {adjustType === 'coins' ? 'Coins' : 'Wallet Funds'}
+              </button>
             </form>
           )}
 
@@ -3406,42 +3913,316 @@ export function AdminPanel({
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3">
-              {overview.customers.map((customer) => (
-                <div key={customer.guestId} className="glossy-card-soft rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <p className="font-mono text-sm font-semibold text-white">
-                      {customer.guestId}
-                      {customer.displayName ? (
-                        <span className="font-sans font-medium text-slate-300 ml-2">
-                          {customer.displayName}
+              {overview.customers
+                .filter((customer) => {
+                  const q = customerSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    customer.guestId.toLowerCase().includes(q) ||
+                    (customer.displayName || '').toLowerCase().includes(q) ||
+                    (customer.username || '').toLowerCase().includes(q) ||
+                    (customer.contactPhone || '').toLowerCase().includes(q) ||
+                    (customer.contactEmail || '').toLowerCase().includes(q)
+                  );
+                })
+                .map((customer) => (
+                  <div key={customer.guestId} className="glossy-card-soft rounded-2xl p-4 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-mono text-sm font-semibold text-white">
+                            {customer.guestId}
+                            {customer.displayName ? (
+                              <span className="font-sans font-medium text-slate-300 ml-2">
+                                {customer.displayName}
+                              </span>
+                            ) : null}
+                            {customer.username ? (
+                              <span className="text-amber-300 ml-2">@{customer.username}</span>
+                            ) : null}
+                          </p>
+                          {customer.blocked && (
+                            <span className="text-[11px] font-bold text-rose-300 uppercase">
+                              · Blocked
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-400 tabular-nums mt-0.5">
+                          {customer.contactPhone ? `${customer.contactPhone} · ` : ''}
+                          {customer.contactEmail ? `${customer.contactEmail} · ` : ''}
+                          {customer.orderCount} orders · {customer.pendingPayments} pending · Joined{' '}
+                          {formatDateTime(customer.createdAt)}
+                        </p>
+                        {customer.blocked && customer.blockedReason && (
+                          <p className="text-xs text-rose-300 mt-1">Reason: {customer.blockedReason}</p>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                        <span className="font-mono text-base font-bold text-amber-300 tabular-nums">
+                          {formatINR(customer.walletBalance)}
                         </span>
-                      ) : null}
-                      {customer.username ? (
-                        <span className="text-amber-300 ml-2">@{customer.username}</span>
-                      ) : null}
-                    </p>
-                    <p className="text-xs text-slate-400 tabular-nums mt-0.5">
-                      {customer.contactPhone ? `${customer.contactPhone} · ` : ''}
-                      {customer.contactEmail ? `${customer.contactEmail} · ` : ''}
-                      {customer.orderCount} orders · {customer.pendingPayments} pending deposits · Joined{' '}
-                      {formatDateTime(customer.createdAt)}
-                    </p>
+                        <span className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-amber-200 bg-amber-500/12 border border-amber-400/25 px-2.5 py-1 rounded-lg tabular-nums">
+                          <Coins className="w-3.5 h-3.5" />
+                          {(customer.coinBalance ?? 0).toLocaleString('en-IN')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdjustTarget(customer.guestId);
+                            setAdjustType('wallet');
+                            setAdjustAction('add');
+                          }}
+                          className="min-h-[40px] px-3 rounded-xl border border-amber-400/35 bg-amber-500/14 text-xs font-semibold text-amber-200 hover:bg-amber-500/24 cursor-pointer"
+                        >
+                          Adjust Wallet/Coins
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="pt-2.5 border-t border-violet-300/10 flex flex-col sm:flex-row gap-2">
+                      {!customer.blocked && (
+                        <input
+                          type="text"
+                          placeholder="Optional block reason..."
+                          value={blockReasonInput[customer.guestId] || ''}
+                          onChange={(e) =>
+                            setBlockReasonInput((prev) => ({
+                              ...prev,
+                              [customer.guestId]: e.target.value,
+                            }))
+                          }
+                          className="input-dark flex-1 min-h-[38px] px-3 rounded-xl text-xs"
+                        />
+                      )}
+                      <button
+                        type="button"
+                        disabled={blockingGuestId === customer.guestId}
+                        onClick={() =>
+                          handleToggleCustomerBlock(customer.guestId, Boolean(customer.blocked))
+                        }
+                        className={`min-h-[38px] px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                          customer.blocked
+                            ? 'border-emerald-400/35 bg-emerald-500/14 text-emerald-200 hover:bg-emerald-500/24'
+                            : 'border-rose-400/35 bg-rose-500/12 text-rose-200 hover:bg-rose-500/22'
+                        }`}
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        {blockingGuestId === customer.guestId
+                          ? 'Updating...'
+                          : customer.blocked
+                            ? 'Unblock User'
+                            : 'Block User'}
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <span className="font-mono text-base font-bold text-amber-300 tabular-nums">
-                      {formatINR(customer.walletBalance)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setCreditTarget(customer.guestId)}
-                      className="min-h-[40px] px-3.5 rounded-xl border border-amber-400/35 bg-amber-500/14 text-xs font-semibold text-amber-200 hover:bg-amber-500/24 cursor-pointer"
-                    >
-                      Credit Wallet
-                    </button>
-                  </div>
-                </div>
+                ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Section: Global Transaction History */}
+      {section === 'transactions' && overview && (
+        <section className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {(['all', 'credit', 'debit', 'refund'] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setTxnFilter(t)}
+                  className={`min-h-[38px] px-3.5 rounded-xl border text-xs font-semibold capitalize whitespace-nowrap cursor-pointer ${
+                    txnFilter === t
+                      ? 'border-amber-400/60 bg-amber-500/18 text-amber-200'
+                      : 'border-violet-300/18 bg-[#0e122b] text-slate-300'
+                  }`}
+                >
+                  {t}
+                </button>
               ))}
             </div>
+            <input
+              type="search"
+              value={txnSearch}
+              onChange={(e) => setTxnSearch(e.target.value)}
+              placeholder="Search guest ID, reason, or ref..."
+              className="input-dark w-full sm:max-w-xs min-h-[40px] px-3.5 rounded-xl text-xs"
+            />
+          </div>
+
+          {(overview.transactions || []).length === 0 ? (
+            <div className="glossy-card rounded-3xl p-8 text-center text-slate-400">
+              No wallet transactions recorded yet.
+            </div>
+          ) : (
+            <div className="glossy-card rounded-3xl divide-y divide-violet-300/12">
+              {(overview.transactions || [])
+                .filter((tx) => {
+                  if (txnFilter !== 'all' && tx.type !== txnFilter) return false;
+                  const q = txnSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    tx.guestId.toLowerCase().includes(q) ||
+                    tx.reason.toLowerCase().includes(q) ||
+                    (tx.referenceId || '').toLowerCase().includes(q)
+                  );
+                })
+                .map((tx) => {
+                  const isIn = tx.type === 'credit' || tx.type === 'refund';
+                  return (
+                    <div key={tx.id} className="p-4 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className={`h-9 w-9 rounded-xl flex items-center justify-center shrink-0 ${
+                            tx.type === 'refund'
+                              ? 'bg-violet-500/20 text-violet-300'
+                              : isIn
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-rose-500/15 text-rose-300'
+                          }`}
+                        >
+                          {tx.type === 'refund' ? (
+                            <RotateCcw className="w-4 h-4" />
+                          ) : isIn ? (
+                            <ArrowDownLeft className="w-4 h-4" />
+                          ) : (
+                            <ArrowUpRight className="w-4 h-4" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-white truncate">{tx.reason}</p>
+                          <p className="text-xs text-slate-400 font-mono tabular-nums truncate">
+                            {tx.guestId} · {formatDateTime(tx.createdAt)}
+                            {tx.referenceId ? ` · ${tx.referenceId}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <span
+                        className={`font-mono text-sm font-bold tabular-nums shrink-0 ${
+                          isIn ? 'text-emerald-300' : 'text-rose-300'
+                        }`}
+                      >
+                        {isIn ? '+' : '-'}
+                        {formatINR(tx.amount)}
+                      </span>
+                    </div>
+                  );
+                })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Section: Admin Profile, Firebase Role Verification & Security */}
+      {section === 'profile' && (
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+          <div className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Admin Profile &amp; Firebase Role</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Project: <span className="font-mono text-slate-300">{FIREBASE_PROJECT_ID}</span> · DB:{' '}
+                  <span className="font-mono text-slate-300">{FIREBASE_DATABASE_ID}</span>
+                </p>
+              </div>
+              <ShieldCheck className="w-6 h-6 text-emerald-300 shrink-0" />
+            </div>
+
+            <div className="rounded-2xl border border-violet-300/18 bg-[#0b0f27]/85 p-4 space-y-2 text-xs">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Authorized Owner Email</span>
+                <span className="font-mono text-amber-300">{ADMIN_OWNER_EMAIL}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Active Firebase Email</span>
+                <span className="font-mono text-white">
+                  {activeCloudEmail || 'Not signed in'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Firebase UID</span>
+                <span className="font-mono text-slate-200 break-all text-right">
+                  {cloudAccess?.uid || cloudUser?.uid || '—'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Email Verified</span>
+                <span className={cloudAccess?.emailVerified || cloudUser?.emailVerified ? 'text-emerald-300 font-semibold' : 'text-rose-300'}>
+                  {cloudAccess?.emailVerified || cloudUser?.emailVerified ? 'Yes' : 'No'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Custom Claim / Role Doc</span>
+                <span className="font-mono text-slate-200">
+                  {cloudAccess?.hasAdminClaim
+                    ? 'Claim: admin'
+                    : cloudAccess?.hasAdminRoleDoc
+                      ? 'RoleDoc: /admins/uid'
+                      : (cloudAccess?.uid || cloudUser?.uid) === ADMIN_OWNER_UID
+                        ? 'Owner UID + Email Rule'
+                        : 'Owner Email Rule'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                disabled={testingFirestoreWrite}
+                onClick={handleVerifyAndTestFirestoreWrite}
+                className="gold-button flex-1 min-h-[46px] px-4 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {testingFirestoreWrite ? 'Testing Write...' : 'Verify Role & Test app_settings/main'}
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="min-h-[46px] px-4 rounded-2xl border border-rose-400/35 bg-rose-500/12 text-xs sm:text-sm font-semibold text-rose-200 hover:bg-rose-500/22 inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                Sign Out
+              </button>
+            </div>
+          </div>
+
+          {!status?.envManaged && (
+            <form onSubmit={handlePasswordChange} className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">
+              <h2 className="text-lg font-semibold text-white">Change Backup Admin Password</h2>
+              <div>
+                <label htmlFor="prof-cur-pass" className="block text-xs font-medium text-slate-300 mb-1">
+                  Current Password
+                </label>
+                <input
+                  id="prof-cur-pass"
+                  type="password"
+                  required
+                  value={curPass}
+                  onChange={(e) => setCurPass(e.target.value)}
+                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                />
+              </div>
+              <div>
+                <label htmlFor="prof-new-pass" className="block text-xs font-medium text-slate-300 mb-1">
+                  New Password (min 8 characters)
+                </label>
+                <input
+                  id="prof-new-pass"
+                  type="password"
+                  required
+                  minLength={8}
+                  value={newPass}
+                  onChange={(e) => setNewPass(e.target.value)}
+                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                className="min-h-[48px] w-full rounded-2xl bg-violet-600/85 hover:bg-violet-500 text-sm font-semibold text-white cursor-pointer"
+              >
+                Update Backup Password
+              </button>
+            </form>
           )}
         </section>
       )}

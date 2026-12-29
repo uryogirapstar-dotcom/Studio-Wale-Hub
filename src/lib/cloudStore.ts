@@ -23,6 +23,8 @@ import type {
   ServiceQuality,
   SupportTicketRecord,
   TicketStatus,
+  WithdrawalRequestRecord,
+  WithdrawalStatus,
 } from '../types';
 import {
   OperationType,
@@ -35,6 +37,7 @@ import {
 const ADMIN_USERS_COL = 'admin_users';
 const ADMIN_ORDERS_COL = 'admin_orders';
 const ADMIN_PAYMENTS_COL = 'admin_payments';
+const ADMIN_WITHDRAWALS_COL = 'admin_withdrawals';
 const ADMIN_TICKETS_COL = 'admin_tickets';
 const ADMIN_REFERRALS_COL = 'admin_referrals';
 const ADMIN_META_COL = 'admin_meta';
@@ -88,6 +91,10 @@ function toPaymentStatus(val: unknown): PaymentStatus {
   return val === 'approved' || val === 'rejected' ? val : 'pending';
 }
 
+function toWithdrawalStatus(val: unknown): WithdrawalStatus {
+  return val === 'approved' || val === 'rejected' ? val : 'pending';
+}
+
 function toTicketStatus(val: unknown): TicketStatus {
   return val === 'replied' || val === 'resolved' ? val : 'open';
 }
@@ -126,8 +133,12 @@ export async function syncAdminOverviewToFirestore(
         contactPhone: clampStr(c.contactPhone, 24),
         hasProfilePassword: Boolean(c.hasProfilePassword),
         walletBalance: clampNum(c.walletBalance, 0, 1000000000, 0),
+        coinBalance: Math.round(clampNum(c.coinBalance ?? 0, 0, 1000000000, 0)),
+        blocked: Boolean(c.blocked),
+        blockedReason: clampStr(c.blockedReason || '', 200),
         orderCount: Math.round(clampNum(c.orderCount, 0, 1000000, 0)),
         pendingPayments: Math.round(clampNum(c.pendingPayments, 0, 1000000, 0)),
+        lastActiveAt: clampStr(c.lastActiveAt || c.createdAt || '', 40),
         createdAt: clampStr(c.createdAt, 40),
         syncedAt: serverTimestamp(),
         updatedBy: uid,
@@ -180,8 +191,33 @@ export async function syncAdminOverviewToFirestore(
         senderNote: clampStr(p.senderNote, 300),
         status: toPaymentStatus(p.status),
         adminNote: clampStr(p.adminNote, 400),
+        ...(p.gatewayTxnId ? { gatewayTxnId: clampStr(p.gatewayTxnId, 100) } : {}),
+        ...(p.source ? { source: p.source === 'webhook' ? 'webhook' : 'manual' } : {}),
         createdAt: clampStr(p.createdAt, 40),
         reviewedAt: clampStr(p.reviewedAt || '', 40),
+        syncedAt: serverTimestamp(),
+        updatedBy: uid,
+      },
+    });
+  }
+
+  for (const w of overview.withdrawals || []) {
+    const id = cleanId(w.id, 80);
+    const guestId = cleanId(w.guestId, 40);
+    if (!id || !guestId) continue;
+    const amount = clampNum(w.amount, 0.01, 1000000000, 0.01);
+    ops.push({
+      ref: doc(db, ADMIN_WITHDRAWALS_COL, id),
+      data: {
+        id,
+        guestId,
+        amount,
+        upiId: clampStr(w.upiId, 120),
+        accountHolder: clampStr(w.accountHolder, 100),
+        status: toWithdrawalStatus(w.status),
+        adminNote: clampStr(w.adminNote, 400),
+        createdAt: clampStr(w.createdAt, 40),
+        reviewedAt: clampStr(w.reviewedAt || '', 40),
         syncedAt: serverTimestamp(),
         updatedBy: uid,
       },
@@ -285,6 +321,7 @@ export async function loadAdminSnapshotFromFirestore(): Promise<CloudAdminSnapsh
         getDocs(query(collection(db, ADMIN_USERS_COL), limit(READ_LIMIT))),
         getDocs(query(collection(db, ADMIN_ORDERS_COL), limit(READ_LIMIT))),
         getDocs(query(collection(db, ADMIN_PAYMENTS_COL), limit(READ_LIMIT))),
+        getDocs(query(collection(db, ADMIN_WITHDRAWALS_COL), limit(READ_LIMIT))),
         getDocs(query(collection(db, ADMIN_TICKETS_COL), limit(READ_LIMIT))),
         getDocs(query(collection(db, ADMIN_REFERRALS_COL), limit(READ_LIMIT))),
         getDoc(doc(db, ADMIN_META_COL, ADMIN_META_DOC)),
@@ -301,7 +338,15 @@ export async function loadAdminSnapshotFromFirestore(): Promise<CloudAdminSnapsh
       snaps = await runReads();
     }
 
-    const [usersSnap, ordersSnap, paymentsSnap, ticketsSnap, referralsSnap, metaSnap] = snaps;
+    const [
+      usersSnap,
+      ordersSnap,
+      paymentsSnap,
+      withdrawalsSnap,
+      ticketsSnap,
+      referralsSnap,
+      metaSnap,
+    ] = snaps;
 
     const users: AdminCustomerRow[] = usersSnap.docs.map((d) => {
       const data = d.data();
@@ -313,8 +358,12 @@ export async function loadAdminSnapshotFromFirestore(): Promise<CloudAdminSnapsh
         contactPhone: String(data.contactPhone || ''),
         hasProfilePassword: Boolean(data.hasProfilePassword),
         walletBalance: Number(data.walletBalance) || 0,
+        coinBalance: typeof data.coinBalance === 'number' ? data.coinBalance : undefined,
+        blocked: typeof data.blocked === 'boolean' ? data.blocked : undefined,
+        blockedReason: typeof data.blockedReason === 'string' ? data.blockedReason : undefined,
         orderCount: Number(data.orderCount) || 0,
         pendingPayments: Number(data.pendingPayments) || 0,
+        lastActiveAt: typeof data.lastActiveAt === 'string' ? data.lastActiveAt : undefined,
         createdAt: String(data.createdAt || ''),
       };
     });
@@ -349,6 +398,25 @@ export async function loadAdminSnapshotFromFirestore(): Promise<CloudAdminSnapsh
         utrReference: String(data.utrReference || ''),
         senderNote: String(data.senderNote || ''),
         status: toPaymentStatus(data.status),
+        adminNote: String(data.adminNote || ''),
+        ...(typeof data.gatewayTxnId === 'string' && data.gatewayTxnId
+          ? { gatewayTxnId: data.gatewayTxnId }
+          : {}),
+        ...(data.source === 'webhook' || data.source === 'manual' ? { source: data.source } : {}),
+        createdAt: String(data.createdAt || ''),
+        reviewedAt: data.reviewedAt ? String(data.reviewedAt) : null,
+      };
+    });
+
+    const withdrawals: WithdrawalRequestRecord[] = withdrawalsSnap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: String(data.id || d.id),
+        guestId: String(data.guestId || ''),
+        amount: Number(data.amount) || 0,
+        upiId: String(data.upiId || ''),
+        accountHolder: String(data.accountHolder || ''),
+        status: toWithdrawalStatus(data.status),
         adminNote: String(data.adminNote || ''),
         createdAt: String(data.createdAt || ''),
         reviewedAt: data.reviewedAt ? String(data.reviewedAt) : null,
@@ -385,7 +453,7 @@ export async function loadAdminSnapshotFromFirestore(): Promise<CloudAdminSnapsh
 
     const meta = metaSnap.exists() ? (metaSnap.data() as CloudAdminMeta) : null;
 
-    return { users, orders, payments, tickets, referrals, meta };
+    return { users, orders, payments, withdrawals, tickets, referrals, meta };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, ADMIN_META_COL);
   }

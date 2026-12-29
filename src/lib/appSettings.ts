@@ -12,6 +12,7 @@ import type {
   AppControlSettings,
   AppSettingsDoc,
   BankDetails,
+  BroadcastNotification,
   CloudReferralSettings,
   CloudSupportSettings,
   OfferItem,
@@ -71,10 +72,20 @@ export const DEFAULT_APP_CONTROL: AppControlSettings = {
   supportLink: '',
 };
 
+export const DEFAULT_BROADCAST_NOTIFICATION: BroadcastNotification = {
+  id: '',
+  title: '',
+  message: '',
+  level: 'info',
+  active: false,
+  createdAt: '',
+};
+
 const VALID_PLATFORMS: PlatformCategory[] = ['instagram', 'facebook', 'youtube'];
 const VALID_QUALITIES: ServiceQuality[] = ['normal', 'best', 'premium'];
 const VALID_AD_PROVIDERS: AdProvider[] = ['admob', 'startio', 'adsterra'];
-const UPI_REGEX = /^(|[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9]{2,64})$/;
+const VALID_BROADCAST_LEVELS: BroadcastNotification['level'][] = ['info', 'promo', 'alert'];
+const UPI_REGEX = /^(|[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64})$/;
 const QR_URL_REGEX = /^(|https:\/\/[^\s]+|\/api\/[a-zA-Z0-9/_\-.?=&%+:]+)$/;
 const HTTPS_URL_REGEX = /^(|https:\/\/[^\s]+)$/;
 const ID_REGEX = /^[a-zA-Z0-9_-]+$/;
@@ -181,6 +192,23 @@ export function sanitizeCloudReferralSettings(
   };
 }
 
+export function sanitizeBroadcastNotification(
+  raw: Partial<BroadcastNotification> | undefined | null,
+): BroadcastNotification {
+  const rawId = clampStr(raw?.id, 80).replace(/[^a-zA-Z0-9_-]/g, '');
+  const level = VALID_BROADCAST_LEVELS.includes(raw?.level as BroadcastNotification['level'])
+    ? (raw?.level as BroadcastNotification['level'])
+    : 'info';
+  return {
+    id: rawId,
+    title: clampStr(raw?.title, 120),
+    message: clampStr(raw?.message, 500),
+    level,
+    active: Boolean(raw?.active),
+    createdAt: clampStr(raw?.createdAt, 40),
+  };
+}
+
 export function sanitizeBankDetails(raw: Partial<BankDetails> | undefined | null): BankDetails {
   const accountNumber = clampStr(raw?.accountNumber, 40);
   const ifscCode = clampStr(raw?.ifscCode, 20).toUpperCase();
@@ -279,6 +307,9 @@ export function normalizeAppSettingsSnapshot(data: Record<string, unknown>): App
       : undefined,
     referralSettings: data.referralSettings
       ? sanitizeCloudReferralSettings(data.referralSettings as Partial<CloudReferralSettings>)
+      : undefined,
+    broadcastNotification: data.broadcastNotification
+      ? sanitizeBroadcastNotification(data.broadcastNotification as Partial<BroadcastNotification>)
       : undefined,
     updatedAt: data.updatedAt,
     updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
@@ -403,6 +434,9 @@ export async function saveAppSettingsToFirestore(
   const referralSettings = input.referralSettings
     ? sanitizeCloudReferralSettings(input.referralSettings)
     : undefined;
+  const broadcastNotification = input.broadcastNotification
+    ? sanitizeBroadcastNotification(input.broadcastNotification)
+    : undefined;
 
   // Reject unsafe non-HTTPS URLs explicitly before writing to Firestore
   for (const [label, val] of [
@@ -440,6 +474,7 @@ export async function saveAppSettingsToFirestore(
       commissionPercent: 5,
       minDepositForBonus: 50,
     },
+    ...(broadcastNotification ? { broadcastNotification } : {}),
     updatedAt: serverTimestamp(),
     updatedBy: user.uid,
   };
@@ -485,6 +520,7 @@ export async function saveAppSettingsToFirestore(
       appControl,
       ...(supportSettings ? { supportSettings } : {}),
       ...(referralSettings ? { referralSettings } : {}),
+      ...(broadcastNotification ? { broadcastNotification } : {}),
       updatedAt: new Date().toISOString(),
       updatedBy: (payload.updatedBy as string) || auth.currentUser?.uid || user.uid,
     };

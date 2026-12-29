@@ -1,6 +1,7 @@
 import type {
   AdminOverviewResponse,
   AdminStatusResponse,
+  BroadcastNotification,
   GuestAccountSummary,
   GuestDashboardResponse,
   GuestInitResponse,
@@ -9,6 +10,7 @@ import type {
   OrderRecord,
   OrderStatus,
   PaymentRequestRecord,
+  PaymentRules,
   PaymentSettings,
   PlatformCategory,
   ReferralRecord,
@@ -19,6 +21,7 @@ import type {
   SupportSettings,
   SupportTicketRecord,
   TicketStatus,
+  WithdrawalRequestRecord,
 } from '../types';
 
 export interface StoredGuestCredentials {
@@ -117,8 +120,10 @@ function adminHeaders(token: string): HeadersInit {
 export async function fetchBootstrap(): Promise<{
   services: ServiceItem[];
   paymentSettings: PaymentSettings;
+  paymentRules?: PaymentRules;
   supportSettings: SupportSettings;
   referralSettings: ReferralSettings;
+  broadcastNotification?: BroadcastNotification;
 }> {
   return requestJson('/api/bootstrap');
 }
@@ -242,6 +247,28 @@ export async function createCustomerOrder(
   });
 }
 
+export async function syncGuestCoins(
+  creds: StoredGuestCredentials,
+  coinBalance: number,
+): Promise<{ coinBalance: number }> {
+  return requestJson('/api/guest/coins', {
+    method: 'POST',
+    headers: guestHeaders(creds),
+    body: JSON.stringify({ coinBalance }),
+  });
+}
+
+export async function createWithdrawalRequest(
+  creds: StoredGuestCredentials,
+  payload: { amount: number; upiId: string; accountHolder: string },
+): Promise<{ withdrawal: WithdrawalRequestRecord; walletBalance: number }> {
+  return requestJson('/api/withdrawals', {
+    method: 'POST',
+    headers: guestHeaders(creds),
+    body: JSON.stringify(payload),
+  });
+}
+
 // Admin API (token held only in React memory)
 export async function fetchAdminStatus(token: string | null): Promise<AdminStatusResponse> {
   return requestJson('/api/admin/status', {
@@ -319,6 +346,7 @@ export async function restoreAdminFromCloud(
     referralSettings?: Omit<ReferralSettings, 'updatedAt'>;
     orders?: OrderRecord[];
     payments?: PaymentRequestRecord[];
+    withdrawals?: WithdrawalRequestRecord[];
     tickets?: SupportTicketRecord[];
     referrals?: ReferralRecord[];
   },
@@ -507,6 +535,82 @@ export async function saveAdminReferralSettings(
     method: 'PUT',
     headers: adminHeaders(token),
     body: JSON.stringify(payload),
+  });
+}
+
+export async function blockAdminCustomer(
+  token: string,
+  guestId: string,
+  blocked: boolean,
+  blockedReason = '',
+): Promise<{ guestId: string; blocked: boolean; blockedReason: string }> {
+  return requestJson(`/api/admin/customers/${encodeURIComponent(guestId)}/block`, {
+    method: 'PATCH',
+    headers: adminHeaders(token),
+    body: JSON.stringify({ blocked, blockedReason }),
+  });
+}
+
+export async function adjustAdminCustomer(
+  token: string,
+  guestId: string,
+  payload: {
+    target: 'wallet' | 'coins';
+    action: 'add' | 'deduct';
+    amount: number;
+    reason: string;
+  },
+): Promise<{ guestId: string; walletBalance: number; coinBalance: number }> {
+  return requestJson(`/api/admin/customers/${encodeURIComponent(guestId)}/adjust`, {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function approveAdminWithdrawal(
+  token: string,
+  id: string,
+  adminNote: string,
+): Promise<{ withdrawal: WithdrawalRequestRecord }> {
+  return requestJson(`/api/admin/withdrawals/${encodeURIComponent(id)}/approve`, {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify({ adminNote }),
+  });
+}
+
+export async function rejectAdminWithdrawal(
+  token: string,
+  id: string,
+  adminNote: string,
+): Promise<{ withdrawal: WithdrawalRequestRecord; walletBalance: number }> {
+  return requestJson(`/api/admin/withdrawals/${encodeURIComponent(id)}/reject`, {
+    method: 'POST',
+    headers: adminHeaders(token),
+    body: JSON.stringify({ adminNote }),
+  });
+}
+
+export async function saveAdminPaymentRules(
+  token: string,
+  rules: PaymentRules,
+): Promise<{ paymentRules: PaymentRules }> {
+  return requestJson('/api/admin/payment-rules', {
+    method: 'PUT',
+    headers: adminHeaders(token),
+    body: JSON.stringify(rules),
+  });
+}
+
+export async function saveAdminBroadcast(
+  token: string,
+  broadcast: BroadcastNotification,
+): Promise<{ broadcastNotification: BroadcastNotification }> {
+  return requestJson('/api/admin/broadcast', {
+    method: 'PUT',
+    headers: adminHeaders(token),
+    body: JSON.stringify(broadcast),
   });
 }
 

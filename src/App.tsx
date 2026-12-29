@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
+  Bell,
   ClipboardList,
   Coins,
   ExternalLink,
@@ -9,12 +10,14 @@ import {
   ShoppingBag,
   Wallet,
   Wrench,
+  X,
 } from 'lucide-react';
 import type {
   AdSettings,
   AppControlSettings,
   AppTab,
   BankDetails,
+  BroadcastNotification,
   GuestAccountSummary,
   GuestProfileUpdatePayload,
   OfferItem,
@@ -28,12 +31,14 @@ import type {
   SupportSettings,
   SupportTicketRecord,
   WalletTransaction,
+  WithdrawalRequestRecord,
 } from './types';
 import {
   applyReferralCode,
   clearStoredGuest,
   createCustomerOrder,
   createSupportTicket,
+  createWithdrawalRequest,
   fetchBootstrap,
   fetchGuestDashboard,
   fetchReferralSummary,
@@ -44,6 +49,7 @@ import {
   loginGuestWithContact,
   saveStoredGuest,
   submitPaymentRequest,
+  syncGuestCoins,
   updateGuestProfile,
   type StoredGuestCredentials,
 } from './lib/api';
@@ -70,6 +76,7 @@ import {
   APP_VERSION_CODE,
   DEFAULT_AD_SETTINGS,
   DEFAULT_APP_CONTROL,
+  DEFAULT_BROADCAST_NOTIFICATION,
   DEFAULT_PAYMENT_RULES,
   EMPTY_BANK_DETAILS,
   sanitizeAdSettings,
@@ -210,6 +217,16 @@ export default function App() {
   const [adSettings, setAdSettings] = useState<AdSettings>(DEFAULT_AD_SETTINGS);
   const [paymentRules, setPaymentRules] = useState<PaymentRules>(DEFAULT_PAYMENT_RULES);
   const [appControl, setAppControl] = useState<AppControlSettings>(DEFAULT_APP_CONTROL);
+  const [broadcastNotification, setBroadcastNotification] = useState<BroadcastNotification>(
+    DEFAULT_BROADCAST_NOTIFICATION,
+  );
+  const [dismissedBroadcastId, setDismissedBroadcastId] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('swh_dismissed_broadcast_id') || '';
+    } catch {
+      return '';
+    }
+  });
   const [showSplash, setShowSplash] = useState(() => !isAdminAppMode);
   const [rewardState, setRewardState] = useState<RewardState>(DEFAULT_REWARD_STATE);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -218,6 +235,7 @@ export default function App() {
   const [referralSettings, setReferralSettings] = useState<ReferralSettings | null>(null);
   const hasCloudServicesRef = useRef(false);
   const hasCloudPaymentRef = useRef(false);
+  const lastServerCoinsRef = useRef<number | null>(null);
   const [tickets, setTickets] = useState<SupportTicketRecord[]>([]);
   const [referralSummary, setReferralSummary] = useState<ReferralSummaryResponse | null>(null);
   const [pendingRefFromUrl, setPendingRefFromUrl] = useState<string>(() => {
@@ -229,6 +247,7 @@ export default function App() {
   });
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [payments, setPayments] = useState<PaymentRequestRecord[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRequestRecord[]>([]);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
 
   const [booting, setBooting] = useState(true);
@@ -256,16 +275,46 @@ export default function App() {
     setWalletBalance(dashboard.guest.walletBalance);
     setOrders(dashboard.orders);
     setPayments(dashboard.payments);
+    setWithdrawals(Array.isArray(dashboard.withdrawals) ? dashboard.withdrawals : []);
     setTransactions(dashboard.transactions);
     setTickets(ticketRes.tickets);
     setSupportSettings(ticketRes.supportSettings);
     setReferralSummary(refRes);
     setReferralSettings(refRes.settings);
+
+    // Reconcile server coinBalance with local rewards cleanly
+    const serverCoins =
+      typeof dashboard.guest.coinBalance === 'number' ? dashboard.guest.coinBalance : 0;
+    const localState = loadRewardState(activeCreds.guestId);
+    if (
+      lastServerCoinsRef.current !== null &&
+      serverCoins !== lastServerCoinsRef.current &&
+      serverCoins !== localState.coins
+    ) {
+      const updatedReward: RewardState = { ...localState, coins: serverCoins };
+      setRewardState(updatedReward);
+      saveRewardState(activeCreds.guestId, updatedReward);
+      lastServerCoinsRef.current = serverCoins;
+    } else if (lastServerCoinsRef.current === null) {
+      if (serverCoins === 0 && localState.coins > 0) {
+        lastServerCoinsRef.current = localState.coins;
+        syncGuestCoins(activeCreds, localState.coins).catch(() => undefined);
+      } else if (serverCoins > localState.coins || (serverCoins > 0 && serverCoins !== localState.coins)) {
+        const updatedReward: RewardState = { ...localState, coins: serverCoins };
+        setRewardState(updatedReward);
+        saveRewardState(activeCreds.guestId, updatedReward);
+        lastServerCoinsRef.current = serverCoins;
+      } else {
+        lastServerCoinsRef.current = serverCoins;
+      }
+    }
+
     saveOfflineSnapshot({
       guestSummary: dashboard.guest,
       walletBalance: dashboard.guest.walletBalance,
       orders: dashboard.orders,
       payments: dashboard.payments,
+      withdrawals: Array.isArray(dashboard.withdrawals) ? dashboard.withdrawals : [],
       transactions: dashboard.transactions,
       tickets: ticketRes.tickets,
       supportSettings: ticketRes.supportSettings,
@@ -281,6 +330,8 @@ export default function App() {
     }
     if (!hasCloudPaymentRef.current) {
       setPaymentSettings(bootstrap.paymentSettings);
+      if (bootstrap.paymentRules) setPaymentRules(bootstrap.paymentRules);
+      if (bootstrap.broadcastNotification) setBroadcastNotification(bootstrap.broadcastNotification);
     }
     setSupportSettings(bootstrap.supportSettings);
     setReferralSettings(bootstrap.referralSettings);
@@ -289,6 +340,9 @@ export default function App() {
       ...(hasCloudPaymentRef.current ? {} : { paymentSettings: bootstrap.paymentSettings }),
       supportSettings: bootstrap.supportSettings,
       referralSettings: bootstrap.referralSettings,
+      ...(bootstrap.broadcastNotification && !hasCloudPaymentRef.current
+        ? { broadcastNotification: bootstrap.broadcastNotification }
+        : {}),
     });
   }, []);
 
@@ -307,12 +361,14 @@ export default function App() {
       if (cached.adSettings) setAdSettings(sanitizeAdSettings(cached.adSettings));
       if (cached.paymentRules) setPaymentRules(cached.paymentRules);
       if (cached.appControl) setAppControl(cached.appControl);
+      if (cached.broadcastNotification) setBroadcastNotification(cached.broadcastNotification);
       if (cached.supportSettings) setSupportSettings(cached.supportSettings);
       if (cached.referralSettings !== undefined) setReferralSettings(cached.referralSettings);
       if (cached.guestSummary) setGuestSummary(cached.guestSummary);
       if (typeof cached.walletBalance === 'number') setWalletBalance(cached.walletBalance);
       if (Array.isArray(cached.orders)) setOrders(cached.orders);
       if (Array.isArray(cached.payments)) setPayments(cached.payments);
+      if (Array.isArray(cached.withdrawals)) setWithdrawals(cached.withdrawals);
       if (Array.isArray(cached.transactions)) setTransactions(cached.transactions);
       if (Array.isArray(cached.tickets)) setTickets(cached.tickets);
       if (cached.referralSummary !== undefined) setReferralSummary(cached.referralSummary);
@@ -331,6 +387,8 @@ export default function App() {
       }
       if (!hasCloudPaymentRef.current) {
         setPaymentSettings(bootstrap.paymentSettings);
+        if (bootstrap.paymentRules) setPaymentRules(bootstrap.paymentRules);
+        if (bootstrap.broadcastNotification) setBroadcastNotification(bootstrap.broadcastNotification);
       }
       setSupportSettings(bootstrap.supportSettings);
       setReferralSettings(bootstrap.referralSettings);
@@ -339,6 +397,9 @@ export default function App() {
         ...(hasCloudPaymentRef.current ? {} : { paymentSettings: bootstrap.paymentSettings }),
         supportSettings: bootstrap.supportSettings,
         referralSettings: bootstrap.referralSettings,
+        ...(bootstrap.broadcastNotification && !hasCloudPaymentRef.current
+          ? { broadcastNotification: bootstrap.broadcastNotification }
+          : {}),
       });
 
       const initResult = await initGuestSession(stored);
@@ -412,6 +473,7 @@ export default function App() {
       if (cloud.adSettings) setAdSettings(cloud.adSettings);
       if (cloud.paymentRules) setPaymentRules(cloud.paymentRules);
       if (cloud.appControl) setAppControl(cloud.appControl);
+      if (cloud.broadcastNotification) setBroadcastNotification(cloud.broadcastNotification);
       if (cloud.serviceRates.length > 0) {
         hasCloudServicesRef.current = true;
         setServices(cloud.serviceRates);
@@ -423,6 +485,7 @@ export default function App() {
         ...(cloud.adSettings ? { adSettings: cloud.adSettings } : {}),
         ...(cloud.paymentRules ? { paymentRules: cloud.paymentRules } : {}),
         ...(cloud.appControl ? { appControl: cloud.appControl } : {}),
+        ...(cloud.broadcastNotification ? { broadcastNotification: cloud.broadcastNotification } : {}),
         ...(cloud.serviceRates.length > 0 ? { services: cloud.serviceRates } : {}),
       });
     });
@@ -467,6 +530,17 @@ export default function App() {
     const res = await submitPaymentRequest(creds, payload);
     await syncGuestDashboard(creds);
     return res.payment;
+  }
+
+  async function handleRequestWithdrawal(payload: {
+    amount: number;
+    upiId: string;
+    accountHolder: string;
+  }): Promise<void> {
+    requireOnline();
+    if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
+    await createWithdrawalRequest(creds, payload);
+    await syncGuestDashboard(creds);
   }
 
   async function handlePlaceOrder(payload: {
@@ -564,8 +638,12 @@ export default function App() {
     (next: RewardState) => {
       setRewardState(next);
       if (creds?.guestId) saveRewardState(creds.guestId, next);
+      if (creds) {
+        lastServerCoinsRef.current = next.coins;
+        syncGuestCoins(creds, next.coins).catch(() => undefined);
+      }
     },
-    [creds?.guestId],
+    [creds],
   );
 
   function openCoinWallet() {
@@ -878,6 +956,55 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-4 pb-28">
+        {!booting &&
+          !bootError &&
+          !showAdmin &&
+          broadcastNotification.active &&
+          broadcastNotification.title &&
+          broadcastNotification.message &&
+          dismissedBroadcastId !== broadcastNotification.id && (
+            <div
+              role="status"
+              className={`mb-4 rounded-2xl border p-3.5 sm:p-4 flex items-start justify-between gap-3 ${
+                broadcastNotification.level === 'alert'
+                  ? 'border-rose-400/45 bg-rose-500/14 text-rose-100'
+                  : broadcastNotification.level === 'promo'
+                    ? 'border-amber-400/45 bg-amber-500/14 text-amber-100'
+                    : 'border-sky-400/40 bg-sky-500/14 text-sky-100'
+              }`}
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <span className="h-9 w-9 rounded-xl bg-black/25 flex items-center justify-center shrink-0">
+                  <Bell className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-white leading-snug">
+                    {broadcastNotification.title}
+                  </p>
+                  <p className="text-xs text-slate-200/95 leading-relaxed mt-0.5">
+                    {broadcastNotification.message}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss announcement"
+                onClick={() => {
+                  const id = broadcastNotification.id || 'latest';
+                  setDismissedBroadcastId(id);
+                  try {
+                    window.localStorage.setItem('swh_dismissed_broadcast_id', id);
+                  } catch {
+                    // Ignore storage error
+                  }
+                }}
+                className="min-h-[34px] min-w-[34px] rounded-xl bg-black/20 hover:bg-black/35 flex items-center justify-center text-slate-200 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
         {!booting && !bootError && !showAdmin && (
           <AdBanner
             adSettings={adSettings}
@@ -896,7 +1023,9 @@ export default function App() {
           </div>
         ) : bootError ? (
           <div className="glossy-card rounded-3xl p-8 text-center space-y-4 mt-6">
-            <p className="text-lg font-semibold text-white">Connection issue</p>
+            <p className="text-lg font-semibold text-white">
+              {bootError.toLowerCase().includes('suspended') ? 'Account Suspended' : 'Connection issue'}
+            </p>
             <p className="text-sm text-rose-200">{bootError}</p>
             <button
               type="button"
@@ -990,6 +1119,9 @@ export default function App() {
             milestoneReady={milestone.readyToClaim}
             milestoneBonusCoins={milestoneBonusCoins}
             onClaimMilestone={handleOpenMilestoneAd}
+            minWithdrawal={paymentRules.minWithdrawal}
+            withdrawals={withdrawals}
+            onRequestWithdrawal={handleRequestWithdrawal}
           />
         ) : (
           <CreateOrderView

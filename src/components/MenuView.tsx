@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Banknote,
   CalendarCheck2,
   Check,
   Coins,
@@ -14,13 +15,14 @@ import {
   PlusCircle,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldCheck,
   Sparkles,
   Trophy,
   UserCircle2,
   Wallet,
 } from 'lucide-react';
-import type { WalletTransaction } from '../types';
+import type { WalletTransaction, WithdrawalRequestRecord } from '../types';
 import { formatDateTime, formatINR } from '../lib/api';
 import type { CoinLedgerEntry } from '../lib/rewards';
 import { PWAInstallCard } from './PWAInstallButton';
@@ -65,6 +67,13 @@ interface MenuViewProps {
   milestoneReady?: boolean;
   milestoneBonusCoins?: number;
   onClaimMilestone?: () => void;
+  minWithdrawal?: number;
+  withdrawals?: WithdrawalRequestRecord[];
+  onRequestWithdrawal?: (payload: {
+    amount: number;
+    upiId: string;
+    accountHolder: string;
+  }) => Promise<void>;
 }
 
 function isSafeHttpsUrl(url?: string): url is string {
@@ -111,8 +120,66 @@ export function MenuView({
   milestoneReady = false,
   milestoneBonusCoins = 100,
   onClaimMilestone,
+  minWithdrawal = 50,
+  withdrawals = [],
+  onRequestWithdrawal,
 }: MenuViewProps) {
   const [copiedId, setCopiedId] = useState(false);
+  const [wdAmount, setWdAmount] = useState('');
+  const [wdUpiId, setWdUpiId] = useState('');
+  const [wdHolder, setWdHolder] = useState('');
+  const [wdBusy, setWdBusy] = useState(false);
+  const [wdStatus, setWdStatus] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  async function handleWithdrawSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!onRequestWithdrawal) return;
+    setWdStatus(null);
+    const parsedAmount = Number(wdAmount);
+    const cleanUpi = wdUpiId.trim();
+    const cleanHolder = wdHolder.trim();
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      setWdStatus({ type: 'err', text: 'Enter a valid withdrawal amount.' });
+      return;
+    }
+    if (parsedAmount < minWithdrawal) {
+      setWdStatus({
+        type: 'err',
+        text: `Minimum withdrawal is ${formatINR(minWithdrawal)}.`,
+      });
+      return;
+    }
+    if (parsedAmount > walletBalance) {
+      setWdStatus({ type: 'err', text: 'Withdrawal amount exceeds available wallet balance.' });
+      return;
+    }
+    if (!/^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64}$/.test(cleanUpi)) {
+      setWdStatus({ type: 'err', text: 'Enter a valid UPI ID (e.g. yourname@ybl).' });
+      return;
+    }
+    setWdBusy(true);
+    try {
+      await onRequestWithdrawal({
+        amount: Math.round(parsedAmount * 100) / 100,
+        upiId: cleanUpi,
+        accountHolder: cleanHolder,
+      });
+      setWdAmount('');
+      setWdUpiId('');
+      setWdHolder('');
+      setWdStatus({
+        type: 'ok',
+        text: 'Withdrawal request submitted. Admin will process your UPI payout shortly.',
+      });
+    } catch (err) {
+      setWdStatus({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to submit withdrawal request.',
+      });
+    } finally {
+      setWdBusy(false);
+    }
+  }
 
   async function copyGuestId() {
     try {
@@ -524,6 +591,143 @@ export function MenuView({
           </button>
         </div>
       </section>
+
+      {/* Withdraw Funds Card */}
+      {onRequestWithdrawal && (
+        <section className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4 border-emerald-400/20">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold text-white">Withdraw Funds (UPI Payout)</h2>
+              <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                Available: {formatINR(walletBalance)} · Minimum Withdrawal: {formatINR(minWithdrawal)}
+              </p>
+            </div>
+            <div className="h-10 w-10 rounded-2xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center text-emerald-300 shrink-0">
+              <Banknote className="w-5 h-5" />
+            </div>
+          </div>
+
+          {wdStatus && (
+            <div
+              role={wdStatus.type === 'err' ? 'alert' : 'status'}
+              className={`rounded-2xl border p-3 text-xs sm:text-sm ${
+                wdStatus.type === 'ok'
+                  ? 'border-emerald-400/35 bg-emerald-500/12 text-emerald-100'
+                  : 'border-rose-400/40 bg-rose-500/12 text-rose-200'
+              }`}
+            >
+              {wdStatus.text}
+            </div>
+          )}
+
+          <form onSubmit={handleWithdrawSubmit} className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label htmlFor="wd-amount" className="block text-xs font-medium text-slate-300 mb-1">
+                  Amount (₹)
+                </label>
+                <input
+                  id="wd-amount"
+                  type="number"
+                  min={Math.max(1, minWithdrawal)}
+                  step="0.01"
+                  required
+                  value={wdAmount}
+                  onChange={(e) => setWdAmount(e.target.value)}
+                  placeholder={`Min ₹${minWithdrawal}`}
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="wd-upi" className="block text-xs font-medium text-slate-300 mb-1">
+                  Your UPI ID
+                </label>
+                <input
+                  id="wd-upi"
+                  type="text"
+                  required
+                  value={wdUpiId}
+                  onChange={(e) => setWdUpiId(e.target.value)}
+                  placeholder="name@ybl"
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="wd-holder" className="block text-xs font-medium text-slate-300 mb-1">
+                  Account Holder Name
+                </label>
+                <input
+                  id="wd-holder"
+                  type="text"
+                  maxLength={80}
+                  value={wdHolder}
+                  onChange={(e) => setWdHolder(e.target.value)}
+                  placeholder="Full Name"
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm"
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={wdBusy || walletBalance < Math.max(1, minWithdrawal)}
+              className="w-full min-h-[46px] rounded-2xl border border-emerald-400/45 bg-emerald-600/25 hover:bg-emerald-600/38 text-sm font-bold text-emerald-100 inline-flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Send className="w-4 h-4" />
+              {wdBusy
+                ? 'Submitting...'
+                : walletBalance < Math.max(1, minWithdrawal)
+                  ? `Need at least ${formatINR(minWithdrawal)} to withdraw`
+                  : 'Request UPI Withdrawal'}
+            </button>
+          </form>
+
+          {withdrawals.length > 0 && (
+            <div className="pt-3 border-t border-violet-300/14 space-y-2">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-slate-200">Recent Withdrawals</p>
+                <span className="text-[11px] text-slate-400 tabular-nums">{withdrawals.length} requests</span>
+              </div>
+              <div className="divide-y divide-violet-300/10 max-h-56 overflow-y-auto pr-1">
+                {withdrawals.slice(0, 10).map((wd) => (
+                  <div key={wd.id} className="py-2.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs sm:text-sm font-medium text-white font-mono truncate">
+                        {wd.upiId} {wd.accountHolder ? `· ${wd.accountHolder}` : ''}
+                      </p>
+                      <p className="text-[11px] text-slate-400 tabular-nums">
+                        {wd.id} · {formatDateTime(wd.createdAt)}
+                      </p>
+                      {wd.adminNote && (
+                        <p className="text-[11px] text-slate-300 mt-0.5">{wd.adminNote}</p>
+                      )}
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="font-mono text-sm font-bold text-white tabular-nums">
+                        {formatINR(wd.amount)}
+                      </p>
+                      <span
+                        className={`text-[11px] font-semibold capitalize ${
+                          wd.status === 'approved'
+                            ? 'text-emerald-300'
+                            : wd.status === 'rejected'
+                              ? 'text-rose-300'
+                              : 'text-amber-300'
+                        }`}
+                      >
+                        {wd.status === 'approved'
+                          ? 'Paid'
+                          : wd.status === 'rejected'
+                            ? 'Rejected & Refunded'
+                            : 'Pending'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Wallet Ledger */}
       <section className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4">

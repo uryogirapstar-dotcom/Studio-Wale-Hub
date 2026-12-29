@@ -10,10 +10,11 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDocFromServer, initializeFirestore } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, initializeFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const ADMIN_OWNER_EMAIL = 'uryogirapstar@gmail.com';
+export const ADMIN_OWNER_UID = 'jY9DlkSXGySjEMxETXsBPmZtc313';
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIREBASE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
 export const FIREBASE_AUTH_DOMAIN = firebaseConfig.authDomain;
@@ -31,9 +32,28 @@ export const db = initializeFirestore(
 export const auth = getAuth(app);
 
 // Persist Firebase Auth session across reloads and standalone APK restarts
-void setPersistence(auth, browserLocalPersistence).catch(() => {
+const authPersistencePromise = setPersistence(auth, browserLocalPersistence).catch(() => {
   // Ignore persistence fallback errors in restricted private browsing modes
 });
+
+export async function waitForAuthReady(): Promise<User | null> {
+  await authPersistencePromise;
+  if (typeof auth.authStateReady === 'function') {
+    await auth.authStateReady();
+  }
+  return auth.currentUser;
+}
+
+export function getResolvedUserEmail(user: User | null | undefined): string {
+  if (!user) return '';
+  if (typeof user.email === 'string' && user.email.trim()) {
+    return user.email.trim();
+  }
+  const providerEmail = user.providerData?.find(
+    (p) => typeof p?.email === 'string' && p.email.trim().length > 0,
+  )?.email;
+  return providerEmail ? providerEmail.trim() : '';
+}
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({
@@ -72,16 +92,18 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null,
 ): never {
+  const activeUser = auth.currentUser;
+  const resolvedEmail = getResolvedUserEmail(activeUser);
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: activeUser?.uid ?? null,
+      email: resolvedEmail || null,
+      emailVerified: activeUser?.emailVerified ?? null,
+      isAnonymous: activeUser?.isAnonymous ?? null,
+      tenantId: activeUser?.tenantId ?? null,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        activeUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -135,21 +157,30 @@ export function formatFirebaseErrorMessage(error: unknown): string {
 
   const parsedInfo = tryParseFirestoreErrorInfo(rawMessage);
   if (parsedInfo) {
-    const activeEmail = parsedInfo.authInfo?.email || '';
+    const providerEmail =
+      parsedInfo.authInfo?.providerInfo?.find((p) => typeof p?.email === 'string' && p.email)?.email ||
+      '';
+    const activeEmail = parsedInfo.authInfo?.email || providerEmail;
+    const activeUid = parsedInfo.authInfo?.userId || '';
     const isVerified = parsedInfo.authInfo?.emailVerified === true;
     const targetPath = parsedInfo.path || 'Firestore';
-    if (!activeEmail) {
+    if (!activeUid && !activeEmail) {
       return `Please sign in with your Owner Google Account (${ADMIN_OWNER_EMAIL}) to access ${targetPath}.`;
     }
-    if (activeEmail.toLowerCase() !== ADMIN_OWNER_EMAIL.toLowerCase()) {
+    if (
+      activeUid !== ADMIN_OWNER_UID &&
+      activeEmail &&
+      activeEmail.toLowerCase() !== ADMIN_OWNER_EMAIL.toLowerCase()
+    ) {
       return `Access denied: you are signed in as ${activeEmail}, but only ${ADMIN_OWNER_EMAIL} has Admin access. Sign out and choose ${ADMIN_OWNER_EMAIL}.`;
     }
-    if (!isVerified) {
-      return `Your Google account (${activeEmail}) email is not marked verified. Please sign out and sign in again with Google.`;
+    if (activeUid !== ADMIN_OWNER_UID && !isVerified) {
+      return `Your Google account (${activeEmail || activeUid}) email is not marked verified. Please sign out and sign in again with Google.`;
     }
-    const uid = parsedInfo.authInfo?.userId || 'none';
+    const uidLabel = activeUid || 'none';
+    const emailLabel = activeEmail || ADMIN_OWNER_EMAIL;
     const shortErr = parsedInfo.error ? ` (${parsedInfo.error})` : '';
-    return `Firestore denied ${parsedInfo.operationType} on ${targetPath} for ${activeEmail} [uid:${uid}]${shortErr}. Tap Sign Out, then sign in again with ${ADMIN_OWNER_EMAIL}.`;
+    return `Firestore denied ${parsedInfo.operationType} on ${targetPath} for ${emailLabel} [uid:${uidLabel}]${shortErr}. Tap Sign Out, then sign in again with ${ADMIN_OWNER_EMAIL}.`;
   }
 
   if (code === 'auth/unauthorized-domain' || rawMessage.includes('auth/unauthorized-domain')) {
@@ -179,11 +210,15 @@ export function formatFirebaseErrorMessage(error: unknown): string {
     return 'Network error while connecting to Google Sign-In. Check your internet connection and retry.';
   }
   if (rawMessage.includes('permission-denied') || rawMessage.includes('Missing or insufficient permissions')) {
-    const email = auth.currentUser?.email;
-    if (email && email.toLowerCase() !== ADMIN_OWNER_EMAIL.toLowerCase()) {
+    const activeUser = auth.currentUser;
+    const email = getResolvedUserEmail(activeUser);
+    if (activeUser && activeUser.uid !== ADMIN_OWNER_UID && email && email.toLowerCase() !== ADMIN_OWNER_EMAIL.toLowerCase()) {
       return `Access denied: signed in as ${email}. Only ${ADMIN_OWNER_EMAIL} can save Admin data.`;
     }
-    return `Permission denied by Firestore rules. Sign out and sign in again with the verified owner account (${ADMIN_OWNER_EMAIL}).`;
+    if (activeUser) {
+      return `Firestore denied write for ${email || ADMIN_OWNER_EMAIL} [uid:${activeUser.uid}]. Tap Sign Out, then sign in again with ${ADMIN_OWNER_EMAIL}.`;
+    }
+    return `Permission denied by Firestore rules. Sign in with the verified owner account (${ADMIN_OWNER_EMAIL}).`;
   }
   return rawMessage || 'Google Sign-In failed. Please try again.';
 }
@@ -203,29 +238,126 @@ export async function testConnection(): Promise<void> {
 
 void testConnection();
 
+export interface AdminCloudAccessStatus {
+  signedIn: boolean;
+  email: string;
+  uid: string;
+  emailVerified: boolean;
+  hasAdminClaim: boolean;
+  hasAdminRoleDoc: boolean;
+  isOwnerEmail: boolean;
+  isAuthorized: boolean;
+}
+
 export function isVerifiedOwner(user: User | null): boolean {
-  if (!user || !user.emailVerified || !user.email) return false;
-  return user.email.toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase();
+  if (!user) return false;
+  if (user.uid === ADMIN_OWNER_UID) return true;
+  const email = getResolvedUserEmail(user);
+  if (!user.emailVerified || !email) return false;
+  return email.toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase();
+}
+
+async function checkAdminClaimOrRoleDoc(user: User, forceRefresh: boolean): Promise<{
+  hasAdminClaim: boolean;
+  hasAdminRoleDoc: boolean;
+  tokenEmail: string;
+  tokenEmailVerified: boolean;
+}> {
+  let hasAdminClaim = false;
+  let tokenEmail = '';
+  let tokenEmailVerified = false;
+  try {
+    const tokenResult = await user.getIdTokenResult(forceRefresh);
+    hasAdminClaim =
+      tokenResult.claims?.admin === true || tokenResult.claims?.role === 'admin';
+    if (typeof tokenResult.claims?.email === 'string') {
+      tokenEmail = tokenResult.claims.email;
+    }
+    tokenEmailVerified = tokenResult.claims?.email_verified === true;
+  } catch {
+    hasAdminClaim = false;
+  }
+
+  let hasAdminRoleDoc = false;
+  try {
+    const roleSnap = await getDoc(doc(db, 'admins', user.uid));
+    hasAdminRoleDoc = roleSnap.exists() && roleSnap.data()?.role === 'admin';
+  } catch {
+    hasAdminRoleDoc = false;
+  }
+
+  return { hasAdminClaim, hasAdminRoleDoc, tokenEmail, tokenEmailVerified };
+}
+
+export async function verifyAdminCloudAccess(forceRefresh = true): Promise<AdminCloudAccessStatus> {
+  const user = await waitForAuthReady();
+  if (!user) {
+    return {
+      signedIn: false,
+      email: '',
+      uid: '',
+      emailVerified: false,
+      hasAdminClaim: false,
+      hasAdminRoleDoc: false,
+      isOwnerEmail: false,
+      isAuthorized: false,
+    };
+  }
+  const { hasAdminClaim, hasAdminRoleDoc, tokenEmail, tokenEmailVerified } =
+    await checkAdminClaimOrRoleDoc(user, forceRefresh);
+  const resolvedEmail = getResolvedUserEmail(user) || tokenEmail;
+  const emailVerified = Boolean(user.emailVerified || tokenEmailVerified);
+  const isOwnerEmail =
+    user.uid === ADMIN_OWNER_UID ||
+    (emailVerified && resolvedEmail.toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase());
+  return {
+    signedIn: true,
+    email: resolvedEmail || ADMIN_OWNER_EMAIL,
+    uid: user.uid,
+    emailVerified,
+    hasAdminClaim,
+    hasAdminRoleDoc,
+    isOwnerEmail,
+    isAuthorized: hasAdminClaim || hasAdminRoleDoc || isOwnerEmail,
+  };
+}
+
+export async function isAuthorizedAdminUser(
+  user: User | null,
+  forceRefresh = false,
+): Promise<boolean> {
+  if (!user) return false;
+  if (isVerifiedOwner(user)) return true;
+  const { hasAdminClaim, hasAdminRoleDoc, tokenEmail, tokenEmailVerified } =
+    await checkAdminClaimOrRoleDoc(user, forceRefresh);
+  const tokenIsOwner =
+    tokenEmailVerified && tokenEmail.toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase();
+  return hasAdminClaim || hasAdminRoleDoc || tokenIsOwner;
 }
 
 export async function ensureFreshOwnerToken(forceRefresh = false): Promise<User> {
-  if (typeof auth.authStateReady === 'function') {
-    await auth.authStateReady();
-  }
-  const user = auth.currentUser;
+  const user = await waitForAuthReady();
   if (!user) {
     throw new Error(`Sign in with your verified Owner Google Account (${ADMIN_OWNER_EMAIL}) to sync Firestore.`);
   }
-  if (!user.emailVerified) {
-    throw new Error(`Your Google Account (${user.email || 'unknown'}) email is not verified. Sign in again with Google.`);
+  if (isVerifiedOwner(user)) {
+    await user.getIdToken(forceRefresh);
+    return user;
   }
-  if (!isVerifiedOwner(user)) {
-    throw new Error(
-      `Access denied: signed in as ${user.email || 'another account'}. Sign out and sign in with ${ADMIN_OWNER_EMAIL}.`,
-    );
+  const { hasAdminClaim, hasAdminRoleDoc, tokenEmail, tokenEmailVerified } =
+    await checkAdminClaimOrRoleDoc(user, forceRefresh);
+  const tokenIsOwner =
+    tokenEmailVerified && tokenEmail.toLowerCase() === ADMIN_OWNER_EMAIL.toLowerCase();
+  if (hasAdminClaim || hasAdminRoleDoc || tokenIsOwner) {
+    return user;
   }
-  await user.getIdToken(forceRefresh);
-  return user;
+  const resolvedEmail = getResolvedUserEmail(user) || tokenEmail;
+  if (!user.emailVerified && !tokenEmailVerified) {
+    throw new Error(`Your Google Account (${resolvedEmail || user.uid}) email is not verified. Sign in again with Google.`);
+  }
+  throw new Error(
+    `Access denied: signed in as ${resolvedEmail || 'another account'} [uid:${user.uid}]. Sign out and sign in with ${ADMIN_OWNER_EMAIL}, or assign role 'admin' in /admins/${user.uid}.`,
+  );
 }
 
 function isInsideIframe(): boolean {

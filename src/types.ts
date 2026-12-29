@@ -11,6 +11,29 @@ export type OrderStatus =
 
 export type PaymentStatus = 'pending' | 'approved' | 'rejected';
 
+export type WithdrawalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface WithdrawalRequestRecord {
+  id: string;
+  guestId: string;
+  amount: number;
+  upiId: string;
+  accountHolder: string;
+  status: WithdrawalStatus;
+  adminNote: string;
+  createdAt: string;
+  reviewedAt: string | null;
+}
+
+export interface BroadcastNotification {
+  id: string;
+  title: string;
+  message: string;
+  level: 'info' | 'promo' | 'alert';
+  active: boolean;
+  createdAt: string;
+}
+
 export interface ServiceItem {
   id: string;
   platform: PlatformCategory;
@@ -62,6 +85,8 @@ export interface PaymentRequestRecord {
   senderNote: string;
   status: PaymentStatus;
   adminNote: string;
+  gatewayTxnId?: string;
+  source?: 'manual' | 'webhook';
   createdAt: string;
   reviewedAt: string | null;
 }
@@ -149,6 +174,7 @@ export interface AppSettingsDoc {
   appControl?: AppControlSettings;
   supportSettings?: CloudSupportSettings;
   referralSettings?: CloudReferralSettings;
+  broadcastNotification?: BroadcastNotification;
   updatedAt?: unknown;
   updatedBy?: string;
 }
@@ -168,6 +194,7 @@ export interface CloudAdminSnapshotData {
   users: AdminCustomerRow[];
   orders: OrderRecord[];
   payments: PaymentRequestRecord[];
+  withdrawals?: WithdrawalRequestRecord[];
   tickets: SupportTicketRecord[];
   referrals: ReferralRecord[];
   meta: CloudAdminMeta | null;
@@ -176,6 +203,9 @@ export interface CloudAdminSnapshotData {
 export interface GuestAccountSummary {
   guestId: string;
   walletBalance: number;
+  coinBalance?: number;
+  blocked?: boolean;
+  blockedReason?: string;
   createdAt: string;
   displayName?: string;
   username?: string;
@@ -260,6 +290,7 @@ export interface GuestDashboardResponse {
   guest: GuestAccountSummary;
   orders: OrderRecord[];
   payments: PaymentRequestRecord[];
+  withdrawals?: WithdrawalRequestRecord[];
   transactions: WalletTransaction[];
 }
 
@@ -277,15 +308,22 @@ export interface AdminCustomerRow {
   contactPhone?: string;
   hasProfilePassword?: boolean;
   walletBalance: number;
+  coinBalance?: number;
+  blocked?: boolean;
+  blockedReason?: string;
   orderCount: number;
   pendingPayments: number;
+  lastActiveAt?: string;
   createdAt: string;
 }
 
 export interface AdminOverviewResponse {
   stats: {
     totalCustomers: number;
+    activeCustomers?: number;
+    blockedCustomers?: number;
     pendingPayments: number;
+    pendingWithdrawals?: number;
     pendingOrders: number;
     openTickets: number;
     totalWalletLiability: number;
@@ -293,13 +331,17 @@ export interface AdminOverviewResponse {
     totalReferralPayouts: number;
   };
   paymentSettings: PaymentSettings;
+  paymentRules?: PaymentRules;
   supportSettings: SupportSettings;
   referralSettings: ReferralSettings;
+  broadcastNotification?: BroadcastNotification;
   services: ServiceItem[];
   payments: PaymentRequestRecord[];
+  withdrawals?: WithdrawalRequestRecord[];
   orders: OrderRecord[];
   tickets: SupportTicketRecord[];
   referrals: ReferralRecord[];
+  transactions?: WalletTransaction[];
   customers: AdminCustomerRow[];
 }
 

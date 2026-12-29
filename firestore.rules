@@ -29,9 +29,33 @@ service cloud.firestore {
         && request.auth.token.get('email_verified', false) == true;
     }
 
-    function isAdmin() {
+    function hasAdminClaim() {
+      return isSignedIn()
+        && (
+          request.auth.token.get('admin', false) == true
+          || request.auth.token.get('role', '') == 'admin'
+        );
+    }
+
+    function isOwnerUid() {
+      return isSignedIn()
+        && request.auth.uid == 'jY9DlkSXGySjEMxETXsBPmZtc313';
+    }
+
+    function isVerifiedOwnerEmail() {
       return isVerifiedEmail()
         && request.auth.token.get('email', '').lower() == 'uryogirapstar@gmail.com';
+    }
+
+    function hasAdminRoleDoc() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && (hasAdminClaim() || hasAdminRoleDoc() || isVerifiedOwnerEmail() || isOwnerUid());
     }
 
     function isValidBankDetails(bank) {
@@ -152,9 +176,22 @@ service cloud.firestore {
         && ref.minDepositForBonus is number && ref.minDepositForBonus >= 1 && ref.minDepositForBonus <= 1000000;
     }
 
+    function isValidBroadcastNotification(notif) {
+      return notif is map
+        && notif.keys().hasAll(['id', 'title', 'message', 'level', 'active', 'createdAt'])
+        && notif.keys().hasOnly(['id', 'title', 'message', 'level', 'active', 'createdAt'])
+        && notif.id is string && notif.id.size() <= 80
+        && (notif.id == '' || notif.id.matches('^[a-zA-Z0-9_\\-]+$'))
+        && notif.title is string && notif.title.size() <= 120
+        && notif.message is string && notif.message.size() <= 500
+        && notif.level in ['info', 'promo', 'alert']
+        && notif.active is bool
+        && notif.createdAt is string && notif.createdAt.size() <= 40;
+    }
+
     function isValidAppSettings(data) {
       return data.upiId is string && data.upiId.size() <= 120
-        && (data.upiId == '' || data.upiId.matches('^[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z0-9]{2,64}$'))
+        && (data.upiId == '' || data.upiId.matches('^[a-zA-Z0-9._\\-]{2,256}@[a-zA-Z0-9.\\-]{2,64}$'))
         && data.accountLabel is string && data.accountLabel.size() >= 1 && data.accountLabel.size() <= 80
         && data.qrImageUrl is string && data.qrImageUrl.size() <= 2000
         && (
@@ -173,6 +210,7 @@ service cloud.firestore {
         && (!('appControl' in data) || isValidAppControl(data.appControl))
         && (!('supportSettings' in data) || isValidSupportSettings(data.supportSettings))
         && (!('referralSettings' in data) || isValidReferralSettings(data.referralSettings))
+        && (!('broadcastNotification' in data) || isValidBroadcastNotification(data.broadcastNotification))
         && data.updatedAt == request.time
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
         && data.updatedBy == request.auth.uid;
@@ -186,6 +224,10 @@ service cloud.firestore {
         && data.contactPhone is string && data.contactPhone.size() <= 24
         && data.hasProfilePassword is bool
         && data.walletBalance is number && data.walletBalance >= 0 && data.walletBalance <= 1000000000
+        && (!('coinBalance' in data) || (data.coinBalance is number && data.coinBalance >= 0 && data.coinBalance <= 1000000000))
+        && (!('blocked' in data) || data.blocked is bool)
+        && (!('blockedReason' in data) || (data.blockedReason is string && data.blockedReason.size() <= 200))
+        && (!('lastActiveAt' in data) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 40))
         && data.orderCount is number && data.orderCount >= 0 && data.orderCount <= 1000000
         && data.pendingPayments is number && data.pendingPayments >= 0 && data.pendingPayments <= 1000000
         && data.createdAt is string && data.createdAt.size() <= 40
@@ -221,6 +263,23 @@ service cloud.firestore {
         && data.amount is number && data.amount > 0 && data.amount <= 1000000000
         && data.utrReference is string && data.utrReference.size() <= 100
         && data.senderNote is string && data.senderNote.size() <= 300
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.adminNote is string && data.adminNote.size() <= 400
+        && (!('gatewayTxnId' in data) || (data.gatewayTxnId is string && data.gatewayTxnId.size() <= 100))
+        && (!('source' in data) || data.source in ['manual', 'webhook'])
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.reviewedAt is string && data.reviewedAt.size() <= 40
+        && data.syncedAt == request.time
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidAdminWithdrawal(data) {
+      return data.id is string && data.id.size() >= 1 && data.id.size() <= 80 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.guestId is string && data.guestId.size() >= 1 && data.guestId.size() <= 40 && data.guestId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.amount is number && data.amount > 0 && data.amount <= 1000000000
+        && data.upiId is string && data.upiId.size() <= 120
+        && data.accountHolder is string && data.accountHolder.size() <= 100
         && data.status in ['pending', 'approved', 'rejected']
         && data.adminNote is string && data.adminNote.size() <= 400
         && data.createdAt is string && data.createdAt.size() <= 40
@@ -278,7 +337,7 @@ service cloud.firestore {
 
     // ---- Admin role lookup (never writable from client) ----
     match /admins/{adminUid} {
-      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || hasAdminClaim() || isVerifiedOwnerEmail() || isOwnerUid());
       allow list, create, update, delete: if false;
     }
 
@@ -316,8 +375,8 @@ service cloud.firestore {
         ])
         && incoming().keys().hasOnly([
           'guestId', 'displayName', 'username', 'contactEmail', 'contactPhone',
-          'hasProfilePassword', 'walletBalance', 'orderCount', 'pendingPayments',
-          'createdAt', 'syncedAt', 'updatedBy'
+          'hasProfilePassword', 'walletBalance', 'coinBalance', 'blocked', 'blockedReason',
+          'orderCount', 'pendingPayments', 'lastActiveAt', 'createdAt', 'syncedAt', 'updatedBy'
         ])
         && isValidAdminUser(incoming())
         && isAdmin();
@@ -327,8 +386,8 @@ service cloud.firestore {
         && isValidAdminUser(incoming())
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'displayName', 'username', 'contactEmail', 'contactPhone',
-          'hasProfilePassword', 'walletBalance', 'orderCount', 'pendingPayments',
-          'createdAt', 'syncedAt', 'updatedBy'
+          'hasProfilePassword', 'walletBalance', 'coinBalance', 'blocked', 'blockedReason',
+          'orderCount', 'pendingPayments', 'lastActiveAt', 'createdAt', 'syncedAt', 'updatedBy'
         ])
         && isAdmin();
 
@@ -381,7 +440,8 @@ service cloud.firestore {
         ])
         && incoming().keys().hasOnly([
           'id', 'guestId', 'amount', 'utrReference', 'senderNote',
-          'status', 'adminNote', 'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
+          'status', 'adminNote', 'gatewayTxnId', 'source',
+          'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
         ])
         && isValidAdminPayment(incoming())
         && isAdmin();
@@ -391,11 +451,42 @@ service cloud.firestore {
         && isValidAdminPayment(incoming())
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'guestId', 'amount', 'utrReference', 'senderNote',
-          'status', 'adminNote', 'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
+          'status', 'adminNote', 'gatewayTxnId', 'source',
+          'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
         ])
         && isAdmin();
 
       allow delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    // ---- Admin-Only Withdrawals ----
+    match /admin_withdrawals/{withdrawalId} {
+      allow get: if isValidId(withdrawalId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(withdrawalId)
+        && incoming().id == withdrawalId
+        && incoming().keys().hasAll([
+          'id', 'guestId', 'amount', 'upiId', 'accountHolder',
+          'status', 'adminNote', 'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'guestId', 'amount', 'upiId', 'accountHolder',
+          'status', 'adminNote', 'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
+        ])
+        && isValidAdminWithdrawal(incoming())
+        && isAdmin();
+
+      allow update: if isValidId(withdrawalId)
+        && incoming().id == withdrawalId
+        && isValidAdminWithdrawal(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'guestId', 'amount', 'upiId', 'accountHolder',
+          'status', 'adminNote', 'createdAt', 'reviewedAt', 'syncedAt', 'updatedBy'
+        ])
+        && isAdmin();
+
+      allow delete: if isValidId(withdrawalId) && isAdmin();
     }
 
     // ---- Admin-Only Support Tickets ----

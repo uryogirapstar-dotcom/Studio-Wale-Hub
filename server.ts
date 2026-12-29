@@ -27,6 +27,36 @@ type PlatformCategory = 'instagram' | 'facebook' | 'youtube';
 type ServiceQuality = 'normal' | 'best' | 'premium';
 type OrderStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'refunded';
 type PaymentStatus = 'pending' | 'approved' | 'rejected';
+type WithdrawalStatus = 'pending' | 'approved' | 'rejected';
+
+interface WithdrawalRequestRecord {
+  id: string;
+  guestId: string;
+  amount: number;
+  upiId: string;
+  accountHolder: string;
+  status: WithdrawalStatus;
+  adminNote: string;
+  createdAt: string;
+  reviewedAt: string | null;
+}
+
+interface PaymentRules {
+  minWithdrawal: number;
+  rewardCoinsPerAd: number;
+  dailyLoginCoins?: number;
+  dailyAdLimit?: number;
+  milestoneBonusCoins?: number;
+}
+
+interface BroadcastNotification {
+  id: string;
+  title: string;
+  message: string;
+  level: 'info' | 'promo' | 'alert';
+  active: boolean;
+  createdAt: string;
+}
 
 interface ServiceItem {
   id: string;
@@ -50,6 +80,10 @@ interface GuestRecord {
   keyHash: string;
   recoveryHash: string;
   walletBalance: number;
+  coinBalance?: number;
+  blocked?: boolean;
+  blockedReason?: string;
+  lastActiveAt?: string;
   displayName?: string;
   username?: string;
   contactEmail?: string;
@@ -104,6 +138,9 @@ function publicGuestSummary(guest: GuestRecord) {
   return {
     guestId: guest.guestId,
     walletBalance: roundMoney(guest.walletBalance),
+    coinBalance: Math.max(0, Math.round(guest.coinBalance ?? 0)),
+    blocked: Boolean(guest.blocked),
+    blockedReason: guest.blockedReason || '',
     createdAt: guest.createdAt,
     displayName: guest.displayName || '',
     username: guest.username || '',
@@ -168,6 +205,8 @@ interface PaymentRequestRecord {
   senderNote: string;
   status: PaymentStatus;
   adminNote: string;
+  gatewayTxnId?: string;
+  source?: 'manual' | 'webhook';
   createdAt: string;
   reviewedAt: string | null;
 }
@@ -191,12 +230,15 @@ interface DatabaseSchema {
     updatedAt: string | null;
   };
   paymentSettings: StoredPaymentSettings;
+  paymentRules: PaymentRules;
   supportSettings: SupportSettings;
   referralSettings: ReferralSettings;
+  broadcastNotification: BroadcastNotification;
   services: ServiceItem[];
   guests: GuestRecord[];
   orders: OrderRecord[];
   payments: PaymentRequestRecord[];
+  withdrawals: WithdrawalRequestRecord[];
   transactions: WalletTransaction[];
   tickets: SupportTicketRecord[];
   referrals: ReferralRecord[];
@@ -511,10 +553,26 @@ function createInitialDb(): DatabaseSchema {
       minDepositForBonus: 50,
       updatedAt: ts,
     },
+    paymentRules: {
+      minWithdrawal: 50,
+      rewardCoinsPerAd: 15,
+      dailyLoginCoins: 20,
+      dailyAdLimit: 10,
+      milestoneBonusCoins: 100,
+    },
+    broadcastNotification: {
+      id: '',
+      title: '',
+      message: '',
+      level: 'info',
+      active: false,
+      createdAt: '',
+    },
     services: createDefaultServices(),
     guests: [],
     orders: [],
     payments: [],
+    withdrawals: [],
     transactions: [],
     tickets: [],
     referrals: [],
@@ -559,6 +617,27 @@ function loadDb(): DatabaseSchema {
       ? parsed.paymentSettings
       : fallback.paymentSettings;
 
+  const paymentRules: PaymentRules =
+    parsed.paymentRules && typeof parsed.paymentRules === 'object'
+      ? {
+          minWithdrawal: Number.isFinite(Number(parsed.paymentRules.minWithdrawal))
+            ? Math.max(0, roundMoney(Number(parsed.paymentRules.minWithdrawal)))
+            : fallback.paymentRules.minWithdrawal,
+          rewardCoinsPerAd: Number.isFinite(Number(parsed.paymentRules.rewardCoinsPerAd))
+            ? Math.max(0, Math.round(Number(parsed.paymentRules.rewardCoinsPerAd)))
+            : fallback.paymentRules.rewardCoinsPerAd,
+          dailyLoginCoins: Number.isFinite(Number(parsed.paymentRules.dailyLoginCoins))
+            ? Math.max(0, Math.round(Number(parsed.paymentRules.dailyLoginCoins)))
+            : fallback.paymentRules.dailyLoginCoins,
+          dailyAdLimit: Number.isFinite(Number(parsed.paymentRules.dailyAdLimit))
+            ? Math.max(0, Math.round(Number(parsed.paymentRules.dailyAdLimit)))
+            : fallback.paymentRules.dailyAdLimit,
+          milestoneBonusCoins: Number.isFinite(Number(parsed.paymentRules.milestoneBonusCoins))
+            ? Math.max(0, Math.round(Number(parsed.paymentRules.milestoneBonusCoins)))
+            : fallback.paymentRules.milestoneBonusCoins,
+        }
+      : fallback.paymentRules;
+
   const supportSettings: SupportSettings =
     parsed.supportSettings && typeof parsed.supportSettings === 'object'
       ? parsed.supportSettings
@@ -568,6 +647,22 @@ function loadDb(): DatabaseSchema {
     parsed.referralSettings && typeof parsed.referralSettings === 'object'
       ? parsed.referralSettings
       : fallback.referralSettings;
+
+  const broadcastNotification: BroadcastNotification =
+    parsed.broadcastNotification && typeof parsed.broadcastNotification === 'object'
+      ? {
+          id: sanitizeText(parsed.broadcastNotification.id, 80),
+          title: sanitizeText(parsed.broadcastNotification.title, 120),
+          message: sanitizeText(parsed.broadcastNotification.message, 500),
+          level:
+            parsed.broadcastNotification.level === 'promo' ||
+            parsed.broadcastNotification.level === 'alert'
+              ? parsed.broadcastNotification.level
+              : 'info',
+          active: Boolean(parsed.broadcastNotification.active),
+          createdAt: sanitizeText(parsed.broadcastNotification.createdAt, 40),
+        }
+      : fallback.broadcastNotification;
 
   const nowMs = Date.now();
   const validAdminSessions = Array.isArray(parsed.adminSessions)
@@ -589,12 +684,15 @@ function loadDb(): DatabaseSchema {
         : fallback.recoveryPepper,
     admin: parsed.admin && typeof parsed.admin === 'object' ? parsed.admin : fallback.admin,
     paymentSettings,
+    paymentRules,
     supportSettings,
     referralSettings,
+    broadcastNotification,
     services,
     guests,
     orders: rawOrders,
     payments: Array.isArray(parsed.payments) ? parsed.payments : [],
+    withdrawals: Array.isArray(parsed.withdrawals) ? parsed.withdrawals : [],
     transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
     tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
     referrals: Array.isArray(parsed.referrals) ? parsed.referrals : [],
@@ -804,10 +902,20 @@ function authenticateGuest(req: Request): GuestRecord | null {
   return guest;
 }
 
+function blockedMessage(guest: GuestRecord): string {
+  return guest.blockedReason
+    ? `Account suspended: ${guest.blockedReason}`
+    : 'Your account has been suspended by the administrator.';
+}
+
 function requireGuest(req: Request, res: Response, next: NextFunction): void {
   const guest = authenticateGuest(req);
   if (!guest) {
     res.status(401).json({ error: 'Valid guest session required.' });
+    return;
+  }
+  if (guest.blocked) {
+    res.status(403).json({ error: blockedMessage(guest) });
     return;
   }
   (req as Request & { guest: GuestRecord }).guest = guest;
@@ -899,7 +1007,14 @@ function sanitizeText(value: unknown, maxLen: number): string {
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
-app.use(express.json({ limit: '4mb' }));
+app.use(
+  express.json({
+    limit: '4mb',
+    verify: (req, _res, buf) => {
+      (req as Request & { rawBody?: Buffer }).rawBody = buf;
+    },
+  }),
+);
 
 // Baseline security headers
 app.use((_req, res, next) => {
@@ -908,14 +1023,16 @@ app.use((_req, res, next) => {
   next();
 });
 
-// Public catalog, payment QR info, support info & referral info
+// Public catalog, payment QR info, support info, rules, broadcast & referral info
 app.get('/api/bootstrap', (_req, res) => {
   const activeServices = db.services.filter((s) => s.active);
   res.json({
     services: activeServices,
     paymentSettings: publicPaymentSettings(),
+    paymentRules: db.paymentRules,
     supportSettings: db.supportSettings,
     referralSettings: db.referralSettings,
+    broadcastNotification: db.broadcastNotification,
   });
 });
 
@@ -950,6 +1067,10 @@ app.get('/api/payment-qr/image', (_req, res) => {
 app.post('/api/guest/init', (req, res) => {
   const existingGuest = authenticateGuest(req);
   if (existingGuest) {
+    if (existingGuest.blocked) {
+      res.status(403).json({ error: blockedMessage(existingGuest) });
+      return;
+    }
     res.json({
       reused: true,
       guest: publicGuestSummary(existingGuest),
@@ -967,6 +1088,10 @@ app.post('/api/guest/init', (req, res) => {
     keyHash: sha256Hex(guestKey),
     recoveryHash: hashRecoveryCode(recoveryCode),
     walletBalance: 0,
+    coinBalance: 0,
+    blocked: false,
+    blockedReason: '',
+    lastActiveAt: ts,
     displayName: '',
     username: '',
     contactHint: '',
@@ -1009,10 +1134,15 @@ app.post('/api/guest/recover', (req, res) => {
     res.status(404).json({ error: 'No account matched that recovery code.' });
     return;
   }
+  if (guest.blocked) {
+    res.status(403).json({ error: blockedMessage(guest) });
+    return;
+  }
 
   // Rotate device key on recovery so reinstalled device gets a fresh key
   const newGuestKey = crypto.randomBytes(32).toString('hex');
   guest.keyHash = sha256Hex(newGuestKey);
+  guest.lastActiveAt = nowIso();
   guest.updatedAt = nowIso();
   saveDb(db);
 
@@ -1135,9 +1265,14 @@ app.post('/api/guest/login', (req, res) => {
     res.status(401).json({ error: 'Invalid Mobile Number / Gmail ID or password.' });
     return;
   }
+  if (guest.blocked) {
+    res.status(403).json({ error: blockedMessage(guest) });
+    return;
+  }
 
   const newGuestKey = crypto.randomBytes(32).toString('hex');
   guest.keyHash = sha256Hex(newGuestKey);
+  guest.lastActiveAt = nowIso();
   guest.updatedAt = nowIso();
   saveDb(db);
 
@@ -1150,11 +1285,20 @@ app.post('/api/guest/login', (req, res) => {
 // Guest dashboard (strictly scoped to authenticated guestId)
 app.get('/api/guest/me', requireGuest, (req, res) => {
   const guest = (req as Request & { guest: GuestRecord }).guest;
+  const now = nowIso();
+  const prevActive = guest.lastActiveAt ? new Date(guest.lastActiveAt).getTime() : 0;
+  if (!Number.isFinite(prevActive) || Date.now() - prevActive > 5 * 60 * 1000) {
+    guest.lastActiveAt = now;
+    saveDb(db);
+  }
   const orders = db.orders
     .filter((o) => o.guestId === guest.guestId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const payments = db.payments
     .filter((p) => p.guestId === guest.guestId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const withdrawals = db.withdrawals
+    .filter((w) => w.guestId === guest.guestId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const transactions = db.transactions
     .filter((t) => t.guestId === guest.guestId)
@@ -1164,8 +1308,24 @@ app.get('/api/guest/me', requireGuest, (req, res) => {
     guest: publicGuestSummary(guest),
     orders,
     payments,
+    withdrawals,
     transactions,
   });
+});
+
+// Sync client reward coin balance safely (so Admin Panel displays & adjusts real coins)
+app.post('/api/guest/coins', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const rawBalance = Number(req.body?.coinBalance);
+  if (!Number.isFinite(rawBalance) || rawBalance < 0 || rawBalance > 1000000000) {
+    res.status(400).json({ error: 'Invalid coin balance.' });
+    return;
+  }
+  guest.coinBalance = Math.round(rawBalance);
+  guest.lastActiveAt = nowIso();
+  guest.updatedAt = nowIso();
+  saveDb(db);
+  res.json({ coinBalance: guest.coinBalance });
 });
 
 // Rotate recovery code for current authenticated guest
@@ -1302,6 +1462,59 @@ app.post('/api/referrals/apply', requireGuest, (req, res) => {
   });
 });
 
+// Helper: award referral commission safely after verified deposit credit
+function applyReferralBonusIfEligible(
+  guest: GuestRecord,
+  creditAmount: number,
+  paymentId: string,
+  ts: string,
+): void {
+  if (
+    !db.referralSettings.enabled ||
+    db.referralSettings.commissionPercent <= 0 ||
+    creditAmount < db.referralSettings.minDepositForBonus ||
+    !guest.referredByGuestId
+  ) {
+    return;
+  }
+  const referrer = db.guests.find((g) => g.guestId === guest.referredByGuestId);
+  if (!referrer || referrer.guestId === guest.guestId) return;
+  const bonus = roundMoney((creditAmount * db.referralSettings.commissionPercent) / 100);
+  if (bonus <= 0) return;
+
+  referrer.walletBalance = roundMoney(referrer.walletBalance + bonus);
+  referrer.updatedAt = ts;
+
+  let refRecord = db.referrals.find(
+    (r) => r.referrerGuestId === referrer.guestId && r.referredGuestId === guest.guestId,
+  );
+  if (!refRecord) {
+    refRecord = {
+      id: generateEntityId('REF'),
+      referrerGuestId: referrer.guestId,
+      referredGuestId: guest.guestId,
+      bonusEarned: 0,
+      qualifyingDeposits: 0,
+      createdAt: ts,
+      lastRewardAt: null,
+    };
+    db.referrals.push(refRecord);
+  }
+  refRecord.bonusEarned = roundMoney(refRecord.bonusEarned + bonus);
+  refRecord.qualifyingDeposits += 1;
+  refRecord.lastRewardAt = ts;
+
+  db.transactions.push({
+    id: generateEntityId('TXN'),
+    guestId: referrer.guestId,
+    type: 'credit',
+    amount: bonus,
+    reason: `Referral bonus (${db.referralSettings.commissionPercent}%) from ${guest.guestId}`,
+    referenceId: paymentId,
+    createdAt: ts,
+  });
+}
+
 // Customer Add Money request (NO automatic credit!)
 app.post('/api/payments', requireGuest, (req, res) => {
   const guest = (req as Request & { guest: GuestRecord }).guest;
@@ -1309,8 +1522,8 @@ app.post('/api/payments', requireGuest, (req, res) => {
   const utrReference = sanitizeText(req.body?.utrReference, 80).toUpperCase();
   const senderNote = sanitizeText(req.body?.senderNote, 240);
 
-  if (!Number.isFinite(amountNum) || amountNum < 1 || amountNum > 1000000000) {
-    res.status(400).json({ error: 'Enter an amount between ₹1 and ₹1,000,000,000.' });
+  if (!Number.isFinite(amountNum) || amountNum < 10 || amountNum > 1000000000) {
+    res.status(400).json({ error: 'Minimum deposit is ₹10. Enter an amount between ₹10 and ₹1,000,000,000.' });
     return;
   }
   const amount = roundMoney(amountNum);
@@ -1333,6 +1546,7 @@ app.post('/api/payments', requireGuest, (req, res) => {
     return;
   }
 
+  const ts = nowIso();
   const record: PaymentRequestRecord = {
     id: generateEntityId('PAY'),
     guestId: guest.guestId,
@@ -1341,10 +1555,12 @@ app.post('/api/payments', requireGuest, (req, res) => {
     senderNote,
     status: 'pending',
     adminNote: '',
-    createdAt: nowIso(),
+    source: 'manual',
+    createdAt: ts,
     reviewedAt: null,
   };
 
+  guest.lastActiveAt = ts;
   db.payments.push(record);
   saveDb(db);
 
@@ -1352,6 +1568,246 @@ app.post('/api/payments', requireGuest, (req, res) => {
     payment: record,
     walletBalance: roundMoney(guest.walletBalance),
   });
+});
+
+// Secure Payment Gateway Webhook (HMAC-SHA256 signature verified; never credits on unverified requests)
+app.post('/api/payments/webhook', (req, res) => {
+  const secret = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
+  if (!secret) {
+    res.status(503).json({ error: 'Payment webhook secret is not configured on the server.' });
+    return;
+  }
+
+  const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+  if (!rawBody || rawBody.length === 0) {
+    res.status(400).json({ error: 'Empty webhook payload.' });
+    return;
+  }
+
+  const sigHeader = String(
+    req.headers['x-webhook-signature'] ||
+      req.headers['x-razorpay-signature'] ||
+      req.headers['x-signature'] ||
+      '',
+  )
+    .trim()
+    .replace(/^sha256=/i, '');
+  if (!sigHeader || !/^[a-fA-F0-9]{64}$/.test(sigHeader)) {
+    res.status(401).json({ error: 'Invalid or missing webhook signature.' });
+    return;
+  }
+
+  const expectedHex = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+  const providedBuf = Buffer.from(sigHeader.toLowerCase(), 'hex');
+  const expectedBuf = Buffer.from(expectedHex.toLowerCase(), 'hex');
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    res.status(401).json({ error: 'Webhook signature mismatch.' });
+    return;
+  }
+
+  const body = (req.body || {}) as Record<string, unknown>;
+  const rawEvent = String(body.event || body.status || '').trim().toLowerCase();
+  const isSuccess =
+    rawEvent === 'payment_success' ||
+    rawEvent === 'payment.captured' ||
+    rawEvent === 'captured' ||
+    rawEvent === 'success' ||
+    rawEvent === 'paid';
+  const isFailed =
+    rawEvent === 'payment_failed' ||
+    rawEvent === 'payment.failed' ||
+    rawEvent === 'failed' ||
+    rawEvent === 'cancelled';
+
+  if (!isSuccess && !isFailed) {
+    res.status(200).json({ ok: true, ignored: true });
+    return;
+  }
+
+  const gatewayTxnId = sanitizeText(
+    body.gatewayTxnId || body.transactionId || body.utrReference || body.tr,
+    100,
+  ).toUpperCase();
+  const paymentId = sanitizeText(body.paymentId, 80);
+  const guestId = sanitizeText(body.guestId, 40).toUpperCase();
+  const amountNum = roundMoney(Number(body.amount));
+
+  if (!gatewayTxnId && !paymentId) {
+    res.status(400).json({ error: 'Webhook payload missing transaction reference.' });
+    return;
+  }
+
+  const normGatewayRef = gatewayTxnId.replace(/[^A-Z0-9]/g, '');
+
+  // Idempotency / duplicate guard across gatewayTxnId and utrReference
+  const existingByGateway = db.payments.find(
+    (p) =>
+      (paymentId && p.id === paymentId) ||
+      (gatewayTxnId && (p.gatewayTxnId || '').toUpperCase() === gatewayTxnId) ||
+      (normGatewayRef &&
+        p.utrReference.toUpperCase().replace(/[^A-Z0-9]/g, '') === normGatewayRef),
+  );
+
+  const ts = nowIso();
+
+  if (existingByGateway) {
+    const alreadyCredited = db.transactions.some(
+      (t) => t.type === 'credit' && t.referenceId === existingByGateway.id,
+    );
+    if (existingByGateway.status === 'approved' || alreadyCredited) {
+      res.json({ ok: true, duplicate: true, payment: existingByGateway });
+      return;
+    }
+
+    if (isFailed) {
+      existingByGateway.status = 'rejected';
+      existingByGateway.source = 'webhook';
+      existingByGateway.gatewayTxnId = gatewayTxnId || existingByGateway.gatewayTxnId;
+      existingByGateway.adminNote =
+        sanitizeText(body.reason, 240) || 'Gateway reported payment failed.';
+      existingByGateway.reviewedAt = ts;
+      saveDb(db);
+      res.json({ ok: true, payment: existingByGateway });
+      return;
+    }
+
+    const guest = db.guests.find((g) => g.guestId === existingByGateway.guestId);
+    if (!guest) {
+      res.status(404).json({ error: 'Customer account not found.' });
+      return;
+    }
+    const creditAmount =
+      Number.isFinite(amountNum) && amountNum > 0 ? amountNum : existingByGateway.amount;
+    existingByGateway.amount = creditAmount;
+    existingByGateway.status = 'approved';
+    existingByGateway.source = 'webhook';
+    existingByGateway.gatewayTxnId = gatewayTxnId || existingByGateway.gatewayTxnId;
+    existingByGateway.adminNote = 'Verified automatically via payment gateway webhook.';
+    existingByGateway.reviewedAt = ts;
+
+    guest.walletBalance = roundMoney(guest.walletBalance + creditAmount);
+    guest.updatedAt = ts;
+
+    db.transactions.push({
+      id: generateEntityId('TXN'),
+      guestId: guest.guestId,
+      type: 'credit',
+      amount: creditAmount,
+      reason: `Gateway verified deposit (${gatewayTxnId || existingByGateway.utrReference})`,
+      referenceId: existingByGateway.id,
+      createdAt: ts,
+    });
+    applyReferralBonusIfEligible(guest, creditAmount, existingByGateway.id, ts);
+    saveDb(db);
+    res.json({ ok: true, payment: existingByGateway, walletBalance: guest.walletBalance });
+    return;
+  }
+
+  // Create fresh record from verified webhook when pre-submitted row wasn't queued yet
+  const guest = db.guests.find((g) => g.guestId === guestId);
+  if (!guest || !Number.isFinite(amountNum) || amountNum <= 0 || amountNum > 1000000000) {
+    res.status(400).json({ error: 'Valid guestId and positive amount are required.' });
+    return;
+  }
+
+  const createdPayment: PaymentRequestRecord = {
+    id: generateEntityId('PAY'),
+    guestId: guest.guestId,
+    amount: amountNum,
+    utrReference: gatewayTxnId,
+    senderNote: sanitizeText(body.note, 240) || 'Gateway webhook payment',
+    status: isSuccess ? 'approved' : 'rejected',
+    adminNote: isSuccess
+      ? 'Verified automatically via payment gateway webhook.'
+      : sanitizeText(body.reason, 240) || 'Gateway reported payment failed.',
+    gatewayTxnId,
+    source: 'webhook',
+    createdAt: ts,
+    reviewedAt: ts,
+  };
+  db.payments.push(createdPayment);
+
+  if (isSuccess) {
+    guest.walletBalance = roundMoney(guest.walletBalance + amountNum);
+    guest.updatedAt = ts;
+    db.transactions.push({
+      id: generateEntityId('TXN'),
+      guestId: guest.guestId,
+      type: 'credit',
+      amount: amountNum,
+      reason: `Gateway verified deposit (${gatewayTxnId})`,
+      referenceId: createdPayment.id,
+      createdAt: ts,
+    });
+    applyReferralBonusIfEligible(guest, amountNum, createdPayment.id, ts);
+  }
+
+  saveDb(db);
+  res.status(201).json({ ok: true, payment: createdPayment, walletBalance: guest.walletBalance });
+});
+
+// Customer Withdrawal request (enforces dynamic Minimum Withdrawal, holds funds atomically)
+app.post('/api/withdrawals', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const amountNum = Number(req.body?.amount);
+  const upiId = sanitizeText(req.body?.upiId, 120);
+  const accountHolder = sanitizeText(req.body?.accountHolder, 100);
+
+  const minAllowed = Math.max(1, db.paymentRules.minWithdrawal);
+  if (!Number.isFinite(amountNum) || amountNum < minAllowed || amountNum > 1000000000) {
+    res.status(400).json({
+      error: `Minimum withdrawal is ₹${minAllowed}. Enter an amount between ₹${minAllowed} and your available balance.`,
+    });
+    return;
+  }
+  const amount = roundMoney(amountNum);
+
+  if (!/^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64}$/.test(upiId)) {
+    res.status(400).json({ error: 'Enter a valid UPI ID (e.g., name@ybl or 9876543210@paytm).' });
+    return;
+  }
+  if (accountHolder.length < 2) {
+    res.status(400).json({ error: 'Enter the UPI account holder name.' });
+    return;
+  }
+  if (guest.walletBalance < amount) {
+    res.status(400).json({
+      error: `Insufficient wallet balance. Available ₹${roundMoney(guest.walletBalance).toFixed(2)}.`,
+    });
+    return;
+  }
+
+  const ts = nowIso();
+  const withdrawalId = generateEntityId('WDL');
+  guest.walletBalance = roundMoney(guest.walletBalance - amount);
+  guest.lastActiveAt = ts;
+  guest.updatedAt = ts;
+
+  const withdrawal: WithdrawalRequestRecord = {
+    id: withdrawalId,
+    guestId: guest.guestId,
+    amount,
+    upiId,
+    accountHolder,
+    status: 'pending',
+    adminNote: '',
+    createdAt: ts,
+    reviewedAt: null,
+  };
+
+  db.withdrawals.push(withdrawal);
+  db.transactions.push({
+    id: generateEntityId('TXN'),
+    guestId: guest.guestId,
+    type: 'debit',
+    amount,
+    reason: `Withdrawal requested to ${upiId}`,
+    referenceId: withdrawalId,
+    createdAt: ts,
+  });
+
+  saveDb(db);
+  res.status(201).json({ withdrawal, walletBalance: guest.walletBalance });
 });
 
 // Customer Create Order (deducts server-calculated price, sets status to pending — NO auto delivery!)
@@ -1568,11 +2024,26 @@ async function verifyOwnerGoogleIdToken(
   }
 
   const verifyData = (await verifyRes.json()) as {
-    users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    users?: Array<{
+      localId?: string;
+      email?: string;
+      emailVerified?: boolean;
+      providerUserInfo?: Array<{ providerId?: string; email?: string }>;
+    }>;
   };
   const account = verifyData.users?.[0];
   const ownerEmail = (process.env.ADMIN_OWNER_EMAIL || 'uryogirapstar@gmail.com').toLowerCase();
-  if (!account || !account.emailVerified || (account.email || '').toLowerCase() !== ownerEmail) {
+  const ownerUid = process.env.ADMIN_OWNER_UID || 'jY9DlkSXGySjEMxETXsBPmZtc313';
+  const resolvedEmail = (
+    account?.email ||
+    account?.providerUserInfo?.find((p) => typeof p?.email === 'string' && p.email.trim())?.email ||
+    ''
+  ).trim();
+  const isOwnerByUid = Boolean(account?.localId && account.localId === ownerUid);
+  const isOwnerByEmail = Boolean(
+    account?.emailVerified && resolvedEmail.toLowerCase() === ownerEmail,
+  );
+  if (!account || (!isOwnerByUid && !isOwnerByEmail)) {
     return {
       ok: false,
       status: 403,
@@ -1582,8 +2053,8 @@ async function verifyOwnerGoogleIdToken(
 
   return {
     ok: true,
-    email: account.email || ownerEmail,
-    uid: account.localId || '',
+    email: resolvedEmail || ownerEmail,
+    uid: account.localId || ownerUid,
   };
 }
 
@@ -1836,6 +2307,34 @@ app.post('/api/admin/restore-from-cloud', requireAdmin, (req, res) => {
     }
   }
 
+  const wdlIds = new Set(db.withdrawals.map((w) => w.id));
+  const incomingWithdrawals = (body as { withdrawals?: unknown[] }).withdrawals;
+  if (Array.isArray(incomingWithdrawals)) {
+    for (const raw of incomingWithdrawals.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const w = raw as Partial<WithdrawalRequestRecord>;
+      const id = sanitizeText(w.id, 80);
+      const guestId = sanitizeText(w.guestId, 40);
+      const amount = roundMoney(Number(w.amount));
+      if (!id || !guestId || wdlIds.has(id) || !Number.isFinite(amount) || amount <= 0) continue;
+      const status: WithdrawalStatus =
+        w.status === 'approved' || w.status === 'rejected' ? w.status : 'pending';
+      db.withdrawals.push({
+        id,
+        guestId,
+        amount,
+        upiId: sanitizeText(w.upiId, 120),
+        accountHolder: sanitizeText(w.accountHolder, 100),
+        status,
+        adminNote: sanitizeText(w.adminNote, 400),
+        createdAt: sanitizeText(w.createdAt, 40) || nowIso(),
+        reviewedAt: w.reviewedAt ? sanitizeText(w.reviewedAt, 40) : null,
+      });
+      wdlIds.add(id);
+      restored += 1;
+    }
+  }
+
   saveDb(db);
   res.json({ ok: true, restored });
 });
@@ -1846,10 +2345,18 @@ app.post('/api/admin/restore-from-cloud', requireAdmin, (req, res) => {
 
 app.get('/api/admin/overview', requireAdmin, (_req, res) => {
   const pendingPayments = db.payments.filter((p) => p.status === 'pending').length;
+  const pendingWithdrawals = db.withdrawals.filter((w) => w.status === 'pending').length;
   const pendingOrders = db.orders.filter(
     (o) => o.status === 'pending' || o.status === 'in_progress',
   ).length;
   const openTickets = db.tickets.filter((t) => t.status === 'open').length;
+  const blockedCustomers = db.guests.filter((g) => Boolean(g.blocked)).length;
+  const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  const activeCustomers = db.guests.filter((g) => {
+    if (g.blocked) return false;
+    const ts = new Date(g.lastActiveAt || g.updatedAt || g.createdAt).getTime();
+    return Number.isFinite(ts) ? ts >= thirtyDaysAgo : true;
+  }).length;
   const totalWalletLiability = roundMoney(
     db.guests.reduce((sum, g) => sum + g.walletBalance, 0),
   );
@@ -1871,10 +2378,14 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
       contactPhone: g.contactPhone || '',
       hasProfilePassword: Boolean(g.profilePasswordHash),
       walletBalance: roundMoney(g.walletBalance),
+      coinBalance: Math.max(0, Math.round(g.coinBalance ?? 0)),
+      blocked: Boolean(g.blocked),
+      blockedReason: g.blockedReason || '',
       orderCount: db.orders.filter((o) => o.guestId === g.guestId).length,
       pendingPayments: db.payments.filter(
         (p) => p.guestId === g.guestId && p.status === 'pending',
       ).length,
+      lastActiveAt: g.lastActiveAt || g.updatedAt || g.createdAt,
       createdAt: g.createdAt,
     }))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -1882,7 +2393,10 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
   res.json({
     stats: {
       totalCustomers: db.guests.length,
+      activeCustomers,
+      blockedCustomers,
       pendingPayments,
+      pendingWithdrawals,
       pendingOrders,
       openTickets,
       totalWalletLiability,
@@ -1890,13 +2404,19 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
       totalReferralPayouts,
     },
     paymentSettings: publicPaymentSettings(),
+    paymentRules: db.paymentRules,
     supportSettings: db.supportSettings,
     referralSettings: db.referralSettings,
+    broadcastNotification: db.broadcastNotification,
     services: [...db.services].sort((a, b) => a.platform.localeCompare(b.platform) || a.name.localeCompare(b.name)),
     payments: [...db.payments].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    withdrawals: [...db.withdrawals].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     orders: [...db.orders].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     tickets: [...db.tickets].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     referrals: [...db.referrals].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    transactions: [...db.transactions]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 500),
     customers,
   });
 });
@@ -2322,50 +2842,7 @@ app.post('/api/admin/payments/:id/approve', requireAdmin, (req, res) => {
   });
 
   // Real referral commission ONLY after admin verifies deposit
-  if (
-    db.referralSettings.enabled &&
-    db.referralSettings.commissionPercent > 0 &&
-    creditAmount >= db.referralSettings.minDepositForBonus &&
-    guest.referredByGuestId
-  ) {
-    const referrer = db.guests.find((g) => g.guestId === guest.referredByGuestId);
-    if (referrer && referrer.guestId !== guest.guestId) {
-      const bonus = roundMoney((creditAmount * db.referralSettings.commissionPercent) / 100);
-      if (bonus > 0) {
-        referrer.walletBalance = roundMoney(referrer.walletBalance + bonus);
-        referrer.updatedAt = ts;
-
-        let refRecord = db.referrals.find(
-          (r) => r.referrerGuestId === referrer.guestId && r.referredGuestId === guest.guestId,
-        );
-        if (!refRecord) {
-          refRecord = {
-            id: generateEntityId('REF'),
-            referrerGuestId: referrer.guestId,
-            referredGuestId: guest.guestId,
-            bonusEarned: 0,
-            qualifyingDeposits: 0,
-            createdAt: ts,
-            lastRewardAt: null,
-          };
-          db.referrals.push(refRecord);
-        }
-        refRecord.bonusEarned = roundMoney(refRecord.bonusEarned + bonus);
-        refRecord.qualifyingDeposits += 1;
-        refRecord.lastRewardAt = ts;
-
-        db.transactions.push({
-          id: generateEntityId('TXN'),
-          guestId: referrer.guestId,
-          type: 'credit',
-          amount: bonus,
-          reason: `Referral bonus (${db.referralSettings.commissionPercent}%) from ${guest.guestId}`,
-          referenceId: payment.id,
-          createdAt: ts,
-        });
-      }
-    }
-  }
+  applyReferralBonusIfEligible(guest, creditAmount, payment.id, ts);
 
   saveDb(db);
   res.json({ payment, walletBalance: guest.walletBalance });
@@ -2390,6 +2867,204 @@ app.post('/api/admin/payments/:id/reject', requireAdmin, (req, res) => {
   saveDb(db);
 
   res.json({ payment });
+});
+
+// Admin Block / Unblock customer
+app.patch('/api/admin/customers/:guestId/block', requireAdmin, (req, res) => {
+  const guestId = sanitizeText(req.params.guestId, 40).toUpperCase();
+  const guest = db.guests.find((g) => g.guestId === guestId);
+  if (!guest) {
+    res.status(404).json({ error: 'Customer not found.' });
+    return;
+  }
+  const blocked = Boolean(req.body?.blocked);
+  const blockedReason = blocked ? sanitizeText(req.body?.blockedReason, 200) : '';
+  guest.blocked = blocked;
+  guest.blockedReason = blockedReason;
+  guest.updatedAt = nowIso();
+  saveDb(db);
+
+  res.json({ guestId: guest.guestId, blocked: guest.blocked, blockedReason: guest.blockedReason });
+});
+
+// Admin Add / Deduct Wallet (₹) or Coins for a customer
+app.post('/api/admin/customers/:guestId/adjust', requireAdmin, (req, res) => {
+  const guestId = sanitizeText(req.params.guestId, 40).toUpperCase();
+  const guest = db.guests.find((g) => g.guestId === guestId);
+  if (!guest) {
+    res.status(404).json({ error: 'Customer not found.' });
+    return;
+  }
+  const target = req.body?.target === 'coins' ? 'coins' : 'wallet';
+  const action = req.body?.action === 'deduct' ? 'deduct' : 'add';
+  const rawAmount = Number(req.body?.amount);
+  const amount = target === 'coins' ? Math.round(rawAmount) : roundMoney(rawAmount);
+  const reason =
+    sanitizeText(req.body?.reason, 180) ||
+    `Admin ${action === 'add' ? 'credited' : 'deducted'} ${target === 'coins' ? 'coins' : 'wallet'}`;
+
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000000) {
+    res.status(400).json({ error: 'Enter a valid positive adjustment amount.' });
+    return;
+  }
+
+  const ts = nowIso();
+  if (target === 'coins') {
+    const currentCoins = Math.max(0, Math.round(guest.coinBalance ?? 0));
+    if (action === 'deduct' && amount > currentCoins) {
+      res.status(400).json({ error: `Customer only has ${currentCoins} coins available to deduct.` });
+      return;
+    }
+    guest.coinBalance = action === 'add' ? currentCoins + amount : Math.max(0, currentCoins - amount);
+  } else {
+    if (action === 'deduct' && amount > guest.walletBalance) {
+      res.status(400).json({
+        error: `Customer only has ₹${roundMoney(guest.walletBalance).toFixed(2)} in wallet.`,
+      });
+      return;
+    }
+    guest.walletBalance =
+      action === 'add'
+        ? roundMoney(guest.walletBalance + amount)
+        : roundMoney(guest.walletBalance - amount);
+    db.transactions.push({
+      id: generateEntityId('TXN'),
+      guestId: guest.guestId,
+      type: action === 'add' ? 'credit' : 'debit',
+      amount,
+      reason,
+      referenceId: null,
+      createdAt: ts,
+    });
+  }
+
+  guest.updatedAt = ts;
+  saveDb(db);
+  res.json({
+    guestId: guest.guestId,
+    walletBalance: roundMoney(guest.walletBalance),
+    coinBalance: Math.max(0, Math.round(guest.coinBalance ?? 0)),
+  });
+});
+
+// Admin Approve Withdrawal
+app.post('/api/admin/withdrawals/:id/approve', requireAdmin, (req, res) => {
+  const id = sanitizeText(req.params.id, 80);
+  const withdrawal = db.withdrawals.find((w) => w.id === id);
+  if (!withdrawal) {
+    res.status(404).json({ error: 'Withdrawal request not found.' });
+    return;
+  }
+  if (withdrawal.status !== 'pending') {
+    res.status(409).json({ error: `Withdrawal is already ${withdrawal.status}.` });
+    return;
+  }
+
+  withdrawal.status = 'approved';
+  withdrawal.adminNote = sanitizeText(req.body?.adminNote, 240) || 'Payout sent via UPI.';
+  withdrawal.reviewedAt = nowIso();
+  saveDb(db);
+  res.json({ withdrawal });
+});
+
+// Admin Reject Withdrawal (atomically refunds held wallet amount once)
+app.post('/api/admin/withdrawals/:id/reject', requireAdmin, (req, res) => {
+  const id = sanitizeText(req.params.id, 80);
+  const withdrawal = db.withdrawals.find((w) => w.id === id);
+  if (!withdrawal) {
+    res.status(404).json({ error: 'Withdrawal request not found.' });
+    return;
+  }
+  if (withdrawal.status !== 'pending') {
+    res.status(409).json({ error: `Withdrawal is already ${withdrawal.status}.` });
+    return;
+  }
+  const alreadyRefunded = db.transactions.some(
+    (t) => t.type === 'refund' && t.referenceId === withdrawal.id,
+  );
+  if (alreadyRefunded) {
+    res.status(409).json({ error: 'Withdrawal has already been refunded.' });
+    return;
+  }
+
+  const guest = db.guests.find((g) => g.guestId === withdrawal.guestId);
+  if (!guest) {
+    res.status(404).json({ error: 'Customer account not found.' });
+    return;
+  }
+
+  const ts = nowIso();
+  withdrawal.status = 'rejected';
+  withdrawal.adminNote = sanitizeText(req.body?.adminNote, 240) || 'Withdrawal rejected and refunded.';
+  withdrawal.reviewedAt = ts;
+
+  guest.walletBalance = roundMoney(guest.walletBalance + withdrawal.amount);
+  guest.updatedAt = ts;
+  db.transactions.push({
+    id: generateEntityId('TXN'),
+    guestId: guest.guestId,
+    type: 'refund',
+    amount: withdrawal.amount,
+    reason: `Withdrawal rejected refund (${withdrawal.id})`,
+    referenceId: withdrawal.id,
+    createdAt: ts,
+  });
+
+  saveDb(db);
+  res.json({ withdrawal, walletBalance: guest.walletBalance });
+});
+
+// Admin Payment & Reward Rules
+app.put('/api/admin/payment-rules', requireAdmin, (req, res) => {
+  const minW = roundMoney(Number(req.body?.minWithdrawal));
+  const coinsPerAd = Math.round(Number(req.body?.rewardCoinsPerAd));
+  const dailyLogin = Math.round(Number(req.body?.dailyLoginCoins));
+  const dailyLimit = Math.round(Number(req.body?.dailyAdLimit));
+  const milestone = Math.round(Number(req.body?.milestoneBonusCoins));
+
+  if (!Number.isFinite(minW) || minW < 1 || minW > 1000000) {
+    res.status(400).json({ error: 'Minimum withdrawal must be between ₹1 and ₹1,000,000.' });
+    return;
+  }
+  if (!Number.isFinite(coinsPerAd) || coinsPerAd < 0 || coinsPerAd > 100000) {
+    res.status(400).json({ error: 'Reward coins per ad must be between 0 and 100,000.' });
+    return;
+  }
+
+  db.paymentRules = {
+    minWithdrawal: minW,
+    rewardCoinsPerAd: coinsPerAd,
+    dailyLoginCoins: Number.isFinite(dailyLogin) && dailyLogin >= 0 ? Math.min(100000, dailyLogin) : 20,
+    dailyAdLimit: Number.isFinite(dailyLimit) && dailyLimit >= 0 ? Math.min(500, dailyLimit) : 10,
+    milestoneBonusCoins: Number.isFinite(milestone) && milestone >= 0 ? Math.min(1000000, milestone) : 100,
+  };
+  saveDb(db);
+  res.json({ paymentRules: db.paymentRules });
+});
+
+// Admin Broadcast Notification
+app.put('/api/admin/broadcast', requireAdmin, (req, res) => {
+  const title = sanitizeText(req.body?.title, 120);
+  const message = sanitizeText(req.body?.message, 500);
+  const active = Boolean(req.body?.active);
+  const level =
+    req.body?.level === 'promo' || req.body?.level === 'alert' ? req.body.level : 'info';
+
+  if (active && (!title || !message)) {
+    res.status(400).json({ error: 'Enter both a notification title and message before publishing.' });
+    return;
+  }
+
+  db.broadcastNotification = {
+    id: active ? sanitizeText(req.body?.id, 80) || generateEntityId('MSG') : '',
+    title,
+    message,
+    level,
+    active,
+    createdAt: active ? nowIso() : '',
+  };
+  saveDb(db);
+  res.json({ broadcastNotification: db.broadcastNotification });
 });
 
 // Manual wallet adjustment by admin (credit only, audited)
