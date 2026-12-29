@@ -1214,7 +1214,11 @@ async function sendEmailOtpViaResend(email: string, code: string): Promise<{ sen
       }),
     });
     if (!resp.ok) {
-      return { sent: false, error: 'Could not send OTP email.' };
+      const responseBody = await resp.json().catch(() => null) as { message?: string } | null;
+      return {
+        sent: false,
+        error: responseBody?.message || 'Could not send OTP email.',
+      };
     }
     return { sent: true };
   } catch {
@@ -1917,23 +1921,38 @@ app.post('/api/auth/send-otp', async (req, res) => {
 
   let sentOk = true;
   let deliveryError = '';
+  let useSupabaseAuth = false;
 
   if (channel === 'phone') {
     if (isSmsReady) {
       const delivery = await sendSmsOtpViaProvider(identifier, code);
       sentOk = delivery.sent;
       deliveryError = delivery.error || '';
+      if (!sentOk) useSupabaseAuth = true;
     } else {
-      sentOk = true;
+      useSupabaseAuth = true;
     }
   } else {
     if (isEmailReady) {
       const delivery = await sendEmailOtpViaResend(identifier, code);
       sentOk = delivery.sent;
       deliveryError = delivery.error || '';
+      if (!sentOk) useSupabaseAuth = true;
     } else {
-      sentOk = true;
+      useSupabaseAuth = true;
     }
+  }
+
+  if (useSupabaseAuth) {
+    res.json({
+      ok: true,
+      useSupabaseAuth: true,
+      channel,
+      provider: 'supabase',
+      expiresInSeconds: Math.round(OTP_TTL_MS / 1000),
+      resendAfterSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+    });
+    return;
   }
 
   if (!sentOk) {
