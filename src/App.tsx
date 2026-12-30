@@ -8,6 +8,7 @@ import {
   Menu,
   PlusCircle,
   RotateCcw,
+  ShieldCheck,
   ShoppingBag,
   Wallet,
   Wrench,
@@ -188,10 +189,12 @@ function loadSavedAdminToken(): string | null {
 }
 
 export default function App() {
+  const [adminViewingClient, setAdminViewingClient] = useState(false);
+
   const isAdminAppMode = IS_CLIENT_ONLY_BUILD
     ? false
     : IS_ADMIN_ONLY_BUILD
-      ? true
+      ? !adminViewingClient
       : typeof window !== 'undefined' &&
         (window.location.pathname === '/sw-admin' ||
           window.location.pathname.startsWith('/sw-admin/') ||
@@ -1067,18 +1070,21 @@ export default function App() {
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {!IS_ADMIN_ONLY_BUILD && (
-                <button
-                  type="button"
-                  onClick={() => {
+              <button
+                type="button"
+                onClick={() => {
+                  if (IS_ADMIN_ONLY_BUILD) {
+                    setShowSplash(false);
+                    setAdminViewingClient(true);
+                  } else {
                     window.location.href = '/';
-                  }}
-                  className="min-h-[36px] px-3 rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Client App</span>
-                </button>
-              )}
+                  }
+                }}
+                className="min-h-[36px] px-3 rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Client App</span>
+              </button>
               <button
                 type="button"
                 onClick={appUpdate.needRefresh ? appUpdate.applyUpdate : appUpdate.checkForUpdate}
@@ -1115,11 +1121,16 @@ export default function App() {
               token={adminToken}
               onTokenChange={setAdminToken}
               onBack={() => {
-                window.location.href = '/';
+                if (IS_ADMIN_ONLY_BUILD) {
+                  setShowSplash(false);
+                  setAdminViewingClient(true);
+                } else {
+                  window.location.href = '/';
+                }
               }}
               onPublicDataChanged={handleRefresh}
               standalone
-              hideClientSwitch={IS_ADMIN_ONLY_BUILD}
+              hideClientSwitch={false}
               updateAvailable={appUpdate.needRefresh}
               checkingUpdate={appUpdate.checking}
               updateMessage={appUpdate.statusMessage}
@@ -1170,6 +1181,16 @@ export default function App() {
           >
             Check Again
           </button>
+          {IS_ADMIN_ONLY_BUILD && adminViewingClient && (
+            <button
+              type="button"
+              onClick={() => setAdminViewingClient(false)}
+              className="w-full min-h-[44px] px-5 rounded-2xl border border-purple-400/40 bg-purple-500/20 text-xs font-bold text-purple-200 hover:bg-purple-500/30 inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              Back to SW Admin
+            </button>
+          )}
         </div>
       </div>
     );
@@ -1217,6 +1238,16 @@ export default function App() {
               Update App Now
             </button>
           )}
+          {IS_ADMIN_ONLY_BUILD && adminViewingClient && (
+            <button
+              type="button"
+              onClick={() => setAdminViewingClient(false)}
+              className="w-full min-h-[44px] px-5 rounded-2xl border border-purple-400/40 bg-purple-500/20 text-xs font-bold text-purple-200 hover:bg-purple-500/30 inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              Back to SW Admin
+            </button>
+          )}
         </div>
       </div>
     );
@@ -1229,7 +1260,23 @@ export default function App() {
 
   // Require Mobile/Gmail OTP login before entering Client App — prevents auto Guest ID creation
   if (!isAdminAppMode && !booting && !bootError && !creds?.guestId) {
-    return <ClientAuthScreen onAuthenticated={handleClientAuthenticated} />;
+    return (
+      <div className="relative min-h-dvh">
+        {IS_ADMIN_ONLY_BUILD && adminViewingClient && (
+          <div className="fixed top-[max(0.75rem,env(safe-area-inset-top,0px))] right-3 z-50">
+            <button
+              type="button"
+              onClick={() => setAdminViewingClient(false)}
+              className="min-h-[38px] px-3.5 rounded-xl border border-purple-400/50 bg-[#121636]/95 backdrop-blur-md text-xs font-bold text-purple-200 hover:bg-purple-500/25 inline-flex items-center gap-1.5 shadow-lg cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>SW Admin</span>
+            </button>
+          </div>
+        )}
+        <ClientAuthScreen onAuthenticated={handleClientAuthenticated} />
+      </div>
+    );
   }
 
   return (
@@ -1252,6 +1299,17 @@ export default function App() {
           </button>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            {IS_ADMIN_ONLY_BUILD && adminViewingClient && (
+              <button
+                type="button"
+                onClick={() => setAdminViewingClient(false)}
+                aria-label="Back to SW Admin"
+                className="h-9 sm:h-10 px-2.5 rounded-xl border border-purple-400/45 bg-purple-500/20 hover:bg-purple-500/30 flex items-center gap-1 text-[11px] font-bold text-purple-200 transition cursor-pointer shrink-0"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>Admin</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
