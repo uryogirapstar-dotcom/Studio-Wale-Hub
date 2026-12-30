@@ -93,7 +93,7 @@ export class ApiError extends Error {
   }
 }
 
-const DEFAULT_FALLBACK_API = 'https://ais-dev-g2mrlz6pbqjl4lw7tts7af-1048120273093.asia-northeast1.run.app';
+const DEFAULT_FALLBACK_API = 'https://ais-pre-g2mrlz6pbqjl4lw7tts7af-1048120273093.asia-northeast1.run.app';
 
 export function resolveApiUrl(path: string): string {
   if (path.startsWith('http://') || path.startsWith('https://')) return path;
@@ -199,6 +199,28 @@ export async function loginGuestWithContact(
   return requestJson('/api/guest/login', {
     method: 'POST',
     body: JSON.stringify({ identifier, password }),
+  });
+}
+
+export async function registerCustomerWithContact(payload: {
+  identifier: string;
+  password: string;
+  displayName?: string;
+}): Promise<GuestLoginResponse> {
+  return requestJson('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function resetCustomerPassword(payload: {
+  identifier: string;
+  otp: string;
+  newPassword: string;
+}): Promise<GuestLoginResponse> {
+  return requestJson('/api/auth/reset-password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

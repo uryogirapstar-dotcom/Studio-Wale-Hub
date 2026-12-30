@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 import { APP_VERSION_CODE } from '../lib/appSettings';
+import { resolveApiUrl } from '../lib/api';
 
 const CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
@@ -12,7 +13,7 @@ interface ServerVersionInfo {
 
 async function fetchServerVersion(): Promise<ServerVersionInfo | null> {
   try {
-    const res = await fetch(`/api/version?t=${Date.now()}`, {
+    const res = await fetch(resolveApiUrl(`/api/version?t=${Date.now()}`), {
       cache: 'no-store',
       headers: { 'Cache-Control': 'no-cache' },
     });

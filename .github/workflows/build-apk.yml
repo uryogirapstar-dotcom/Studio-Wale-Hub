@@ -84,7 +84,7 @@ jobs:
             npm run build:client
             cp -r dist-client dist
           fi
-          node -e 'const fs=require("fs"); fs.writeFileSync("capacitor.config.json", JSON.stringify({appId: process.env.APP_ID, appName: process.env.APP_NAME, webDir: "dist", backgroundColor: "#070917", server: {androidScheme: "https"}}, null, 2));'
+          node -e 'const fs=require("fs"); const liveUrl=(process.env.LIVE_APP_URL || "https://ais-pre-g2mrlz6pbqjl4lw7tts7af-1048120273093.asia-northeast1.run.app").trim(); fs.writeFileSync("capacitor.config.json", JSON.stringify({appId: process.env.APP_ID, appName: process.env.APP_NAME, webDir: "dist", backgroundColor: "#070917", server: {url: liveUrl, cleartext: true, androidScheme: "https"}}, null, 2));'
           cat capacitor.config.json
 
       - name: Generate and sync Capacitor Android project

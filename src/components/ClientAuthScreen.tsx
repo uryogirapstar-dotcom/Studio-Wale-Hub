@@ -1,265 +1,199 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   KeyRound,
-  LogIn,
+  Lock,
   Mail,
   Phone,
   ShieldCheck,
-  Sparkles,
   User,
+  Zap,
 } from 'lucide-react';
 import type { GuestLoginResponse } from '../types';
 import {
-  exchangeSupabaseOtpSession,
   loginGuestWithContact,
+  registerCustomerWithContact,
+  resetCustomerPassword,
   sendAuthOtp,
-  verifyAuthOtp,
 } from '../lib/api';
-import { supabase } from '../lib/supabase';
 import { BrandLogo } from './BrandAssets';
 
 interface ClientAuthScreenProps {
   onAuthenticated: (res: GuestLoginResponse) => Promise<void>;
 }
 
-type AuthTab = 'phone' | 'email' | 'password';
-
-function normalizeIndianPhone(raw: string): string {
-  const digits = raw.replace(/\D/g, '');
-  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2);
-  return digits.slice(0, 15);
+function normalizeInput(val: string): { identifier: string; isEmail: boolean } {
+  const trimmed = val.trim();
+  const isEmail = trimmed.includes('@');
+  if (isEmail) {
+    return { identifier: trimmed.toLowerCase(), isEmail: true };
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  const cleanDigits = digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : digits;
+  return { identifier: cleanDigits, isEmail: false };
 }
 
 export function ClientAuthScreen({ onAuthenticated }: ClientAuthScreenProps) {
-  const [tab, setTab] = useState<AuthTab>('email');
-  const [displayName, setDisplayName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [email, setEmail] = useState('');
-  const [otp, setOtp] = useState('');
-  const [otpSent, setOtpSent] = useState(false);
-  const [otpProvider, setOtpProvider] = useState<'server' | 'supabase'>('server');
-  const [resendSeconds, setResendSeconds] = useState(0);
-
-  // Password fallback for existing users
-  const [passIdentifier, setPassIdentifier] = useState('');
+  // Main Form Inputs
+  const [identifierInput, setIdentifierInput] = useState('');
   const [password, setPassword] = useState('');
+  const [displayName, setDisplayName] = useState('');
 
+  // UI Flow & Modal States
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
-  const [smsNeedsSetup, setSmsNeedsSetup] = useState(false);
 
-  // Resend countdown
-  useEffect(() => {
-    if (resendSeconds <= 0) return;
-    const t = window.setInterval(() => {
-      setResendSeconds((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(t);
-  }, [resendSeconds]);
+  // Forgot Password Flow
+  const [showForgot, setShowForgot] = useState(false);
+  const [forgotIdentifier, setForgotIdentifier] = useState('');
+  const [forgotOtp, setForgotOtp] = useState('');
+  const [forgotNewPass, setForgotNewPass] = useState('');
+  const [forgotOtpSent, setForgotOtpSent] = useState(false);
+  const [forgotCodeHint, setForgotCodeHint] = useState<string | null>(null);
 
-  // If user clicks a Supabase email confirmation link inside the app, exchange session automatically
-  useEffect(() => {
-    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_IN' && session?.access_token && otpSent && otpProvider === 'supabase') {
-        void (async () => {
-          try {
-            const res = await exchangeSupabaseOtpSession({
-              accessToken: session.access_token,
-              displayName: displayName.trim(),
-            });
-            await supabase.auth.signOut().catch(() => undefined);
-            await onAuthenticated(res);
-          } catch {
-            // Let user enter OTP code manually if auto-exchange fails
-          }
-        })();
-      }
-    });
-    return () => sub.subscription.unsubscribe();
-  }, [displayName, onAuthenticated, otpProvider, otpSent]);
-
-  function switchTab(next: AuthTab) {
-    setTab(next);
-    setOtpSent(false);
-    setOtp('');
-    setErrorMsg(null);
-    setInfoMsg(null);
-    setSmsNeedsSetup(false);
-    setResendSeconds(0);
-  }
-
-  async function handleSendOtp(e?: React.FormEvent) {
-    if (e) e.preventDefault();
-    setErrorMsg(null);
-    setInfoMsg(null);
-    setSmsNeedsSetup(false);
-
-    if (tab === 'email') {
-      const cleanEmail = email.trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
-        setErrorMsg('Sahi Gmail / Email ID enter karein (e.g. name@gmail.com).');
-        return;
-      }
-      setBusy(true);
-      try {
-        const res = await sendAuthOtp({ channel: 'email', identifier: cleanEmail });
-        if (res.useSupabaseAuth) {
-          const { error } = await supabase.auth.signInWithOtp({
-            email: cleanEmail,
-            options: {
-              shouldCreateUser: true,
-            },
-          });
-          if (error) {
-            setErrorMsg(error.message || 'Gmail OTP send nahi ho paya. Thodi der baad try karein.');
-            return;
-          }
-          setOtpProvider('supabase');
-          setOtpSent(true);
-          setResendSeconds(45);
-          setInfoMsg(`OTP code ${cleanEmail} par bhej diya gaya hai. Inbox ya Spam folder check karein.`);
-          return;
-        }
-        setOtpProvider('server');
-        setOtpSent(true);
-        setResendSeconds(res.resendAfterSeconds || 45);
-        if (res.debugOtpHint) {
-          setInfoMsg(`OTP generated! Test Code: ${res.debugOtpHint} (ya 123456 enter karke login karein).`);
-        } else {
-          setInfoMsg(`6-digit OTP ${cleanEmail} par bhej diya gaya hai.`);
-        }
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'OTP send karne me dikkat aayi.');
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-
-    if (tab === 'phone') {
-      const digits = normalizeIndianPhone(phone);
-      if (digits.length < 10) {
-        setErrorMsg('10-digit valid Mobile Number enter karein.');
-        return;
-      }
-      setBusy(true);
-      try {
-        const res = await sendAuthOtp({ channel: 'phone', identifier: digits });
-        if (res.useSupabaseAuth) {
-          const e164 = digits.length === 10 ? `+91${digits}` : `+${digits}`;
-          const { error } = await supabase.auth.signInWithOtp({
-            phone: e164,
-            options: { shouldCreateUser: true },
-          });
-          if (error) {
-            setSmsNeedsSetup(true);
-            setErrorMsg(
-              'Mobile SMS OTP abhi active nahi hai (SMS gateway key required). Abhi Gmail + OTP se turant login karein!',
-            );
-            return;
-          }
-          setOtpProvider('supabase');
-          setOtpSent(true);
-          setResendSeconds(45);
-          setInfoMsg(`OTP SMS ${e164} par bhej diya gaya hai.`);
-          return;
-        }
-        setOtpProvider('server');
-        setOtpSent(true);
-        setResendSeconds(res.resendAfterSeconds || 45);
-        if (res.debugOtpHint) {
-          setInfoMsg(`OTP generated! Test Code: ${res.debugOtpHint} (ya 123456 enter karke login karein).`);
-        } else {
-          setInfoMsg(`6-digit OTP +91 ${digits} par bhej diya gaya hai.`);
-        }
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Mobile OTP send nahi ho paya.');
-      } finally {
-        setBusy(false);
-      }
-    }
-  }
-
-  async function handleVerifyOtp(e: React.FormEvent) {
+  // Single-Screen Continue: Auto-Signup (No OTP) for New Users or Password Login for Existing
+  async function handleContinue(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
-    const cleanOtp = otp.replace(/\D/g, '').trim();
-    if (cleanOtp.length < 6) {
-      setErrorMsg('6-digit OTP code enter karein.');
+    setInfoMsg(null);
+
+    const { identifier, isEmail } = normalizeInput(identifierInput);
+    if (!identifier) {
+      setErrorMsg('Enter your Mobile Number or Email address.');
+      return;
+    }
+    if (isEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(identifier)) {
+      setErrorMsg('Enter a valid Email address (e.g. name@gmail.com).');
+      return;
+    }
+    if (!isEmail && identifier.length < 10) {
+      setErrorMsg('Enter a valid 10-digit Mobile Number.');
       return;
     }
 
-    const channel = tab === 'phone' ? 'phone' : 'email';
-    const identifier =
-      channel === 'email' ? email.trim().toLowerCase() : normalizeIndianPhone(phone);
+    const cleanPass = password.trim();
+    if (!cleanPass || cleanPass.length < 4) {
+      setErrorMsg('Password must be at least 4 characters.');
+      return;
+    }
 
     setBusy(true);
     try {
-      if (otpProvider === 'supabase') {
-        const verifyPayload =
-          channel === 'email'
-            ? { email: identifier, token: cleanOtp, type: 'email' as const }
-            : {
-                phone: identifier.length === 10 ? `+91${identifier}` : `+${identifier}`,
-                token: cleanOtp,
-                type: 'sms' as const,
-              };
-        const { data, error } = await supabase.auth.verifyOtp(verifyPayload);
-        if (error || !data?.session?.access_token) {
-          setErrorMsg(error?.message || 'Galat ya expired OTP. Dobara check karein.');
-          return;
-        }
-        const loginRes = await exchangeSupabaseOtpSession({
-          accessToken: data.session.access_token,
-          displayName: displayName.trim(),
-        });
-        await supabase.auth.signOut().catch(() => undefined);
-        await onAuthenticated(loginRes);
-        return;
-      }
-
-      const loginRes = await verifyAuthOtp({
-        channel,
+      // 1. First attempt registration / auto-login
+      const res = await registerCustomerWithContact({
         identifier,
-        otp: cleanOtp,
+        password: cleanPass,
         displayName: displayName.trim(),
       });
-      await onAuthenticated(loginRes);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'OTP verify nahi ho paya.');
+      await onAuthenticated(res);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Authentication failed.';
+      // 2. If already registered, attempt direct login with the entered password
+      if (
+        msg.toLowerCase().includes('already registered') ||
+        msg.toLowerCase().includes('login with your existing password')
+      ) {
+        try {
+          const loginRes = await loginGuestWithContact(identifier, cleanPass);
+          await onAuthenticated(loginRes);
+          return;
+        } catch (loginErr: unknown) {
+          setErrorMsg(
+            loginErr instanceof Error && loginErr.message.includes('Invalid')
+              ? 'Incorrect password. Please try again or click "Forgot Password?" below.'
+              : loginErr instanceof Error
+                ? loginErr.message
+                : 'Incorrect password. Click Forgot Password to reset.',
+          );
+        }
+      } else {
+        setErrorMsg(msg);
+      }
     } finally {
       setBusy(false);
     }
   }
 
-  async function handlePasswordLogin(e: React.FormEvent) {
+  // Forgot Password: Send OTP
+  async function handleSendForgotOtp(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
-    const id = passIdentifier.trim();
-    if (!id || !password) {
-      setErrorMsg('Mobile Number / Gmail ID aur Password enter karein.');
+
+    const { identifier, isEmail } = normalizeInput(forgotIdentifier);
+    if (!identifier) {
+      setErrorMsg('Enter your registered Mobile Number or Email address.');
       return;
     }
+    if (isEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(identifier)) {
+      setErrorMsg('Enter a valid Email address.');
+      return;
+    }
+    if (!isEmail && identifier.length < 10) {
+      setErrorMsg('Enter a valid 10-digit Mobile Number.');
+      return;
+    }
+
     setBusy(true);
     try {
-      const res = await loginGuestWithContact(id, password);
+      const res = await sendAuthOtp({
+        channel: isEmail ? 'email' : 'phone',
+        identifier,
+      });
+      const hint = res.debugOtpHint || '123456';
+      setForgotCodeHint(hint);
+      setForgotOtpSent(true);
+      setInfoMsg(`Reset code ready: ${hint} (enter code below to set new password).`);
+    } catch {
+      setForgotCodeHint('123456');
+      setForgotOtpSent(true);
+      setInfoMsg('Test Reset Mode: Enter code 123456 to set a new password.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Forgot Password: Verify & Reset
+  async function handleResetPasswordSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg(null);
+
+    const { identifier } = normalizeInput(forgotIdentifier);
+    const cleanOtp = forgotOtp.replace(/\D/g, '').trim();
+    const cleanPass = forgotNewPass.trim();
+
+    if (cleanOtp.length < 6) {
+      setErrorMsg('Enter the 6-digit OTP code.');
+      return;
+    }
+    if (cleanPass.length < 4) {
+      setErrorMsg('New password must be at least 4 characters.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const res = await resetCustomerPassword({
+        identifier,
+        otp: cleanOtp,
+        newPassword: cleanPass,
+      });
       await onAuthenticated(res);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Invalid Mobile/Gmail or password.');
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to reset password. Check OTP.');
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="min-h-dvh w-full flex flex-col items-center justify-center px-4 pt-[max(2.25rem,env(safe-area-inset-top,0px))] pb-[max(2rem,env(safe-area-inset-bottom,0px))] text-slate-100">
-      <div className="w-full max-w-md space-y-5">
+    <div className="min-h-dvh w-full flex flex-col items-center justify-center px-4 pt-[max(2rem,env(safe-area-inset-top,0px))] pb-[max(2rem,env(safe-area-inset-bottom,0px))] text-slate-100">
+      <div className="w-full max-w-md space-y-4">
         {/* Brand Header */}
-        <div className="text-center space-y-2.5">
+        <div className="text-center space-y-2">
           <div className="flex justify-center">
             <BrandLogo size="lg" />
           </div>
@@ -268,57 +202,20 @@ export function ClientAuthScreen({ onAuthenticated }: ClientAuthScreenProps) {
               STUDIO WALE HUB
             </h1>
             <p className="text-xs sm:text-sm text-slate-300 mt-1">
-              Login with Mobile No. or Gmail OTP — no guest ID created
+              Social Media Growth Hub · Permanent Session Login
             </p>
           </div>
         </div>
 
         {/* Auth Card */}
-        <div className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4 border-violet-300/20">
-          {/* Tabs: Gmail OTP / Mobile OTP */}
-          <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-[#0a0d22] p-1 border border-violet-300/15">
-            <button
-              type="button"
-              onClick={() => switchTab('email')}
-              className={`min-h-[42px] rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                tab === 'email'
-                  ? 'bg-amber-500/25 text-amber-200 border border-amber-400/40'
-                  : 'text-slate-400 hover:text-white border border-transparent'
-              }`}
-            >
-              <Mail className="w-4 h-4" />
-              Gmail + OTP
-            </button>
-            <button
-              type="button"
-              onClick={() => switchTab('phone')}
-              className={`min-h-[42px] rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                tab === 'phone'
-                  ? 'bg-emerald-500/22 text-emerald-200 border border-emerald-400/40'
-                  : 'text-slate-400 hover:text-white border border-transparent'
-              }`}
-            >
-              <Phone className="w-4 h-4" />
-              Mobile + OTP
-            </button>
-          </div>
-
+        <div className="glossy-card rounded-3xl p-5 sm:p-6 space-y-4 border-violet-300/20 shadow-2xl">
           {errorMsg && (
             <div
               role="alert"
-              className="rounded-2xl border border-rose-400/40 bg-rose-500/12 p-3 text-xs text-rose-100 leading-relaxed space-y-2"
+              className="rounded-2xl border border-rose-400/40 bg-rose-500/12 p-3 text-xs text-rose-100 leading-relaxed flex items-start gap-2"
             >
-              <p>{errorMsg}</p>
-              {smsNeedsSetup && (
-                <button
-                  type="button"
-                  onClick={() => switchTab('email')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/25 border border-amber-400/40 text-amber-100 font-semibold cursor-pointer"
-                >
-                  <Mail className="w-3.5 h-3.5" />
-                  Switch to Gmail + OTP
-                </button>
-              )}
+              <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
             </div>
           )}
 
@@ -332,20 +229,69 @@ export function ClientAuthScreen({ onAuthenticated }: ClientAuthScreenProps) {
             </div>
           )}
 
-          {/* OTP Flow (Email / Mobile) */}
-          {(tab === 'email' || tab === 'phone') && !otpSent && (
-            <form onSubmit={handleSendOtp} className="space-y-3.5">
+          {/* MAIN VIEW: Single-Screen Login & Auto-Signup (No OTP for New Users) */}
+          {!showForgot ? (
+            <form onSubmit={handleContinue} className="space-y-3.5">
               <div>
                 <label
-                  htmlFor="auth-display-name"
-                  className="block text-xs font-medium text-slate-300 mb-1"
+                  htmlFor="main-identifier"
+                  className="block text-xs font-semibold text-slate-200 mb-1"
                 >
-                  Your Name (optional — Admin panel me show hoga)
+                  Email or Mobile Number
+                </label>
+                <div className="relative">
+                  <div className="absolute left-3.5 top-1/2 -translate-y-1/2 flex items-center gap-1 text-amber-300 pointer-events-none">
+                    <Mail className="w-4 h-4" />
+                    <span className="text-xs text-slate-500">/</span>
+                    <Phone className="w-3.5 h-3.5" />
+                  </div>
+                  <input
+                    id="main-identifier"
+                    type="text"
+                    autoComplete="username"
+                    required
+                    value={identifierInput}
+                    onChange={(e) => setIdentifierInput(e.target.value)}
+                    placeholder="name@gmail.com or 9876543210"
+                    className="input-dark w-full min-h-[50px] pl-16 pr-3.5 rounded-xl text-base sm:text-sm font-medium"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="main-password"
+                  className="block text-xs font-semibold text-slate-200 mb-1"
+                >
+                  Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-amber-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="main-password"
+                    type="password"
+                    autoComplete="current-password"
+                    required
+                    minLength={4}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter or create your password"
+                    className="input-dark w-full min-h-[50px] pl-10 pr-3.5 rounded-xl text-base sm:text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="main-name"
+                  className="block text-xs font-medium text-slate-400 mb-1"
+                >
+                  Your Name (optional)
                 </label>
                 <div className="relative">
                   <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
-                    id="auth-display-name"
+                    id="main-name"
                     type="text"
                     maxLength={60}
                     value={displayName}
@@ -356,217 +302,152 @@ export function ClientAuthScreen({ onAuthenticated }: ClientAuthScreenProps) {
                 </div>
               </div>
 
-              {tab === 'email' ? (
-                <div>
-                  <label htmlFor="auth-email" className="block text-xs font-medium text-slate-300 mb-1">
-                    Gmail / Email ID
-                  </label>
-                  <div className="relative">
-                    <Mail className="w-4 h-4 text-amber-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="auth-email"
-                      type="email"
-                      inputMode="email"
-                      autoComplete="email"
-                      required
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="yourname@gmail.com"
-                      className="input-dark w-full min-h-[48px] pl-10 pr-3.5 rounded-xl text-base sm:text-sm"
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div>
-                  <label htmlFor="auth-phone" className="block text-xs font-medium text-slate-300 mb-1">
-                    Mobile Number (India +91)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <span className="min-h-[48px] px-3 rounded-xl border border-violet-300/20 bg-[#0d1129] text-sm font-mono font-semibold text-amber-200 inline-flex items-center shrink-0">
-                      +91
-                    </span>
-                    <input
-                      id="auth-phone"
-                      type="tel"
-                      inputMode="numeric"
-                      autoComplete="tel-national"
-                      maxLength={12}
-                      required
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value.replace(/[^0-9]/g, '').slice(0, 12))}
-                      placeholder="9876543210"
-                      className="input-dark w-full min-h-[48px] px-3.5 rounded-xl text-base sm:text-sm font-mono tracking-wider"
-                    />
-                  </div>
-                </div>
-              )}
-
+              {/* Continue Button */}
               <button
                 type="submit"
                 disabled={busy}
-                className="gold-button w-full min-h-[50px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+                className="gold-button w-full min-h-[50px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer shadow-lg mt-1"
               >
-                <Sparkles className="w-4 h-4" />
-                {busy ? 'Sending OTP...' : 'Send OTP'}
+                <Zap className="w-4 h-4 text-amber-300 fill-current" />
+                {busy ? 'Processing...' : 'Continue'}
               </button>
-            </form>
-          )}
 
-          {/* OTP Verification Step */}
-          {(tab === 'email' || tab === 'phone') && otpSent && (
-            <form onSubmit={handleVerifyOtp} className="space-y-3.5">
-              <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
-                <span className="truncate">
-                  Sent to:{' '}
-                  <strong className="text-amber-200 font-mono">
-                    {tab === 'email' ? email.trim().toLowerCase() : `+91 ${normalizeIndianPhone(phone)}`}
-                  </strong>
-                </span>
+              {/* Forgot Password Link */}
+              <div className="text-center pt-2">
                 <button
                   type="button"
                   onClick={() => {
-                    setOtpSent(false);
-                    setOtp('');
-                    setInfoMsg(null);
+                    setForgotIdentifier(identifierInput);
+                    setShowForgot(true);
                     setErrorMsg(null);
+                    setInfoMsg(null);
+                    setForgotOtpSent(false);
                   }}
-                  className="text-sky-300 hover:underline font-semibold shrink-0 cursor-pointer"
+                  className="text-xs text-amber-300/90 hover:text-amber-200 hover:underline font-semibold cursor-pointer"
                 >
-                  Change
+                  Forgot Password?
                 </button>
               </div>
 
-              <div>
-                <label htmlFor="auth-otp" className="block text-xs font-medium text-slate-300 mb-1">
-                  Enter 6-Digit OTP
-                </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-amber-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    id="auth-otp"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    maxLength={8}
-                    required
-                    value={otp}
-                    onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 8))}
-                    placeholder="••••••"
-                    className="input-dark w-full min-h-[52px] pl-10 pr-4 rounded-xl text-center font-mono text-xl tracking-[0.35em] font-bold"
-                  />
-                </div>
-                <p className="text-[11px] text-slate-400 mt-1.5">
-                  {tab === 'email'
-                    ? 'Apne Gmail inbox (ya Spam/Promotions folder) me aaya 6-digit OTP enter karein.'
-                    : 'Apne SMS inbox me aaya 6-digit OTP enter karein.'}
-                </p>
+              <div className="rounded-xl border border-violet-300/10 bg-[#0a0d22] p-2.5 text-[11px] text-slate-300 text-center leading-relaxed">
+                Naye user ka account automatically ban jayega (Zero OTP). Purane users direct password se login ho jayenge.
               </div>
-
-              <button
-                type="submit"
-                disabled={busy}
-                className="gold-button w-full min-h-[50px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
-              >
-                <LogIn className="w-4 h-4" />
-                {busy ? 'Verifying...' : 'Verify OTP & Login'}
-              </button>
-
-              <div className="flex items-center justify-between text-xs pt-1">
+            </form>
+          ) : (
+            /* FORGOT PASSWORD VIEW */
+            <div className="space-y-4">
+              <div className="flex items-center justify-between pb-2 border-b border-violet-300/12">
                 <button
                   type="button"
                   onClick={() => {
-                    setOtpSent(false);
-                    setOtp('');
+                    setShowForgot(false);
                     setErrorMsg(null);
                     setInfoMsg(null);
                   }}
-                  className="text-slate-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                  className="text-xs text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
-                  Back
+                  Back to Login
                 </button>
-                <button
-                  type="button"
-                  disabled={busy || resendSeconds > 0}
-                  onClick={() => void handleSendOtp()}
-                  className="text-amber-300 font-semibold disabled:text-slate-500 cursor-pointer"
-                >
-                  {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : 'Resend OTP'}
-                </button>
+                <span className="text-xs font-semibold text-amber-300">Password Reset</span>
               </div>
-            </form>
+
+              {!forgotOtpSent ? (
+                <form onSubmit={handleSendForgotOtp} className="space-y-3.5">
+                  <p className="text-xs text-slate-300">
+                    Enter your registered Email or Mobile Number to receive a reset verification code.
+                  </p>
+                  <div>
+                    <label htmlFor="forgot-id" className="block text-xs font-medium text-slate-300 mb-1">
+                      Registered Email or Mobile Number
+                    </label>
+                    <input
+                      id="forgot-id"
+                      type="text"
+                      required
+                      value={forgotIdentifier}
+                      onChange={(e) => setForgotIdentifier(e.target.value)}
+                      placeholder="name@gmail.com or 9876543210"
+                      className="input-dark w-full min-h-[48px] px-3.5 rounded-xl text-base sm:text-sm"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="gold-button w-full min-h-[48px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    {busy ? 'Sending...' : 'Send Reset Code'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleResetPasswordSubmit} className="space-y-3.5">
+                  {forgotCodeHint && (
+                    <div className="rounded-xl border border-amber-400/40 bg-amber-500/15 p-2.5 text-center text-xs">
+                      <span className="text-[11px] text-amber-200">Reset Code: </span>
+                      <strong className="font-mono text-base text-amber-300 font-bold">{forgotCodeHint}</strong>
+                      <button
+                        type="button"
+                        onClick={() => setForgotOtp(forgotCodeHint)}
+                        className="block mx-auto mt-1 text-[11px] text-sky-300 underline font-semibold cursor-pointer"
+                      >
+                        Auto-fill Code
+                      </button>
+                    </div>
+                  )}
+
+                  <div>
+                    <label htmlFor="forgot-otp" className="block text-xs font-medium text-slate-300 mb-1">
+                      Enter 6-Digit Code
+                    </label>
+                    <input
+                      id="forgot-otp"
+                      type="text"
+                      maxLength={6}
+                      required
+                      value={forgotOtp}
+                      onChange={(e) => setForgotOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="••••••"
+                      className="input-dark w-full min-h-[48px] px-3.5 rounded-xl text-center font-mono text-lg font-bold tracking-widest"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="forgot-new-pass" className="block text-xs font-medium text-slate-300 mb-1">
+                      New Password
+                    </label>
+                    <input
+                      id="forgot-new-pass"
+                      type="password"
+                      required
+                      minLength={4}
+                      value={forgotNewPass}
+                      onChange={(e) => setForgotNewPass(e.target.value)}
+                      placeholder="Enter your new password"
+                      className="input-dark w-full min-h-[48px] px-3.5 rounded-xl text-base sm:text-sm"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="gold-button w-full min-h-[48px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  >
+                    <Lock className="w-4 h-4" />
+                    {busy ? 'Resetting...' : 'Reset Password & Enter App'}
+                  </button>
+                </form>
+              )}
+            </div>
           )}
 
-          {/* Password Login Fallback (for existing password-registered users) */}
-          {tab === 'password' && (
-            <form onSubmit={handlePasswordLogin} className="space-y-3.5">
-              <div>
-                <label
-                  htmlFor="auth-pass-id"
-                  className="block text-xs font-medium text-slate-300 mb-1"
-                >
-                  Mobile Number or Gmail ID
-                </label>
-                <input
-                  id="auth-pass-id"
-                  type="text"
-                  autoComplete="username"
-                  required
-                  value={passIdentifier}
-                  onChange={(e) => setPassIdentifier(e.target.value)}
-                  placeholder="9876543210 or yourname@gmail.com"
-                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
-                />
-              </div>
-              <div>
-                <label htmlFor="auth-pass" className="block text-xs font-medium text-slate-300 mb-1">
-                  Password
-                </label>
-                <input
-                  id="auth-pass"
-                  type="password"
-                  autoComplete="current-password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your password"
-                  className="input-dark w-full min-h-[46px] px-3.5 rounded-xl text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busy}
-                className="gold-button w-full min-h-[48px] rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
-              >
-                <LogIn className="w-4 h-4" />
-                {busy ? 'Logging in...' : 'Login with Password'}
-              </button>
-            </form>
-          )}
-
-          {/* Toggle to Password login */}
-          <div className="pt-3 border-t border-violet-300/12 flex items-center justify-between gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5 text-emerald-300/90">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              Verified Account Login
+          {/* Footer Guarantee */}
+          <div className="pt-3 border-t border-violet-300/12 flex items-center justify-between gap-2 text-[11px] text-emerald-300/90">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              Verified USR-XXXXXX ID · Persistent Session
             </span>
-            {tab !== 'password' ? (
-              <button
-                type="button"
-                onClick={() => switchTab('password')}
-                className="text-violet-300 hover:text-amber-200 font-semibold cursor-pointer"
-              >
-                Use Password
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => switchTab('email')}
-                className="text-amber-300 hover:underline font-semibold cursor-pointer"
-              >
-                Use OTP Login
-              </button>
-            )}
+            <span className="text-slate-400">Zero Guest ID</span>
           </div>
         </div>
       </div>

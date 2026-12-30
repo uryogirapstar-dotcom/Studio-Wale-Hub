@@ -42,8 +42,8 @@ interface AddMoneyModalProps {
 type PaymentMethodId = 'all_upi' | 'qr' | 'bank';
 type ModalStep = 'pay' | 'verify' | 'status' | 'history';
 
-const PRESET_AMOUNTS = [10, 50, 100, 500];
-const MIN_DEPOSIT_INR = 10;
+const PRESET_AMOUNTS = [1, 10, 50, 100];
+const MIN_DEPOSIT_INR = 1;
 
 function isValidUpiId(upiId: string): boolean {
   return /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64}$/.test(upiId.trim());

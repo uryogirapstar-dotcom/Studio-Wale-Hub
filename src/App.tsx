@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Menu,
   PlusCircle,
+  RotateCcw,
   ShoppingBag,
   Wallet,
   Wrench,
@@ -1194,6 +1195,20 @@ export default function App() {
           </button>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                void appUpdate.applyUpdate();
+              }}
+              aria-label="Reload App / Fetch Latest Update"
+              title="Reload App / Fetch Latest Update"
+              className="relative h-9 w-9 sm:h-10 sm:w-10 rounded-xl bg-[#121636]/90 border border-violet-300/18 hover:border-amber-400/55 flex items-center justify-center text-slate-300 hover:text-amber-200 transition cursor-pointer shrink-0"
+            >
+              <RotateCcw className={`w-3.5 h-3.5 ${appUpdate.checking ? 'animate-spin' : ''}`} />
+              {appUpdate.needRefresh && (
+                <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping" />
+              )}
+            </button>
             <button
               type="button"
               onClick={() => {
