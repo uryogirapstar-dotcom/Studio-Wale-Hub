@@ -635,60 +635,68 @@ export function startAdminOrderWatcher(params: {
     void pollNow();
   }, 10000);
 
-  const channel = supabase
-    .channel('swh_admin_orders_live_alerts')
-    .on(
-      'postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'admin_orders' },
-      (payload) => {
-        const row = (payload.new || {}) as Record<string, any>;
-        if (!row.id) return;
-        const seeded = new Set(loadAdminSeededOrderIds() || []);
-        if (!seeded.has(String(row.id))) {
-          seeded.add(String(row.id));
-          saveAdminSeededOrderIds(Array.from(seeded));
-          emitAdminNotif(
-            buildAdminNewOrderNotification({
-              id: String(row.id),
-              guestId: String(row.guest_id || ''),
-              serviceName: String(row.service_name || 'New Service Order'),
-              quantity: Number(row.quantity) || 0,
-              totalAmount: Number(row.total_amount) || 0,
-              status: String(row.status || 'pending'),
-              createdAt: String(row.created_at || new Date().toISOString()),
-            }),
-          );
-        }
-      },
-    )
-    .on(
-      'postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'order_notifications', filter: 'audience=eq.admin' },
-      (payload) => {
-        const row = (payload.new || {}) as Record<string, any>;
-        if (!row.order_id) return;
-        emitAdminNotif({
-          id: `ADMIN-NEW-${row.order_id}`,
-          audience: 'admin',
-          guestId: String(row.guest_id || ''),
-          orderId: String(row.order_id),
-          eventType: String(row.event_type || 'new_order'),
-          status: String(row.status || 'pending'),
-          title: String(row.title || 'New Order!'),
-          body: String(row.body || ''),
-          amount: Number(row.amount) || 0,
-          refundedAmount: Number(row.refunded_amount) || 0,
-          serviceName: String(row.service_name || ''),
-          createdAt: String(row.created_at || new Date().toISOString()),
-        });
-      },
-    )
-    .subscribe();
+  let channel: ReturnType<typeof supabase.channel> | null = null;
+  try {
+    const adminChannelName = `swh_admin_orders_live_alerts_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    channel = supabase
+      .channel(adminChannelName)
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'admin_orders' },
+        (payload) => {
+          const row = (payload.new || {}) as Record<string, any>;
+          if (!row.id) return;
+          const seeded = new Set(loadAdminSeededOrderIds() || []);
+          if (!seeded.has(String(row.id))) {
+            seeded.add(String(row.id));
+            saveAdminSeededOrderIds(Array.from(seeded));
+            emitAdminNotif(
+              buildAdminNewOrderNotification({
+                id: String(row.id),
+                guestId: String(row.guest_id || ''),
+                serviceName: String(row.service_name || 'New Service Order'),
+                quantity: Number(row.quantity) || 0,
+                totalAmount: Number(row.total_amount) || 0,
+                status: String(row.status || 'pending'),
+                createdAt: String(row.created_at || new Date().toISOString()),
+              }),
+            );
+          }
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'order_notifications', filter: 'audience=eq.admin' },
+        (payload) => {
+          const row = (payload.new || {}) as Record<string, any>;
+          if (!row.order_id) return;
+          emitAdminNotif({
+            id: `ADMIN-NEW-${row.order_id}`,
+            audience: 'admin',
+            guestId: String(row.guest_id || ''),
+            orderId: String(row.order_id),
+            eventType: String(row.event_type || 'new_order'),
+            status: String(row.status || 'pending'),
+            title: String(row.title || 'New Order!'),
+            body: String(row.body || ''),
+            amount: Number(row.amount) || 0,
+            refundedAmount: Number(row.refunded_amount) || 0,
+            serviceName: String(row.service_name || ''),
+            createdAt: String(row.created_at || new Date().toISOString()),
+          });
+        },
+      )
+      .subscribe();
+  } catch {
+    channel = null;
+  }
 
   return () => {
     stopped = true;
     window.clearInterval(pollTimer);
-    void supabase.removeChannel(channel);
+    if (channel) {
+      void supabase.removeChannel(channel).catch(() => undefined);
+    }
   };
 }
 
@@ -815,55 +823,63 @@ export function startClientOrderWatcher(params: {
     void pollNow();
   }, 12000);
 
-  const channel = supabase
-    .channel(`swh_client_orders_live_${guestId}`)
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'admin_orders', filter: `guest_id=eq.${guestId}` },
-      (payload) => {
-        const row = (payload.new || {}) as Record<string, any>;
-        if (!row.id || !row.status) return;
-        const notif = buildClientStatusNotification({
-          id: String(row.id),
-          guestId: String(row.guest_id || guestId),
-          serviceName: String(row.service_name || 'Order'),
-          status: String(row.status),
-          totalAmount: Number(row.total_amount) || 0,
-          refundedAmount: Number(row.refunded_amount) || 0,
-          updatedAt: String(row.updated_at || new Date().toISOString()),
-        });
-        if (notif) {
-          emitClientNotif(notif);
-        }
-      },
-    )
-    .on(
-      'postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'order_notifications', filter: `guest_id=eq.${guestId}` },
-      (payload) => {
-        const row = (payload.new || {}) as Record<string, any>;
-        if (!row.order_id || row.audience !== 'client') return;
-        emitClientNotif({
-          id: `ORD-${row.order_id}-${row.status}`,
-          audience: 'client',
-          guestId: String(row.guest_id || guestId),
-          orderId: String(row.order_id),
-          eventType: String(row.event_type || 'status_update'),
-          status: String(row.status || 'pending'),
-          title: String(row.title || 'Order Update'),
-          body: String(row.body || ''),
-          amount: Number(row.amount) || 0,
-          refundedAmount: Number(row.refunded_amount) || 0,
-          serviceName: String(row.service_name || ''),
-          createdAt: String(row.created_at || new Date().toISOString()),
-        });
-      },
-    )
-    .subscribe();
+  let channel: ReturnType<typeof supabase.channel> | null = null;
+  try {
+    const clientChannelName = `swh_client_orders_live_${guestId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    channel = supabase
+      .channel(clientChannelName)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'admin_orders', filter: `guest_id=eq.${guestId}` },
+        (payload) => {
+          const row = (payload.new || {}) as Record<string, any>;
+          if (!row.id || !row.status) return;
+          const notif = buildClientStatusNotification({
+            id: String(row.id),
+            guestId: String(row.guest_id || guestId),
+            serviceName: String(row.service_name || 'Order'),
+            status: String(row.status),
+            totalAmount: Number(row.total_amount) || 0,
+            refundedAmount: Number(row.refunded_amount) || 0,
+            updatedAt: String(row.updated_at || new Date().toISOString()),
+          });
+          if (notif) {
+            emitClientNotif(notif);
+          }
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'order_notifications', filter: `guest_id=eq.${guestId}` },
+        (payload) => {
+          const row = (payload.new || {}) as Record<string, any>;
+          if (!row.order_id || row.audience !== 'client') return;
+          emitClientNotif({
+            id: `ORD-${row.order_id}-${row.status}`,
+            audience: 'client',
+            guestId: String(row.guest_id || guestId),
+            orderId: String(row.order_id),
+            eventType: String(row.event_type || 'status_update'),
+            status: String(row.status || 'pending'),
+            title: String(row.title || 'Order Update'),
+            body: String(row.body || ''),
+            amount: Number(row.amount) || 0,
+            refundedAmount: Number(row.refunded_amount) || 0,
+            serviceName: String(row.service_name || ''),
+            createdAt: String(row.created_at || new Date().toISOString()),
+          });
+        },
+      )
+      .subscribe();
+  } catch {
+    channel = null;
+  }
 
   return () => {
     stopped = true;
     window.clearInterval(pollTimer);
-    void supabase.removeChannel(channel);
+    if (channel) {
+      void supabase.removeChannel(channel).catch(() => undefined);
+    }
   };
 }

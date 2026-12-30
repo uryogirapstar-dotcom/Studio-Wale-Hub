@@ -199,15 +199,17 @@ export async function fetchSupabaseAdminOverview(): Promise<AdminOverviewRespons
     updatedAt: String(t.updated_at || ''),
   }));
 
-  const referrals: ReferralRecord[] = (referralsRes.data || []).map((r: any) => ({
-    id: String(r.id),
-    referrerGuestId: String(r.referrer_guest_id || ''),
-    referredGuestId: String(r.referred_guest_id || ''),
-    bonusEarned: Number(r.bonus_earned) || 0,
-    qualifyingDeposits: Number(r.qualifying_deposits) || 0,
-    createdAt: String(r.created_at || ''),
-    lastRewardAt: r.last_reward_at ? String(r.last_reward_at) : null,
-  }));
+  const referrals: ReferralRecord[] = (referralsRes.data || [])
+    .filter((r: any) => !String(r.id || '').startsWith('CRED-'))
+    .map((r: any) => ({
+      id: String(r.id),
+      referrerGuestId: String(r.referrer_guest_id || ''),
+      referredGuestId: String(r.referred_guest_id || ''),
+      bonusEarned: Number(r.bonus_earned) || 0,
+      qualifyingDeposits: Number(r.qualifying_deposits) || 0,
+      createdAt: String(r.created_at || ''),
+      lastRewardAt: r.last_reward_at ? String(r.last_reward_at) : null,
+    }));
 
   return {
     stats: {
@@ -550,5 +552,199 @@ export async function mirrorUserToSupabase(user: {
     // Non-fatal; server sync also handles persistence
   }
 }
+
+export async function approveSupabaseDirectPayment(
+  paymentId: string,
+  adminNote: string,
+): Promise<void> {
+  const { data: payRow, error: payErr } = await supabase
+    .from('admin_payments')
+    .select('*')
+    .eq('id', paymentId)
+    .maybeSingle();
+  if (payErr || !payRow) throw new Error(payErr?.message || 'Payment request not found.');
+  if (payRow.status !== 'pending') throw new Error('This payment has already been reviewed.');
+
+  const amount = Number(payRow.amount) || 0;
+  const guestId = String(payRow.guest_id || '');
+  const now = new Date().toISOString();
+
+  const { error: updPayErr } = await supabase
+    .from('admin_payments')
+    .update({
+      status: 'approved',
+      admin_note: adminNote || 'Verified & approved by Admin',
+      reviewed_at: now,
+    })
+    .eq('id', paymentId);
+  if (updPayErr) throw new Error(`Payment approval failed: ${updPayErr.message}`);
+
+  const { data: userRow } = await supabase
+    .from('admin_users')
+    .select('wallet_balance,pending_payments')
+    .eq('guest_id', guestId)
+    .maybeSingle();
+  if (userRow) {
+    const nextBal = Math.round(((Number(userRow.wallet_balance) || 0) + amount) * 100) / 100;
+    const nextPending = Math.max(0, (Number(userRow.pending_payments) || 1) - 1);
+    await supabase
+      .from('admin_users')
+      .update({ wallet_balance: nextBal, pending_payments: nextPending, last_active_at: now })
+      .eq('guest_id', guestId);
+  }
+}
+
+export async function rejectSupabaseDirectPayment(
+  paymentId: string,
+  adminNote: string,
+): Promise<void> {
+  const { data: payRow, error: payErr } = await supabase
+    .from('admin_payments')
+    .select('guest_id,status')
+    .eq('id', paymentId)
+    .maybeSingle();
+  if (payErr || !payRow) throw new Error(payErr?.message || 'Payment request not found.');
+  if (payRow.status !== 'pending') throw new Error('This payment has already been reviewed.');
+
+  const now = new Date().toISOString();
+  const { error } = await supabase
+    .from('admin_payments')
+    .update({
+      status: 'rejected',
+      admin_note: adminNote || 'Payment could not be verified.',
+      reviewed_at: now,
+    })
+    .eq('id', paymentId);
+  if (error) throw new Error(`Payment rejection failed: ${error.message}`);
+
+  const { data: userRow } = await supabase
+    .from('admin_users')
+    .select('pending_payments')
+    .eq('guest_id', payRow.guest_id)
+    .maybeSingle();
+  if (userRow) {
+    await supabase
+      .from('admin_users')
+      .update({ pending_payments: Math.max(0, (Number(userRow.pending_payments) || 1) - 1) })
+      .eq('guest_id', payRow.guest_id);
+  }
+}
+
+export async function approveSupabaseDirectWithdrawal(
+  withdrawalId: string,
+  adminNote: string,
+): Promise<void> {
+  const now = new Date().toISOString();
+  const { error } = await supabase
+    .from('admin_withdrawals')
+    .update({
+      status: 'approved',
+      admin_note: adminNote || 'UPI payout completed.',
+      reviewed_at: now,
+    })
+    .eq('id', withdrawalId);
+  if (error) throw new Error(`Withdrawal approval failed: ${error.message}`);
+}
+
+export async function rejectSupabaseDirectWithdrawal(
+  withdrawalId: string,
+  adminNote: string,
+): Promise<void> {
+  const { data: wRow, error: fetchErr } = await supabase
+    .from('admin_withdrawals')
+    .select('*')
+    .eq('id', withdrawalId)
+    .maybeSingle();
+  if (fetchErr || !wRow) throw new Error(fetchErr?.message || 'Withdrawal request not found.');
+  if (wRow.status !== 'pending') throw new Error('Withdrawal already reviewed.');
+
+  const now = new Date().toISOString();
+  const { error } = await supabase
+    .from('admin_withdrawals')
+    .update({
+      status: 'rejected',
+      admin_note: adminNote || 'Withdrawal rejected and refunded to wallet.',
+      reviewed_at: now,
+    })
+    .eq('id', withdrawalId);
+  if (error) throw new Error(`Withdrawal rejection failed: ${error.message}`);
+
+  const { data: userRow } = await supabase
+    .from('admin_users')
+    .select('wallet_balance')
+    .eq('guest_id', wRow.guest_id)
+    .maybeSingle();
+  if (userRow) {
+    const refunded = Math.round(((Number(userRow.wallet_balance) || 0) + (Number(wRow.amount) || 0)) * 100) / 100;
+    await supabase
+      .from('admin_users')
+      .update({ wallet_balance: refunded, last_active_at: now })
+      .eq('guest_id', wRow.guest_id);
+  }
+}
+
+export async function blockSupabaseDirectCustomer(
+  guestId: string,
+  blocked: boolean,
+  blockedReason: string,
+): Promise<void> {
+  const { error } = await supabase
+    .from('admin_users')
+    .update({
+      blocked,
+      blocked_reason: blocked ? blockedReason : '',
+    })
+    .eq('guest_id', guestId);
+  if (error) throw new Error(`Customer block update failed: ${error.message}`);
+}
+
+export async function adjustSupabaseDirectCustomer(
+  guestId: string,
+  payload: {
+    target: 'wallet' | 'coins';
+    action: 'add' | 'deduct';
+    amount: number;
+    reason: string;
+  },
+): Promise<void> {
+  const { data: userRow, error: fetchErr } = await supabase
+    .from('admin_users')
+    .select('wallet_balance,coin_balance')
+    .eq('guest_id', guestId)
+    .maybeSingle();
+  if (fetchErr || !userRow) throw new Error(fetchErr?.message || 'Customer not found.');
+
+  const delta = payload.action === 'add' ? payload.amount : -payload.amount;
+  if (payload.target === 'coins') {
+    const nextCoins = Math.max(0, Math.floor((Number(userRow.coin_balance) || 0) + delta));
+    const { error } = await supabase
+      .from('admin_users')
+      .update({ coin_balance: nextCoins, last_active_at: new Date().toISOString() })
+      .eq('guest_id', guestId);
+    if (error) throw new Error(`Coin adjustment failed: ${error.message}`);
+  } else {
+    const nextBal = Math.max(0, Math.round(((Number(userRow.wallet_balance) || 0) + delta) * 100) / 100);
+    const { error } = await supabase
+      .from('admin_users')
+      .update({ wallet_balance: nextBal, last_active_at: new Date().toISOString() })
+      .eq('guest_id', guestId);
+    if (error) throw new Error(`Wallet adjustment failed: ${error.message}`);
+  }
+}
+
+export async function updateSupabaseDirectTicket(
+  ticketId: string,
+  payload: { status?: 'open' | 'replied' | 'resolved'; adminReply?: string },
+): Promise<void> {
+  const updates: Record<string, any> = {
+    updated_at: new Date().toISOString(),
+  };
+  if (payload.status) updates.status = payload.status;
+  if (payload.adminReply !== undefined) updates.admin_reply = payload.adminReply;
+
+  const { error } = await supabase.from('admin_tickets').update(updates).eq('id', ticketId);
+  if (error) throw new Error(`Ticket update failed: ${error.message}`);
+}
+
 
 

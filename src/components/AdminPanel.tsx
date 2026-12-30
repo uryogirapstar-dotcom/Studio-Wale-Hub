@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowLeft,
@@ -99,10 +99,17 @@ import {
 } from '../lib/appSettings';
 import { ADMIN_OWNER_EMAIL, supabase } from '../lib/supabase';
 import {
+  adjustSupabaseDirectCustomer,
+  approveSupabaseDirectPayment,
+  approveSupabaseDirectWithdrawal,
+  blockSupabaseDirectCustomer,
   fetchSupabaseAdminOverview,
   refundSupabaseDirectOrder,
+  rejectSupabaseDirectPayment,
+  rejectSupabaseDirectWithdrawal,
   saveSupabaseDirectAppSettings,
   updateSupabaseDirectOrderStatus,
+  updateSupabaseDirectTicket,
 } from '../lib/supabaseAdmin';
 import {
   clearNotificationHistory,
@@ -526,6 +533,16 @@ export function AdminPanel({
     }
   }, [token, status?.authenticated, supaSession, loadOverview]);
 
+  const loadOverviewRef = useRef(loadOverview);
+  useEffect(() => {
+    loadOverviewRef.current = loadOverview;
+  }, [loadOverview]);
+
+  const bgMonitorRef = useRef(bgMonitorEnabled);
+  useEffect(() => {
+    bgMonitorRef.current = bgMonitorEnabled;
+  }, [bgMonitorEnabled]);
+
   useEffect(() => {
     const authed = Boolean((token && status?.authenticated) || supaSession);
     if (!authed) return;
@@ -537,14 +554,14 @@ export function AdminPanel({
       if (perm === 'prompt') {
         void ensureNotificationPermission().then((nextPerm) => {
           setNotifPermission(nextPerm);
-          if (nextPerm === 'granted' && bgMonitorEnabled) {
+          if (nextPerm === 'granted' && bgMonitorRef.current) {
             void syncNativeOrderMonitor({
               audience: 'admin',
               backgroundServiceEnabled: true,
             });
           }
         });
-      } else if (perm === 'granted' && bgMonitorEnabled) {
+      } else if (perm === 'granted' && bgMonitorRef.current) {
         void syncNativeOrderMonitor({
           audience: 'admin',
           backgroundServiceEnabled: true,
@@ -571,35 +588,43 @@ export function AdminPanel({
         setToast({ type: 'ok', text: `${notif.title} — ${notif.body}` });
       },
       onNewOrderDetected: () => {
-        void loadOverview();
+        void loadOverviewRef.current();
       },
     });
 
-    const usersChannel = supabase
-      .channel('swh_admin_users_live')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'admin_users' },
-        (payload: any) => {
-          if (payload?.eventType === 'INSERT' && payload?.new?.guest_id) {
-            const newId = String(payload.new.guest_id);
-            const contact = String(payload.new.contact_phone || payload.new.contact_email || '');
-            setToast({
-              type: 'ok',
-              text: `New User ID Joined: ${newId}${contact ? ` (${contact})` : ''}`,
-            });
-          }
-          void loadOverview();
-        },
-      )
-      .subscribe();
+    let usersChannel: ReturnType<typeof supabase.channel> | null = null;
+    try {
+      const usersChannelName = `swh_admin_users_live_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      usersChannel = supabase
+        .channel(usersChannelName)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'admin_users' },
+          (payload: any) => {
+            if (payload?.eventType === 'INSERT' && payload?.new?.guest_id) {
+              const newId = String(payload.new.guest_id);
+              const contact = String(payload.new.contact_phone || payload.new.contact_email || '');
+              setToast({
+                type: 'ok',
+                text: `New User ID Joined: ${newId}${contact ? ` (${contact})` : ''}`,
+              });
+            }
+            void loadOverviewRef.current();
+          },
+        )
+        .subscribe();
+    } catch {
+      usersChannel = null;
+    }
 
     return () => {
       stopWatcher();
       cleanPush?.();
-      void supabase.removeChannel(usersChannel);
+      if (usersChannel) {
+        void supabase.removeChannel(usersChannel).catch(() => undefined);
+      }
     };
-  }, [token, status?.authenticated, supaSession, bgMonitorEnabled, loadOverview]);
+  }, [token, status?.authenticated, supaSession]);
 
   async function handleRequestAdminNotifPermission() {
     const res = await ensureNotificationPermission();
@@ -1504,13 +1529,23 @@ export function AdminPanel({
   };
 
   async function handleApprovePayment(id: string) {
-    if (!token) {
+    if (!token && !supaSession) {
       requireBackendToast();
       return;
     }
     setBanner(null);
+    const noteText = paymentNotes[id] || '';
     try {
-      await approveAdminPayment(token, id, { adminNote: paymentNotes[id] || '' });
+      if (token) {
+        try {
+          await approveAdminPayment(token, id, { adminNote: noteText });
+        } catch (err) {
+          if (!supaSession) throw err;
+          await approveSupabaseDirectPayment(id, noteText);
+        }
+      } else {
+        await approveSupabaseDirectPayment(id, noteText);
+      }
       await loadOverview();
       onPublicDataChanged();
       setBanner({ type: 'ok', text: 'Payment verified and customer wallet credited.' });
@@ -1520,13 +1555,23 @@ export function AdminPanel({
   }
 
   async function handleRejectPayment(id: string) {
-    if (!token) {
+    if (!token && !supaSession) {
       requireBackendToast();
       return;
     }
     setBanner(null);
+    const noteText = paymentNotes[id] || 'Payment could not be verified.';
     try {
-      await rejectAdminPayment(token, id, paymentNotes[id] || 'Payment could not be verified.');
+      if (token) {
+        try {
+          await rejectAdminPayment(token, id, noteText);
+        } catch (err) {
+          if (!supaSession) throw err;
+          await rejectSupabaseDirectPayment(id, noteText);
+        }
+      } else {
+        await rejectSupabaseDirectPayment(id, noteText);
+      }
       await loadOverview();
       setBanner({ type: 'ok', text: 'Payment marked rejected.' });
     } catch (err) {
@@ -1592,13 +1637,23 @@ export function AdminPanel({
   }
 
   async function handleApproveWithdrawal(id: string) {
-    if (!token) {
+    if (!token && !supaSession) {
       requireBackendToast();
       return;
     }
     setBanner(null);
+    const noteText = withdrawalNotes[id] || 'UPI payout completed.';
     try {
-      await approveAdminWithdrawal(token, id, withdrawalNotes[id] || 'UPI payout completed.');
+      if (token) {
+        try {
+          await approveAdminWithdrawal(token, id, noteText);
+        } catch (err) {
+          if (!supaSession) throw err;
+          await approveSupabaseDirectWithdrawal(id, noteText);
+        }
+      } else {
+        await approveSupabaseDirectWithdrawal(id, noteText);
+      }
       await loadOverview();
       onPublicDataChanged();
       setBanner({ type: 'ok', text: `Withdrawal ${id} marked Paid & Approved.` });
@@ -1608,17 +1663,23 @@ export function AdminPanel({
   }
 
   async function handleRejectWithdrawal(id: string) {
-    if (!token) {
+    if (!token && !supaSession) {
       requireBackendToast();
       return;
     }
     setBanner(null);
+    const noteText = withdrawalNotes[id] || 'Withdrawal rejected and refunded to wallet.';
     try {
-      await rejectAdminWithdrawal(
-        token,
-        id,
-        withdrawalNotes[id] || 'Withdrawal rejected and refunded to wallet.',
-      );
+      if (token) {
+        try {
+          await rejectAdminWithdrawal(token, id, noteText);
+        } catch (err) {
+          if (!supaSession) throw err;
+          await rejectSupabaseDirectWithdrawal(id, noteText);
+        }
+      } else {
+        await rejectSupabaseDirectWithdrawal(id, noteText);
+      }
       await loadOverview();
       onPublicDataChanged();
       setBanner({ type: 'ok', text: `Withdrawal ${id} rejected and refunded to customer wallet.` });
@@ -1628,7 +1689,7 @@ export function AdminPanel({
   }
 
   async function handleToggleCustomerBlock(guestId: string, currentlyBlocked: boolean) {
-    if (!token) {
+    if (!token && !supaSession) {
       requireBackendToast();
       return;
     }
@@ -1636,7 +1697,16 @@ export function AdminPanel({
     setBanner(null);
     try {
       const reason = !currentlyBlocked ? blockReasonInput[guestId]?.trim() || 'Suspended by Admin' : '';
-      await blockAdminCustomer(token, guestId, !currentlyBlocked, reason);
+      if (token) {
+        try {
+          await blockAdminCustomer(token, guestId, !currentlyBlocked, reason);
+        } catch (err) {
+          if (!supaSession) throw err;
+          await blockSupabaseDirectCustomer(guestId, !currentlyBlocked, reason);
+        }
+      } else {
+        await blockSupabaseDirectCustomer(guestId, !currentlyBlocked, reason);
+      }
       await loadOverview();
       onPublicDataChanged();
       setBanner({
@@ -1655,7 +1725,7 @@ export function AdminPanel({
   async function handleManualAdjust(e: React.FormEvent) {
     e.preventDefault();
     if (!adjustTarget) return;
-    if (!token) {
+    if (!token && !supaSession) {
       requireBackendToast();
       return;
     }
@@ -1666,14 +1736,24 @@ export function AdminPanel({
         setBanner({ type: 'err', text: 'Enter a valid positive amount.' });
         return;
       }
-      await adjustAdminCustomer(token, adjustTarget, {
+      const adjustPayload = {
         target: adjustType,
         action: adjustAction,
         amount: numAmount,
         reason:
           adjustReason.trim() ||
           `Admin ${adjustAction === 'add' ? 'credit' : 'deduct'} (${adjustType})`,
-      });
+      };
+      if (token) {
+        try {
+          await adjustAdminCustomer(token, adjustTarget, adjustPayload);
+        } catch (err) {
+          if (!supaSession) throw err;
+          await adjustSupabaseDirectCustomer(adjustTarget, adjustPayload);
+        }
+      } else {
+        await adjustSupabaseDirectCustomer(adjustTarget, adjustPayload);
+      }
       const updatedTarget = adjustTarget;
       const label = adjustType === 'coins' ? 'Coins' : 'Wallet (₹)';
       setAdjustTarget(null);
@@ -1836,14 +1916,23 @@ export function AdminPanel({
   }
 
   async function handleTicketAction(id: string, status: TicketStatus, existingReply: string) {
-    if (!token) {
+    if (!token && !supaSession) {
       requireBackendToast();
       return;
     }
     setBanner(null);
     try {
       const replyText = ticketReplies[id] !== undefined ? ticketReplies[id].trim() : existingReply;
-      await updateAdminTicket(token, id, { status, adminReply: replyText });
+      if (token) {
+        try {
+          await updateAdminTicket(token, id, { status, adminReply: replyText });
+        } catch (err) {
+          if (!supaSession) throw err;
+          await updateSupabaseDirectTicket(id, { status, adminReply: replyText });
+        }
+      } else {
+        await updateSupabaseDirectTicket(id, { status, adminReply: replyText });
+      }
       await loadOverview();
       setBanner({ type: 'ok', text: `Ticket ${id} updated.` });
     } catch (err) {

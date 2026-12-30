@@ -454,27 +454,33 @@ function startSharedListener(): void {
   refreshFromSource();
 
   // Live Supabase Realtime subscription on both app_settings and offers tables
-  const channel = supabase
-    .channel('app_settings_and_offers_realtime')
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: APP_SETTINGS_COLLECTION, filter: `id=eq.${APP_SETTINGS_DOC_ID}` },
-      (payload) => {
-        const nextRow = (payload.new || null) as Record<string, any> | null;
-        if (nextRow && typeof nextRow === 'object') {
-          const mapped = mapSupabaseRowToAppSettings(nextRow);
-          broadcastSnapshot(mapped);
-        }
-      },
-    )
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: OFFERS_TABLE },
-      () => {
-        refreshFromSource();
-      },
-    )
-    .subscribe();
+  let channel: ReturnType<typeof supabase.channel> | null = null;
+  try {
+    const channelName = `app_settings_and_offers_realtime_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    channel = supabase
+      .channel(channelName)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: APP_SETTINGS_COLLECTION, filter: `id=eq.${APP_SETTINGS_DOC_ID}` },
+        (payload) => {
+          const nextRow = (payload.new || null) as Record<string, any> | null;
+          if (nextRow && typeof nextRow === 'object') {
+            const mapped = mapSupabaseRowToAppSettings(nextRow);
+            broadcastSnapshot(mapped);
+          }
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: OFFERS_TABLE },
+        () => {
+          refreshFromSource();
+        },
+      )
+      .subscribe();
+  } catch {
+    channel = null;
+  }
 
   const pollId =
     typeof window !== 'undefined' ? window.setInterval(refreshFromSource, 15000) : null;
@@ -490,7 +496,9 @@ function startSharedListener(): void {
     if (typeof window !== 'undefined') {
       window.removeEventListener('focus', onFocus);
     }
-    void supabase.removeChannel(channel);
+    if (channel) {
+      void supabase.removeChannel(channel).catch(() => undefined);
+    }
   };
 }
 

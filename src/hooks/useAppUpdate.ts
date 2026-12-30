@@ -18,6 +18,8 @@ async function fetchServerVersion(): Promise<ServerVersionInfo | null> {
       headers: { 'Cache-Control': 'no-cache' },
     });
     if (!res.ok) return null;
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return null;
     const data = (await res.json()) as {
       buildId?: unknown;
       version?: unknown;

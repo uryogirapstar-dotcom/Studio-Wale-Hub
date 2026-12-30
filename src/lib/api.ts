@@ -27,6 +27,22 @@ import type {
   TicketStatus,
   WithdrawalRequestRecord,
 } from '../types';
+import {
+  supaApplyReferralCode,
+  supaCreateCustomerOrder,
+  supaCreateSupportTicket,
+  supaCreateWithdrawalRequest,
+  supaFetchGuestDashboard,
+  supaFetchReferralSummary,
+  supaFetchSupportTickets,
+  supaLoginGuestWithContact,
+  supaRegisterCustomerWithContact,
+  supaResetCustomerPassword,
+  supaSendAuthOtp,
+  supaSubmitPaymentRequest,
+  supaSyncGuestCoins,
+  supaUpdateGuestProfile,
+} from './supabaseClientOps';
 
 export interface StoredGuestCredentials {
   guestId: string;
@@ -102,6 +118,43 @@ export function resolveApiUrl(path: string): string {
   return `${base}${path.startsWith('/') ? '' : '/'}${path}`;
 }
 
+function isStandaloneNoBackend(): boolean {
+  if (typeof window === 'undefined') return false;
+  const base = (import.meta.env.VITE_API_BASE_URL || '').trim();
+  if (base) return false;
+  const proto = window.location?.protocol || '';
+  const host = window.location?.hostname || '';
+  const port = window.location?.port || '';
+  // Capacitor Android/iOS WebView loads from https://localhost (no port) or capacitor://localhost
+  return (
+    proto === 'capacitor:' ||
+    proto === 'file:' ||
+    ((host === 'localhost' || host === '127.0.0.1') && port === '')
+  );
+}
+
+async function withSupabaseFallback<T>(
+  apiFn: () => Promise<T>,
+  supaFn: () => Promise<T>,
+): Promise<T> {
+  if (isStandaloneNoBackend()) {
+    return supaFn();
+  }
+  try {
+    return await apiFn();
+  } catch (err) {
+    const isBackendMissing =
+      !(err instanceof ApiError) ||
+      err.status === 503 ||
+      err.status === 404 ||
+      err.status === 502;
+    if (isBackendMissing) {
+      return supaFn();
+    }
+    throw err;
+  }
+}
+
 async function requestJson<T>(
   url: string,
   options: RequestInit = {},
@@ -120,7 +173,7 @@ async function requestJson<T>(
       response.redirected
         ? 'API server redirected to sign-in. Configure a public backend URL or use cloud sync.'
         : 'Server endpoint unavailable right now.',
-      response.status || 503,
+      response.status === 200 ? 503 : response.status || 503,
     );
   }
 
@@ -184,21 +237,29 @@ export async function updateGuestProfile(
   creds: StoredGuestCredentials,
   payload: GuestProfileUpdatePayload,
 ): Promise<{ guest: GuestAccountSummary }> {
-  return requestJson('/api/guest/profile', {
-    method: 'PUT',
-    headers: guestHeaders(creds),
-    body: JSON.stringify(payload),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/guest/profile', {
+        method: 'PUT',
+        headers: guestHeaders(creds),
+        body: JSON.stringify(payload),
+      }),
+    () => supaUpdateGuestProfile(creds, payload),
+  );
 }
 
 export async function loginGuestWithContact(
   identifier: string,
   password: string,
 ): Promise<GuestLoginResponse> {
-  return requestJson('/api/guest/login', {
-    method: 'POST',
-    body: JSON.stringify({ identifier, password }),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/guest/login', {
+        method: 'POST',
+        body: JSON.stringify({ identifier, password }),
+      }),
+    () => supaLoginGuestWithContact(identifier, password),
+  );
 }
 
 export async function registerCustomerWithContact(payload: {
@@ -206,10 +267,14 @@ export async function registerCustomerWithContact(payload: {
   password: string;
   displayName?: string;
 }): Promise<GuestLoginResponse> {
-  return requestJson('/api/auth/register', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/auth/register', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    () => supaRegisterCustomerWithContact(payload),
+  );
 }
 
 export async function resetCustomerPassword(payload: {
@@ -217,10 +282,14 @@ export async function resetCustomerPassword(payload: {
   otp: string;
   newPassword: string;
 }): Promise<GuestLoginResponse> {
-  return requestJson('/api/auth/reset-password', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    () => supaResetCustomerPassword(payload),
+  );
 }
 
 export async function fetchAuthProviders(): Promise<{
@@ -228,7 +297,10 @@ export async function fetchAuthProviders(): Promise<{
   emailResendConfigured: boolean;
   phoneSmsConfigured: boolean;
 }> {
-  return requestJson('/api/auth/providers');
+  return withSupabaseFallback(
+    () => requestJson('/api/auth/providers'),
+    async () => ({ emailOtp: true, emailResendConfigured: false, phoneSmsConfigured: false }),
+  );
 }
 
 export async function sendAuthOtp(payload: {
@@ -243,10 +315,14 @@ export async function sendAuthOtp(payload: {
   expiresInSeconds?: number;
   resendAfterSeconds?: number;
 }> {
-  return requestJson('/api/auth/send-otp', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/auth/send-otp', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    () => supaSendAuthOtp(payload),
+  );
 }
 
 export async function verifyAuthOtp(payload: {
@@ -283,91 +359,127 @@ export async function rotateGuestRecoveryCode(
 export async function fetchSupportTickets(
   creds: StoredGuestCredentials,
 ): Promise<{ tickets: SupportTicketRecord[]; supportSettings: SupportSettings }> {
-  return requestJson('/api/support/tickets', {
-    headers: guestHeaders(creds),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/support/tickets', {
+        headers: guestHeaders(creds),
+      }),
+    () => supaFetchSupportTickets(creds),
+  );
 }
 
 export async function createSupportTicket(
   creds: StoredGuestCredentials,
   payload: { subject: string; message: string; referenceId?: string },
 ): Promise<{ ticket: SupportTicketRecord }> {
-  return requestJson('/api/support/tickets', {
-    method: 'POST',
-    headers: guestHeaders(creds),
-    body: JSON.stringify(payload),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/support/tickets', {
+        method: 'POST',
+        headers: guestHeaders(creds),
+        body: JSON.stringify(payload),
+      }),
+    () => supaCreateSupportTicket(creds, payload),
+  );
 }
 
 export async function fetchReferralSummary(
   creds: StoredGuestCredentials,
 ): Promise<ReferralSummaryResponse> {
-  return requestJson('/api/referrals/me', {
-    headers: guestHeaders(creds),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/referrals/me', {
+        headers: guestHeaders(creds),
+      }),
+    () => supaFetchReferralSummary(creds),
+  );
 }
 
 export async function applyReferralCode(
   creds: StoredGuestCredentials,
   referralCode: string,
 ): Promise<{ ok: boolean; referredByCode: string }> {
-  return requestJson('/api/referrals/apply', {
-    method: 'POST',
-    headers: guestHeaders(creds),
-    body: JSON.stringify({ referralCode }),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/referrals/apply', {
+        method: 'POST',
+        headers: guestHeaders(creds),
+        body: JSON.stringify({ referralCode }),
+      }),
+    () => supaApplyReferralCode(creds, referralCode),
+  );
 }
 
 export async function fetchGuestDashboard(
   creds: StoredGuestCredentials,
 ): Promise<GuestDashboardResponse> {
-  return requestJson('/api/guest/me', {
-    headers: guestHeaders(creds),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/guest/me', {
+        headers: guestHeaders(creds),
+      }),
+    () => supaFetchGuestDashboard(creds),
+  );
 }
 
 export async function submitPaymentRequest(
   creds: StoredGuestCredentials,
   payload: { amount: number; utrReference: string; senderNote: string },
 ): Promise<{ payment: PaymentRequestRecord; walletBalance: number }> {
-  return requestJson('/api/payments', {
-    method: 'POST',
-    headers: guestHeaders(creds),
-    body: JSON.stringify(payload),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/payments', {
+        method: 'POST',
+        headers: guestHeaders(creds),
+        body: JSON.stringify(payload),
+      }),
+    () => supaSubmitPaymentRequest(creds, payload),
+  );
 }
 
 export async function createCustomerOrder(
   creds: StoredGuestCredentials,
   payload: { serviceId: string; targetLink: string; quantity: number },
 ): Promise<{ order: OrderRecord; walletBalance: number }> {
-  return requestJson('/api/orders', {
-    method: 'POST',
-    headers: guestHeaders(creds),
-    body: JSON.stringify(payload),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/orders', {
+        method: 'POST',
+        headers: guestHeaders(creds),
+        body: JSON.stringify(payload),
+      }),
+    () => supaCreateCustomerOrder(creds, payload),
+  );
 }
 
 export async function syncGuestCoins(
   creds: StoredGuestCredentials,
   coinBalance: number,
 ): Promise<{ coinBalance: number }> {
-  return requestJson('/api/guest/coins', {
-    method: 'POST',
-    headers: guestHeaders(creds),
-    body: JSON.stringify({ coinBalance }),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/guest/coins', {
+        method: 'POST',
+        headers: guestHeaders(creds),
+        body: JSON.stringify({ coinBalance }),
+      }),
+    () => supaSyncGuestCoins(creds, coinBalance),
+  );
 }
 
 export async function createWithdrawalRequest(
   creds: StoredGuestCredentials,
   payload: { amount: number; upiId: string; accountHolder: string },
 ): Promise<{ withdrawal: WithdrawalRequestRecord; walletBalance: number }> {
-  return requestJson('/api/withdrawals', {
-    method: 'POST',
-    headers: guestHeaders(creds),
-    body: JSON.stringify(payload),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/withdrawals', {
+        method: 'POST',
+        headers: guestHeaders(creds),
+        body: JSON.stringify(payload),
+      }),
+    () => supaCreateWithdrawalRequest(creds, payload),
+  );
 }
 
 // Admin API (token held only in React memory)
