@@ -537,17 +537,8 @@ export async function mirrorUserToSupabase(user: {
     last_active_at: now,
     created_at: user.createdAt || now,
   };
-  const extendedRow: Record<string, any> = {
-    ...baseRow,
-    auth_method: user.authMethod || (user.contactPhone ? 'phone_otp' : 'email_otp'),
-    is_verified: Boolean(user.isVerified),
-    is_guest: user.isGuest === true,
-  };
   try {
-    const { error } = await supabase.from('admin_users').upsert(extendedRow);
-    if (error && error.message?.toLowerCase().includes('column')) {
-      await supabase.from('admin_users').upsert(baseRow);
-    }
+    await supabase.from('admin_users').upsert(baseRow);
   } catch {
     // Non-fatal; server sync also handles persistence
   }

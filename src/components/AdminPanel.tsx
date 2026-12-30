@@ -4804,6 +4804,72 @@ export function AdminPanel({
                 Sign Out
               </button>
             </div>
+
+            <div className="rounded-2xl border border-amber-400/30 bg-amber-500/8 p-4 space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-xs sm:text-sm font-semibold text-amber-200">
+                    Client APK Signup &amp; Order Fix (One-Time Setup)
+                  </h3>
+                  <p className="text-[11px] text-slate-300 mt-0.5 leading-relaxed">
+                    Agar Client APK me RLS (42501) error aaye, bas niche wala SQL copy karein,
+                    Supabase SQL Editor khol kar Paste &amp; Run kar dein:
+                  </p>
+                </div>
+              </div>
+              <pre className="rounded-xl bg-[#060917] border border-violet-300/15 p-2.5 text-[10px] font-mono text-emerald-200 overflow-x-auto leading-relaxed select-all">
+{`grant usage on schema public to anon, authenticated;
+grant all on admin_users, admin_orders, admin_payments, admin_withdrawals, admin_tickets, admin_referrals to anon, authenticated;
+alter table admin_users disable row level security;
+alter table admin_orders disable row level security;
+alter table admin_payments disable row level security;
+alter table admin_withdrawals disable row level security;
+alter table admin_tickets disable row level security;
+alter table admin_referrals disable row level security;`}
+              </pre>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const sql = [
+                      'grant usage on schema public to anon, authenticated;',
+                      'grant all on admin_users, admin_orders, admin_payments, admin_withdrawals, admin_tickets, admin_referrals to anon, authenticated;',
+                      'alter table admin_users disable row level security;',
+                      'alter table admin_orders disable row level security;',
+                      'alter table admin_payments disable row level security;',
+                      'alter table admin_withdrawals disable row level security;',
+                      'alter table admin_tickets disable row level security;',
+                      'alter table admin_referrals disable row level security;',
+                    ].join('\n');
+                    try {
+                      await navigator.clipboard.writeText(sql);
+                      setBanner({
+                        type: 'ok',
+                        text: 'Fix SQL copy ho gaya! Ab Supabase SQL Editor me Paste karke Run dabayein.',
+                      });
+                    } catch {
+                      setBanner({
+                        type: 'err',
+                        text: 'Clipboard access denied — upar box se manually select karke copy karein.',
+                      });
+                    }
+                  }}
+                  className="min-h-[42px] px-3.5 rounded-xl border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-100 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  1-Tap Copy SQL
+                </button>
+                <a
+                  href="https://supabase.com/dashboard/project/kqgumhehevipqdlboqeh/sql/new"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[42px] px-3.5 rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-xs font-semibold text-emerald-100 inline-flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Open Supabase SQL Editor
+                </a>
+              </div>
+            </div>
           </div>
 
           {(hasSupabaseSession || !status?.envManaged) && (

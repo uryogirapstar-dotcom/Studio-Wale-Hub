@@ -99,15 +99,32 @@ export function useAppUpdate() {
     });
   }, []);
 
-  // Clean up any stale dev service worker when running in development preview
+  // Clean up any stale Service Worker in dev preview OR inside standalone Capacitor APKs
   useEffect(() => {
-    if (import.meta.env.PROD || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      return;
+    }
+    const isNativeCapWebView =
+      typeof window !== 'undefined' &&
+      (window.location?.protocol === 'capacitor:' ||
+        window.location?.protocol === 'file:' ||
+        ((window.location?.hostname === 'localhost' || window.location?.hostname === '127.0.0.1') &&
+          window.location?.port === '') ||
+        Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()));
+
+    if (import.meta.env.PROD && !isNativeCapWebView) {
       return;
     }
     navigator.serviceWorker
       .getRegistrations()
       .then((regs) => Promise.all(regs.map((r) => r.unregister())))
       .catch(() => undefined);
+    if (isNativeCapWebView && typeof caches !== 'undefined') {
+      caches
+        .keys()
+        .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+        .catch(() => undefined);
+    }
   }, []);
 
   // Automatically reload once when a new service worker takes control in production

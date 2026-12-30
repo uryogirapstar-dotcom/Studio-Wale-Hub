@@ -177,6 +177,24 @@ async function findUserByIdentifier(rawIdentifier: string): Promise<{
   return { user: intlMatch ?? null, isEmail, email, phone, identifier };
 }
 
+function isRlsError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  return (
+    error.code === '42501' ||
+    Boolean(error.message?.toLowerCase().includes('row-level security'))
+  );
+}
+
+function formatSupabaseWriteError(
+  error: { code?: string; message?: string } | null | undefined,
+  actionLabel: string,
+): string {
+  if (isRlsError(error)) {
+    return 'Database write blocked by Supabase RLS (42501). Open Supabase SQL Editor and run the 1-tap RLS disable SQL from SW Admin -> Profile.';
+  }
+  return `${actionLabel}: ${error?.message || 'Unknown cloud error'}`;
+}
+
 async function saveCredentialHash(guestId: string, identifier: string, passwordHash: string): Promise<void> {
   const ts = nowIso();
   const { error } = await supabase.from('admin_referrals').upsert({
@@ -189,7 +207,7 @@ async function saveCredentialHash(guestId: string, identifier: string, passwordH
     last_reward_at: ts,
   });
   if (error) {
-    throw new Error(`Could not save credentials to cloud: ${error.message}`);
+    throw new Error(formatSupabaseWriteError(error, 'Could not save credentials to cloud'));
   }
 }
 
@@ -292,7 +310,7 @@ export async function supaRegisterCustomerWithContact(payload: {
 
   const { error: insertErr } = await supabase.from('admin_users').upsert(newRow);
   if (insertErr) {
-    throw new Error(`Could not create account in cloud: ${insertErr.message}`);
+    throw new Error(formatSupabaseWriteError(insertErr, 'Could not create account in cloud'));
   }
   await saveCredentialHash(guestId, lookup.identifier, passwordHash);
 
@@ -571,15 +589,18 @@ export async function supaSubmitPaymentRequest(
   };
 
   const { error: insErr } = await supabase.from('admin_payments').insert(row);
-  if (insErr) throw new Error(`Could not submit payment request: ${insErr.message}`);
+  if (insErr) throw new Error(formatSupabaseWriteError(insErr, 'Could not submit payment request'));
 
-  await supabase
+  const { error: userUpdErr } = await supabase
     .from('admin_users')
     .update({
       pending_payments: (Number(userRow.pending_payments) || 0) + 1,
       last_active_at: ts,
     })
     .eq('guest_id', creds.guestId);
+  if (userUpdErr) {
+    throw new Error(formatSupabaseWriteError(userUpdErr, 'Could not update payment counter'));
+  }
 
   return {
     payment: {
@@ -654,9 +675,9 @@ export async function supaCreateCustomerOrder(
   };
 
   const { error: ordErr } = await supabase.from('admin_orders').insert(orderRow);
-  if (ordErr) throw new Error(`Order failed: ${ordErr.message}`);
+  if (ordErr) throw new Error(formatSupabaseWriteError(ordErr, 'Order failed'));
 
-  await supabase
+  const { error: balErr } = await supabase
     .from('admin_users')
     .update({
       wallet_balance: nextBalance,
@@ -664,6 +685,7 @@ export async function supaCreateCustomerOrder(
       last_active_at: ts,
     })
     .eq('guest_id', creds.guestId);
+  if (balErr) throw new Error(formatSupabaseWriteError(balErr, 'Could not deduct wallet balance'));
 
   return {
     order: {
@@ -741,12 +763,13 @@ export async function supaCreateWithdrawalRequest(
     created_at: ts,
     reviewed_at: '',
   });
-  if (insErr) throw new Error(`Withdrawal failed: ${insErr.message}`);
+  if (insErr) throw new Error(formatSupabaseWriteError(insErr, 'Withdrawal failed'));
 
-  await supabase
+  const { error: balErr } = await supabase
     .from('admin_users')
     .update({ wallet_balance: nextBalance, last_active_at: ts })
     .eq('guest_id', creds.guestId);
+  if (balErr) throw new Error(formatSupabaseWriteError(balErr, 'Could not update wallet balance'));
 
   return {
     withdrawal: {
@@ -789,7 +812,7 @@ export async function supaUpdateGuestProfile(
   }
 
   const { error: updErr } = await supabase.from('admin_users').update(updates).eq('guest_id', creds.guestId);
-  if (updErr) throw new Error(`Profile update failed: ${updErr.message}`);
+  if (updErr) throw new Error(formatSupabaseWriteError(updErr, 'Profile update failed'));
 
   return { guest: mapUserRow({ ...userRow, ...updates }) };
 }
@@ -850,7 +873,7 @@ export async function supaCreateSupportTicket(
   };
 
   const { error } = await supabase.from('admin_tickets').insert(row);
-  if (error) throw new Error(`Could not create ticket: ${error.message}`);
+  if (error) throw new Error(formatSupabaseWriteError(error, 'Could not create ticket'));
 
   return {
     ticket: {
@@ -956,7 +979,7 @@ export async function supaApplyReferralCode(
     created_at: ts,
     last_reward_at: '',
   });
-  if (error) throw new Error(`Could not apply referral code: ${error.message}`);
+  if (error) throw new Error(formatSupabaseWriteError(error, 'Could not apply referral code'));
 
   return { ok: true, referredByCode: deriveReferralCode(targetGuestId) };
 }
