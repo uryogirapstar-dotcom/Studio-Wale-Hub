@@ -96,6 +96,7 @@ import {
   fetchAppSettingsOnce,
   sanitizeAdSettings,
   sanitizeBroadcastNotification,
+  sanitizePaymentRules,
 } from '../lib/appSettings';
 import { ADMIN_OWNER_EMAIL, supabase } from '../lib/supabase';
 import {
@@ -474,7 +475,7 @@ export function AdminPanel({
           ? data.adSettings
           : supaApp?.adSettings ?? DEFAULT_AD_SETTINGS;
       setAdSettings(sanitizeAdSettings(rawAds));
-      setPaymentRules(data.paymentRules ?? supaApp?.paymentRules ?? DEFAULT_PAYMENT_RULES);
+      setPaymentRules(sanitizePaymentRules(data.paymentRules ?? supaApp?.paymentRules ?? DEFAULT_PAYMENT_RULES));
       setAppControl(
         data.appControl && Object.keys(data.appControl).length > 0
           ? data.appControl
@@ -1193,6 +1194,8 @@ export function AdminPanel({
           : '';
       let savedToSupabase = false;
 
+      const cleanRules = sanitizePaymentRules(paymentRules);
+      setPaymentRules(cleanRules);
       if (token) {
         const [serverRes] = await Promise.all([
           saveAdminPaymentSettings(token, {
@@ -1204,7 +1207,7 @@ export function AdminPanel({
             removeQr,
             bankDetails: normalizedBank,
           }),
-          saveAdminPaymentRules(token, paymentRules),
+          saveAdminPaymentRules(token, cleanRules),
         ]);
         nextQrUrl = removeQr ? '' : serverRes.paymentSettings.qrImageUrl || nextQrUrl;
         savedToSupabase = Boolean(serverRes.savedToSupabase);
@@ -1214,7 +1217,7 @@ export function AdminPanel({
           instructions: cleanInstructions,
           qrImageUrl: nextQrUrl,
           bankDetails: normalizedBank,
-          paymentRules,
+          paymentRules: cleanRules,
         }).catch(() => undefined);
       } else {
         await persistCloudSnapshot({
@@ -1223,7 +1226,7 @@ export function AdminPanel({
           instructions: cleanInstructions,
           qrImageUrl: nextQrUrl,
           bankDetails: normalizedBank,
-          paymentRules,
+          paymentRules: cleanRules,
         });
         savedToSupabase = true;
       }
@@ -1326,10 +1329,12 @@ export function AdminPanel({
         provider: adSettings.activeAdNetwork || adSettings.provider,
       });
       setAdSettings(cleanAds);
+      const cleanRules = sanitizePaymentRules(paymentRules);
+      setPaymentRules(cleanRules);
       if (token) {
-        await saveAdminPaymentRules(token, paymentRules);
+        await saveAdminPaymentRules(token, cleanRules);
       }
-      await persistCloudSnapshot({ adSettings: cleanAds, paymentRules });
+      await persistCloudSnapshot({ adSettings: cleanAds, paymentRules: cleanRules });
       setCloudLoaded(true);
       onPublicDataChanged();
       const networkLabel =
@@ -3185,7 +3190,51 @@ export function AdminPanel({
                       className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
                     />
                   </div>
+                  <div>
+                    <label htmlFor="pay-coins-per-inr" className="block text-xs font-medium text-slate-300 mb-1">
+                      Coins per ₹1 (Conversion Rate)
+                    </label>
+                    <input
+                      id="pay-coins-per-inr"
+                      type="number"
+                      min={1}
+                      max={1000000}
+                      step="1"
+                      value={paymentRules.coinsPerInr ?? 100}
+                      onChange={(e) =>
+                        setPaymentRules((prev) => ({
+                          ...prev,
+                          coinsPerInr: Math.max(1, Math.round(Number(e.target.value) || 1)),
+                        }))
+                      }
+                      className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="pay-min-convert" className="block text-xs font-medium text-slate-300 mb-1">
+                      Minimum Coins to Convert
+                    </label>
+                    <input
+                      id="pay-min-convert"
+                      type="number"
+                      min={1}
+                      max={1000000}
+                      step="1"
+                      value={paymentRules.minCoinsToConvert ?? 100}
+                      onChange={(e) =>
+                        setPaymentRules((prev) => ({
+                          ...prev,
+                          minCoinsToConvert: Math.max(1, Math.round(Number(e.target.value) || 1)),
+                        }))
+                      }
+                      className="input-dark w-full min-h-[44px] px-3 rounded-xl text-sm font-mono"
+                    />
+                  </div>
                 </div>
+                <p className="text-[11px] text-amber-200/80">
+                  Live Coin Rate: {(paymentRules.coinsPerInr ?? 100).toLocaleString('en-IN')} Coins = ₹1.00 · Min Convert:{' '}
+                  {(paymentRules.minCoinsToConvert ?? 100).toLocaleString('en-IN')} Coins
+                </p>
               </div>
 
               <button
@@ -3852,7 +3901,51 @@ export function AdminPanel({
                   className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
                 />
               </div>
+              <div>
+                <label htmlFor="rew-coins-per-inr" className="block text-xs font-medium text-slate-300 mb-1">
+                  Coins per ₹1 (Coin → INR Rate)
+                </label>
+                <input
+                  id="rew-coins-per-inr"
+                  type="number"
+                  min={1}
+                  max={1000000}
+                  step="1"
+                  value={paymentRules.coinsPerInr ?? 100}
+                  onChange={(e) =>
+                    setPaymentRules((prev) => ({
+                      ...prev,
+                      coinsPerInr: Math.max(1, Math.round(Number(e.target.value) || 1)),
+                    }))
+                  }
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="rew-min-convert" className="block text-xs font-medium text-slate-300 mb-1">
+                  Minimum Coins to Convert
+                </label>
+                <input
+                  id="rew-min-convert"
+                  type="number"
+                  min={1}
+                  max={1000000}
+                  step="1"
+                  value={paymentRules.minCoinsToConvert ?? 100}
+                  onChange={(e) =>
+                    setPaymentRules((prev) => ({
+                      ...prev,
+                      minCoinsToConvert: Math.max(1, Math.round(Number(e.target.value) || 1)),
+                    }))
+                  }
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
             </div>
+            <p className="text-[11px] text-amber-200/80">
+              Client Conversion Rate: {(paymentRules.coinsPerInr ?? 100).toLocaleString('en-IN')} Coins = ₹1.00 (Minimum:{' '}
+              {(paymentRules.minCoinsToConvert ?? 100).toLocaleString('en-IN')} Coins)
+            </p>
             <button
               type="button"
               onClick={() => handleSaveAdSettings()}

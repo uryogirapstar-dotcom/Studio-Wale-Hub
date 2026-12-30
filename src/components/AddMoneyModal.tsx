@@ -629,7 +629,7 @@ export function AddMoneyModal({
                 >
                   <span className="flex items-center gap-2.5">
                     <ExternalLink className="w-4 h-4 text-amber-300" />
-                    <span>Open UPI App Directly (PhonePe / GPay / Paytm)</span>
+                    <span>Pay via UPI ID / QR (PhonePe · GPay · Paytm)</span>
                   </span>
                   <ArrowRight className="w-4 h-4 text-slate-300" />
                 </button>
@@ -818,16 +818,16 @@ export function AddMoneyModal({
 
                         {universalUpiUri && (
                           <div className="space-y-2 pt-1">
+                            <p className="text-[11px] text-emerald-200/95 leading-relaxed bg-emerald-500/10 border border-emerald-400/25 rounded-xl px-3 py-2 text-left">
+                              <strong>Best Way (No Risk Alert):</strong> Upar <strong>Copy UPI ID</strong> dabayein ya <strong>Download QR</strong> karke Paytm / PhonePe / GPay me <em>Scan from Gallery</em> ya <em>Pay to UPI ID</em> se pay karein.
+                            </p>
                             <a
                               href={universalUpiUri}
-                              className="w-full min-h-[44px] px-3 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-100 inline-flex items-center justify-center gap-1.5"
+                              className="w-full min-h-[42px] px-3 rounded-xl border border-violet-300/25 bg-[#14193a] hover:bg-[#1c2350] text-xs font-medium text-slate-200 inline-flex items-center justify-center gap-1.5"
                             >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              Open Any UPI App (GPay / PhonePe / Paytm)
+                              <ExternalLink className="w-3.5 h-3.5 text-amber-300" />
+                              Direct Open UPI App (Merchant UPI IDs only)
                             </a>
-                            <p className="text-[11px] text-amber-200/90 leading-relaxed bg-amber-500/10 border border-amber-400/25 rounded-xl px-2.5 py-2 text-left">
-                              <strong>Tip:</strong> Agar kisi UPI app me &ldquo;Risk Policy&rdquo; error aaye to <strong>Download QR</strong> karke app ke <strong>Scan from Gallery</strong> se pay karein, ya <strong>UPI ID copy</strong> karke manually payment karein.
-                            </p>
                           </div>
                         )}
 

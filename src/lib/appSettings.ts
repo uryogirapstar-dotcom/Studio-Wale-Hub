@@ -17,8 +17,8 @@ import { supabase } from './supabase';
 
 export type Unsubscribe = () => void;
 
-export const APP_VERSION_CODE = 4;
-export const APP_VERSION_NAME = '1.0.3';
+export const APP_VERSION_CODE = 5;
+export const APP_VERSION_NAME = '1.0.4';
 export const APP_SETTINGS_COLLECTION = 'app_settings';
 export const APP_SETTINGS_DOC_ID = 'main';
 export const OFFERS_TABLE = 'offers';
@@ -52,6 +52,8 @@ export const DEFAULT_PAYMENT_RULES: PaymentRules = {
   dailyLoginCoins: 20,
   dailyAdLimit: 10,
   milestoneBonusCoins: 100,
+  coinsPerInr: 100,
+  minCoinsToConvert: 100,
 };
 
 export const DEFAULT_APP_CONTROL: AppControlSettings = {
@@ -59,7 +61,7 @@ export const DEFAULT_APP_CONTROL: AppControlSettings = {
   maintenanceMessage: 'App is temporarily under maintenance. We will be back shortly.',
   forceUpdateEnabled: false,
   minVersionCode: 1,
-  latestVersionName: '1.0.3',
+  latestVersionName: '1.0.4',
   updateUrl: '',
   privacyPolicyUrl: '',
   supportLink: '',
@@ -173,6 +175,8 @@ export function sanitizePaymentRules(raw: Partial<PaymentRules> | undefined | nu
   const dailyCoins = Number(raw?.dailyLoginCoins);
   const adLimit = Number(raw?.dailyAdLimit);
   const milestoneCoins = Number(raw?.milestoneBonusCoins);
+  const coinsPerInr = Number(raw?.coinsPerInr);
+  const minCoinsToConvert = Number(raw?.minCoinsToConvert);
   return {
     minWithdrawal: Number.isFinite(minW) && minW >= 0 ? Math.min(1000000, Math.round(minW * 100) / 100) : 50,
     rewardCoinsPerAd: Number.isFinite(coins) && coins >= 0 ? Math.min(100000, Math.round(coins)) : 15,
@@ -181,6 +185,14 @@ export function sanitizePaymentRules(raw: Partial<PaymentRules> | undefined | nu
     milestoneBonusCoins:
       Number.isFinite(milestoneCoins) && milestoneCoins >= 0
         ? Math.min(1000000, Math.round(milestoneCoins))
+        : 100,
+    coinsPerInr:
+      Number.isFinite(coinsPerInr) && coinsPerInr >= 1
+        ? Math.min(1000000, Math.round(coinsPerInr))
+        : 100,
+    minCoinsToConvert:
+      Number.isFinite(minCoinsToConvert) && minCoinsToConvert >= 1
+        ? Math.min(1000000, Math.round(minCoinsToConvert))
         : 100,
   };
 }

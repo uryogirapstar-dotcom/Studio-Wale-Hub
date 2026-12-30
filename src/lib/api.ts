@@ -29,6 +29,7 @@ import type {
 } from '../types';
 import {
   supaApplyReferralCode,
+  supaConvertCoinsToWallet,
   supaCreateCustomerOrder,
   supaCreateSupportTicket,
   supaCreateWithdrawalRequest,
@@ -464,6 +465,26 @@ export async function syncGuestCoins(
         body: JSON.stringify({ coinBalance }),
       }),
     () => supaSyncGuestCoins(creds, coinBalance),
+  );
+}
+
+export async function convertCoinsToWallet(
+  creds: StoredGuestCredentials,
+  coinsToConvert: number,
+): Promise<{
+  coinBalance: number;
+  walletBalance: number;
+  convertedCoins: number;
+  creditedInr: number;
+}> {
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/guest/convert-coins', {
+        method: 'POST',
+        headers: guestHeaders(creds),
+        body: JSON.stringify({ coinsToConvert }),
+      }),
+    () => supaConvertCoinsToWallet(creds, coinsToConvert),
   );
 }
 

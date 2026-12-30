@@ -139,6 +139,8 @@ export interface PaymentRules {
   dailyLoginCoins?: number;
   dailyAdLimit?: number;
   milestoneBonusCoins?: number;
+  coinsPerInr?: number;
+  minCoinsToConvert?: number;
 }
 
 export interface AppControlSettings {

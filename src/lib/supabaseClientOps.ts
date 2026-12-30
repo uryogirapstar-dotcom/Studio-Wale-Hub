@@ -721,6 +721,83 @@ export async function supaSyncGuestCoins(
   return { coinBalance: safeCoins };
 }
 
+export async function supaConvertCoinsToWallet(
+  creds: StoredGuestCredentials,
+  coinsToConvertInput: number,
+): Promise<{
+  coinBalance: number;
+  walletBalance: number;
+  convertedCoins: number;
+  creditedInr: number;
+}> {
+  const coinsToConvert = Math.floor(Number(coinsToConvertInput));
+  if (!Number.isFinite(coinsToConvert) || coinsToConvert < 1) {
+    throw new Error('Enter a valid number of coins to convert.');
+  }
+
+  const [{ data: settingsRow }, { data: userRow, error: userErr }] = await Promise.all([
+    supabase.from('app_settings').select('payment_rules').eq('id', 'main').maybeSingle(),
+    supabase
+      .from('admin_users')
+      .select('wallet_balance,coin_balance,blocked,blocked_reason')
+      .eq('guest_id', creds.guestId)
+      .maybeSingle(),
+  ]);
+
+  if (userErr || !userRow) throw new Error('Account not found. Please log in again.');
+  if (userRow.blocked) throw new Error(userRow.blocked_reason || 'Account suspended.');
+
+  const rules = (settingsRow?.payment_rules || {}) as Record<string, unknown>;
+  const coinsPerInr = Math.max(
+    1,
+    Math.round(Number(rules.coinsPerInr ?? DEFAULT_PAYMENT_RULES.coinsPerInr ?? 100) || 100),
+  );
+  const minCoinsToConvert = Math.max(
+    1,
+    Math.round(
+      Number(rules.minCoinsToConvert ?? DEFAULT_PAYMENT_RULES.minCoinsToConvert ?? 100) || 100,
+    ),
+  );
+
+  if (coinsToConvert < minCoinsToConvert) {
+    throw new Error(
+      `Minimum ${minCoinsToConvert} Coins required to convert (${coinsPerInr} Coins = ₹1).`,
+    );
+  }
+
+  const currentCoins = Math.max(0, Math.floor(Number(userRow.coin_balance) || 0));
+  if (currentCoins < coinsToConvert) {
+    throw new Error(`Insufficient coins. You currently have ${currentCoins} Coins.`);
+  }
+
+  const creditedInr = Math.round((coinsToConvert / coinsPerInr) * 100) / 100;
+  if (creditedInr < 0.01) {
+    const minNeeded = Math.max(minCoinsToConvert, Math.ceil(coinsPerInr * 0.01));
+    throw new Error(`Convert at least ${minNeeded} Coins to receive at least ₹0.01.`);
+  }
+
+  const nextCoins = currentCoins - coinsToConvert;
+  const nextWallet = Math.round(((Number(userRow.wallet_balance) || 0) + creditedInr) * 100) / 100;
+  const { error: updErr } = await supabase
+    .from('admin_users')
+    .update({
+      coin_balance: nextCoins,
+      wallet_balance: nextWallet,
+      last_active_at: nowIso(),
+    })
+    .eq('guest_id', creds.guestId);
+  if (updErr) {
+    throw new Error(formatSupabaseWriteError(updErr, 'Could not convert coins'));
+  }
+
+  return {
+    coinBalance: nextCoins,
+    walletBalance: nextWallet,
+    convertedCoins: coinsToConvert,
+    creditedInr,
+  };
+}
+
 export async function supaCreateWithdrawalRequest(
   creds: StoredGuestCredentials,
   payload: { amount: number; upiId: string; accountHolder: string },

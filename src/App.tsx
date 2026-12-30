@@ -39,6 +39,7 @@ import type {
 import {
   applyReferralCode,
   clearStoredGuest,
+  convertCoinsToWallet,
   createCustomerOrder,
   createSupportTicket,
   createWithdrawalRequest,
@@ -738,6 +739,43 @@ export default function App() {
     if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
     await createWithdrawalRequest(creds, payload);
     await syncGuestDashboard(creds);
+  }
+
+  async function handleConvertCoins(coinsToConvert: number): Promise<{
+    coinBalance: number;
+    walletBalance: number;
+    creditedInr: number;
+  }> {
+    requireOnline();
+    if (!creds) throw new Error('Account session not ready. Please connect to the internet.');
+    if (rewardState.coins > 0) {
+      await syncGuestCoins(creds, rewardState.coins).catch(() => undefined);
+    }
+    const res = await convertCoinsToWallet(creds, coinsToConvert);
+    lastServerCoinsRef.current = res.coinBalance;
+    const nextRewardState: RewardState = {
+      ...rewardState,
+      coins: res.coinBalance,
+      coinHistory: appendCoinLedgerEntry(
+        rewardState.coinHistory,
+        'convert',
+        `Converted to ₹${res.creditedInr.toFixed(2)} INR Wallet`,
+        coinsToConvert,
+      ),
+    };
+    setRewardState(nextRewardState);
+    saveRewardState(creds.guestId, nextRewardState);
+    setWalletBalance(res.walletBalance);
+    setGuestSummary((prev) =>
+      prev ? { ...prev, walletBalance: res.walletBalance, coinBalance: res.coinBalance } : prev,
+    );
+    saveOfflineSnapshot({ walletBalance: res.walletBalance });
+    void syncGuestDashboard(creds).catch(() => undefined);
+    return {
+      coinBalance: res.coinBalance,
+      walletBalance: res.walletBalance,
+      creditedInr: res.creditedInr,
+    };
   }
 
   async function handlePlaceOrder(payload: {
@@ -1468,6 +1506,9 @@ export default function App() {
             minWithdrawal={paymentRules.minWithdrawal}
             withdrawals={withdrawals}
             onRequestWithdrawal={handleRequestWithdrawal}
+            coinsPerInr={paymentRules.coinsPerInr ?? 100}
+            minCoinsToConvert={paymentRules.minCoinsToConvert ?? 100}
+            onConvertCoins={handleConvertCoins}
             unreadNotificationsCount={clientNotifications.filter((n) => !n.read).length}
             backgroundMonitorEnabled={bgMonitorEnabled}
             onOpenNotifications={() => {

@@ -58,6 +58,8 @@ interface PaymentRules {
   dailyLoginCoins?: number;
   dailyAdLimit?: number;
   milestoneBonusCoins?: number;
+  coinsPerInr?: number;
+  minCoinsToConvert?: number;
 }
 
 interface BroadcastNotification {
@@ -614,6 +616,8 @@ function createInitialDb(): DatabaseSchema {
       dailyLoginCoins: 20,
       dailyAdLimit: 10,
       milestoneBonusCoins: 100,
+      coinsPerInr: 100,
+      minCoinsToConvert: 100,
     },
     broadcastNotification: {
       id: '',
@@ -706,6 +710,16 @@ function loadDb(): DatabaseSchema {
           milestoneBonusCoins: Number.isFinite(Number(parsed.paymentRules.milestoneBonusCoins))
             ? Math.max(0, Math.round(Number(parsed.paymentRules.milestoneBonusCoins)))
             : fallback.paymentRules.milestoneBonusCoins,
+          coinsPerInr:
+            Number.isFinite(Number(parsed.paymentRules.coinsPerInr)) &&
+            Number(parsed.paymentRules.coinsPerInr) >= 1
+              ? Math.min(1000000, Math.round(Number(parsed.paymentRules.coinsPerInr)))
+              : fallback.paymentRules.coinsPerInr,
+          minCoinsToConvert:
+            Number.isFinite(Number(parsed.paymentRules.minCoinsToConvert)) &&
+            Number(parsed.paymentRules.minCoinsToConvert) >= 1
+              ? Math.min(1000000, Math.round(Number(parsed.paymentRules.minCoinsToConvert)))
+              : fallback.paymentRules.minCoinsToConvert,
         }
       : fallback.paymentRules;
 
@@ -2387,6 +2401,87 @@ app.post('/api/guest/coins', requireGuest, (req, res) => {
   res.json({ coinBalance: guest.coinBalance });
 });
 
+// Convert reward coins directly into INR wallet balance using admin-configured conversion rate
+app.post('/api/guest/convert-coins', requireGuest, (req, res) => {
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const coinsToConvert = Math.floor(Number(req.body?.coinsToConvert));
+  if (!Number.isFinite(coinsToConvert) || coinsToConvert < 1) {
+    res.status(400).json({ error: 'Enter a valid number of coins to convert.' });
+    return;
+  }
+
+  const coinsPerInr = Math.max(1, Math.round(Number(db.paymentRules.coinsPerInr) || 100));
+  const minCoinsToConvert = Math.max(1, Math.round(Number(db.paymentRules.minCoinsToConvert) || 100));
+  if (coinsToConvert < minCoinsToConvert) {
+    res.status(400).json({
+      error: `Minimum ${minCoinsToConvert} Coins required to convert (${coinsPerInr} Coins = ₹1).`,
+    });
+    return;
+  }
+
+  const currentCoins = Math.max(0, Math.floor(Number(guest.coinBalance) || 0));
+  if (currentCoins < coinsToConvert) {
+    res.status(400).json({
+      error: `Insufficient coins. You currently have ${currentCoins} Coins.`,
+    });
+    return;
+  }
+
+  const creditedInr = roundMoney(coinsToConvert / coinsPerInr);
+  if (creditedInr < 0.01) {
+    const minNeeded = Math.max(minCoinsToConvert, Math.ceil(coinsPerInr * 0.01));
+    res.status(400).json({
+      error: `Convert at least ${minNeeded} Coins to receive at least ₹0.01.`,
+    });
+    return;
+  }
+
+  const ts = nowIso();
+  const txnId = generateEntityId('TXN');
+  guest.coinBalance = currentCoins - coinsToConvert;
+  guest.walletBalance = roundMoney(guest.walletBalance + creditedInr);
+  guest.lastActiveAt = ts;
+  guest.updatedAt = ts;
+
+  db.transactions.push({
+    id: txnId,
+    guestId: guest.guestId,
+    type: 'credit',
+    amount: creditedInr,
+    reason: `Converted ${coinsToConvert} Coins → ₹${creditedInr.toFixed(2)}`,
+    referenceId: txnId,
+    createdAt: ts,
+  });
+
+  saveDb(db);
+  void syncSingleUserToSupabase({
+    guestId: guest.guestId,
+    displayName: guest.displayName || '',
+    username: guest.username || '',
+    contactEmail: guest.contactEmail || '',
+    contactPhone: guest.contactPhone || '',
+    hasProfilePassword: Boolean(guest.profilePasswordHash),
+    authMethod: guest.authMethod || 'password',
+    isVerified: Boolean(guest.isVerified),
+    isGuest: Boolean(guest.isGuest),
+    walletBalance: guest.walletBalance,
+    coinBalance: guest.coinBalance,
+    blocked: Boolean(guest.blocked),
+    blockedReason: guest.blockedReason || '',
+    orderCount: db.orders.filter((o) => o.guestId === guest.guestId).length,
+    pendingPayments: db.payments.filter((p) => p.guestId === guest.guestId && p.status === 'pending').length,
+    lastActiveAt: ts,
+    createdAt: guest.createdAt,
+  });
+
+  res.json({
+    coinBalance: guest.coinBalance,
+    walletBalance: guest.walletBalance,
+    convertedCoins: coinsToConvert,
+    creditedInr,
+  });
+});
+
 // Rotate recovery code for current authenticated guest
 app.post('/api/guest/rotate-recovery', requireGuest, (req, res) => {
   const guest = (req as Request & { guest: GuestRecord }).guest;
@@ -4039,6 +4134,8 @@ app.put('/api/admin/payment-rules', requireAdmin, async (req, res) => {
   const dailyLogin = Math.round(Number(req.body?.dailyLoginCoins));
   const dailyLimit = Math.round(Number(req.body?.dailyAdLimit));
   const milestone = Math.round(Number(req.body?.milestoneBonusCoins));
+  const coinsPerInr = Math.round(Number(req.body?.coinsPerInr));
+  const minCoinsToConvert = Math.round(Number(req.body?.minCoinsToConvert));
 
   if (!Number.isFinite(minW) || minW < 1 || minW > 1000000) {
     res.status(400).json({ error: 'Minimum withdrawal must be between ₹1 and ₹1,000,000.' });
@@ -4055,6 +4152,11 @@ app.put('/api/admin/payment-rules', requireAdmin, async (req, res) => {
     dailyLoginCoins: Number.isFinite(dailyLogin) && dailyLogin >= 0 ? Math.min(100000, dailyLogin) : 20,
     dailyAdLimit: Number.isFinite(dailyLimit) && dailyLimit >= 0 ? Math.min(500, dailyLimit) : 10,
     milestoneBonusCoins: Number.isFinite(milestone) && milestone >= 0 ? Math.min(1000000, milestone) : 100,
+    coinsPerInr: Number.isFinite(coinsPerInr) && coinsPerInr >= 1 ? Math.min(1000000, coinsPerInr) : 100,
+    minCoinsToConvert:
+      Number.isFinite(minCoinsToConvert) && minCoinsToConvert >= 1
+        ? Math.min(1000000, minCoinsToConvert)
+        : 100,
   };
   writeDbLocalOnly(db);
   try {

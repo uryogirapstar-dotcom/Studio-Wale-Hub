@@ -75,6 +75,13 @@ interface MenuViewProps {
     upiId: string;
     accountHolder: string;
   }) => Promise<void>;
+  coinsPerInr?: number;
+  minCoinsToConvert?: number;
+  onConvertCoins?: (coinsToConvert: number) => Promise<{
+    coinBalance: number;
+    walletBalance: number;
+    creditedInr: number;
+  }>;
   unreadNotificationsCount?: number;
   backgroundMonitorEnabled?: boolean;
   onOpenNotifications?: () => void;
@@ -128,6 +135,9 @@ export function MenuView({
   minWithdrawal = 50,
   withdrawals = [],
   onRequestWithdrawal,
+  coinsPerInr = 100,
+  minCoinsToConvert = 100,
+  onConvertCoins,
   unreadNotificationsCount = 0,
   backgroundMonitorEnabled = true,
   onOpenNotifications,
@@ -139,6 +149,65 @@ export function MenuView({
   const [wdHolder, setWdHolder] = useState('');
   const [wdBusy, setWdBusy] = useState(false);
   const [wdStatus, setWdStatus] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [convertInput, setConvertInput] = useState('');
+  const [convertBusy, setConvertBusy] = useState(false);
+  const [convertStatus, setConvertStatus] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const safeCoinsPerInr = Math.max(1, Math.round(coinsPerInr));
+  const safeMinConvert = Math.max(1, Math.round(minCoinsToConvert));
+  const parsedConvertCoins = Math.floor(Number(convertInput) || 0);
+  const previewInr =
+    parsedConvertCoins > 0 ? Math.round((parsedConvertCoins / safeCoinsPerInr) * 100) / 100 : 0;
+
+  async function handleConvertSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!onConvertCoins) return;
+    setConvertStatus(null);
+    const amountCoins = Math.floor(Number(convertInput));
+    if (!Number.isFinite(amountCoins) || amountCoins < 1) {
+      setConvertStatus({ type: 'err', text: 'Enter the number of coins to convert.' });
+      return;
+    }
+    if (amountCoins < safeMinConvert) {
+      setConvertStatus({
+        type: 'err',
+        text: `Minimum ${safeMinConvert.toLocaleString('en-IN')} Coins required to convert.`,
+      });
+      return;
+    }
+    if (amountCoins > coinBalance) {
+      setConvertStatus({
+        type: 'err',
+        text: `Insufficient coins. Available: ${coinBalance.toLocaleString('en-IN')} Coins.`,
+      });
+      return;
+    }
+    const expectedInr = Math.round((amountCoins / safeCoinsPerInr) * 100) / 100;
+    if (expectedInr < 0.01) {
+      const minNeeded = Math.max(safeMinConvert, Math.ceil(safeCoinsPerInr * 0.01));
+      setConvertStatus({
+        type: 'err',
+        text: `Enter at least ${minNeeded.toLocaleString('en-IN')} Coins (minimum ₹0.01).`,
+      });
+      return;
+    }
+    setConvertBusy(true);
+    try {
+      const res = await onConvertCoins(amountCoins);
+      setConvertInput('');
+      setConvertStatus({
+        type: 'ok',
+        text: `Converted ${amountCoins.toLocaleString('en-IN')} Coins → ${formatINR(res.creditedInr)} added to INR Wallet!`,
+      });
+    } catch (err) {
+      setConvertStatus({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Coin conversion failed. Please try again.',
+      });
+    } finally {
+      setConvertBusy(false);
+    }
+  }
 
   async function handleWithdrawSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -343,8 +412,11 @@ export function MenuView({
             <p className="font-display text-3xl sm:text-4xl font-bold text-amber-300 tabular-nums mt-1">
               {coinBalance.toLocaleString('en-IN')} <span className="text-lg font-semibold">Coins</span>
             </p>
-            <p className="text-xs text-slate-300 mt-1">
-              All coins earned from In-App Ads, Daily Login &amp; Order Milestones are stored here.
+            <p className="text-xs text-emerald-300/90 font-semibold mt-0.5 tabular-nums">
+              Wallet Value: ≈ {formatINR(Math.round((coinBalance / safeCoinsPerInr) * 100) / 100)}{' '}
+              <span className="text-slate-400 font-normal">
+                ({safeCoinsPerInr.toLocaleString('en-IN')} Coins = ₹1)
+              </span>
             </p>
           </div>
           <div className="h-12 w-12 rounded-2xl bg-amber-500/20 border border-amber-400/45 flex items-center justify-center text-amber-300 shrink-0">
@@ -373,11 +445,96 @@ export function MenuView({
           </div>
         </div>
 
+        {onConvertCoins && (
+          <form
+            onSubmit={handleConvertSubmit}
+            className="rounded-2xl border border-emerald-400/30 bg-[#0c112b]/90 p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <h3 className="text-sm font-bold text-white">Convert Coins → ₹ INR Wallet</h3>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  Rate: {safeCoinsPerInr.toLocaleString('en-IN')} Coins = ₹1 · Min:{' '}
+                  {safeMinConvert.toLocaleString('en-IN')} Coins
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setConvertInput(String(safeMinConvert))}
+                  disabled={coinBalance < safeMinConvert}
+                  className="px-2.5 py-1 rounded-lg border border-violet-300/22 bg-[#161b40] text-[11px] font-semibold text-slate-200 hover:border-amber-400/50 cursor-pointer disabled:opacity-40"
+                >
+                  Min
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConvertInput(String(Math.floor(coinBalance / 2)))}
+                  disabled={Math.floor(coinBalance / 2) < safeMinConvert}
+                  className="px-2.5 py-1 rounded-lg border border-violet-300/22 bg-[#161b40] text-[11px] font-semibold text-slate-200 hover:border-amber-400/50 cursor-pointer disabled:opacity-40"
+                >
+                  50%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConvertInput(String(coinBalance))}
+                  disabled={coinBalance < 1}
+                  className="px-2.5 py-1 rounded-lg border border-amber-400/40 bg-amber-500/15 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 cursor-pointer disabled:opacity-40"
+                >
+                  Max
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <div className="flex-1">
+                <input
+                  type="number"
+                  min={safeMinConvert}
+                  max={Math.max(safeMinConvert, coinBalance)}
+                  step="1"
+                  value={convertInput}
+                  onChange={(e) => setConvertInput(e.target.value)}
+                  placeholder={`Enter coins (min ${safeMinConvert})`}
+                  aria-label="Coins to convert to INR"
+                  className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={convertBusy || coinBalance < safeMinConvert || parsedConvertCoins < safeMinConvert}
+                className="gold-button min-h-[44px] px-5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                <RefreshCw className={`w-4 h-4 ${convertBusy ? 'animate-spin' : ''}`} />
+                <span>
+                  {convertBusy
+                    ? 'Converting...'
+                    : previewInr > 0
+                      ? `Convert → ${formatINR(previewInr)}`
+                      : 'Convert to INR'}
+                </span>
+              </button>
+            </div>
+
+            {convertStatus && (
+              <div
+                className={`rounded-xl px-3 py-2 text-xs font-medium ${
+                  convertStatus.type === 'ok'
+                    ? 'bg-emerald-500/15 border border-emerald-400/35 text-emerald-200'
+                    : 'bg-rose-500/15 border border-rose-400/35 text-rose-200'
+                }`}
+              >
+                {convertStatus.text}
+              </div>
+            )}
+          </form>
+        )}
+
         {coinHistory.length > 0 ? (
           <div className="rounded-2xl border border-violet-300/14 bg-[#0a0e24]/80 p-3.5 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-semibold text-slate-200">Recent Coin Wallet Activity</p>
-              <span className="text-[11px] text-slate-400 tabular-nums">{coinHistory.length} credits</span>
+              <span className="text-[11px] text-slate-400 tabular-nums">{coinHistory.length} entries</span>
             </div>
             <div className="divide-y divide-violet-300/10 max-h-48 overflow-y-auto pr-1">
               {coinHistory.slice(0, 8).map((entry) => (
@@ -388,8 +545,12 @@ export function MenuView({
                       {formatDateTime(entry.createdAt)}
                     </p>
                   </div>
-                  <span className="font-mono text-xs font-bold text-amber-300 tabular-nums shrink-0">
-                    +{entry.coins} Coins
+                  <span
+                    className={`font-mono text-xs font-bold tabular-nums shrink-0 ${
+                      entry.source === 'convert' ? 'text-emerald-300' : 'text-amber-300'
+                    }`}
+                  >
+                    {entry.source === 'convert' ? `-${entry.coins} Coins` : `+${entry.coins} Coins`}
                   </span>
                 </div>
               ))}

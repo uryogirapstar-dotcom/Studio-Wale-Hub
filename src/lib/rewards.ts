@@ -1,4 +1,4 @@
-export type CoinSource = 'ad' | 'daily' | 'milestone';
+export type CoinSource = 'ad' | 'daily' | 'milestone' | 'convert';
 
 export interface CoinLedgerEntry {
   id: string;
@@ -50,7 +50,10 @@ function sanitizeCoinHistory(raw: unknown): CoinLedgerEntry[] {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Partial<CoinLedgerEntry>;
     const source: CoinSource =
-      obj.source === 'ad' || obj.source === 'daily' || obj.source === 'milestone'
+      obj.source === 'ad' ||
+      obj.source === 'daily' ||
+      obj.source === 'milestone' ||
+      obj.source === 'convert'
         ? obj.source
         : 'ad';
     const coins = Math.max(0, Math.round(Number(obj.coins) || 0));
