@@ -385,12 +385,18 @@ export default function App() {
 
   const syncPublicData = useCallback(async () => {
     const [bootstrap, cloud] = await Promise.all([
-      fetchBootstrap(),
+      fetchBootstrap().catch(() => null),
       fetchAppSettingsOnce().catch(() => null),
     ]);
 
+    if (!bootstrap && !cloud) {
+      throw new Error('Could not reach live cloud settings. Please check your internet connection.');
+    }
+
     const resolvedServices =
-      cloud && cloud.serviceRates.length > 0 ? cloud.serviceRates : sanitizeServiceRates(bootstrap.services);
+      cloud && cloud.serviceRates.length > 0
+        ? cloud.serviceRates
+        : sanitizeServiceRates(bootstrap?.services ?? []);
     const resolvedPayment: PaymentSettings = cloud
       ? {
           qrImageAvailable: Boolean(cloud.qrImageUrl),
@@ -400,22 +406,35 @@ export default function App() {
           instructions: cloud.instructions,
           updatedAt: typeof cloud.updatedAt === 'string' ? cloud.updatedAt : new Date().toISOString(),
         }
-      : bootstrap.paymentSettings;
+      : bootstrap?.paymentSettings ?? EMPTY_PAYMENT_SETTINGS;
     const resolvedBank = cloud
       ? cloud.bankDetails
-      : sanitizeBankDetails(bootstrap.bankDetails);
+      : sanitizeBankDetails(bootstrap?.bankDetails);
     const resolvedOffers = cloud
       ? cloud.offers
-      : sanitizeOffers(bootstrap.offers ?? []);
+      : sanitizeOffers(bootstrap?.offers ?? []);
     const resolvedAds = cloud?.adSettings
       ? cloud.adSettings
-      : sanitizeAdSettings(bootstrap.adSettings);
-    const resolvedRules = cloud?.paymentRules ?? bootstrap.paymentRules ?? DEFAULT_PAYMENT_RULES;
+      : sanitizeAdSettings(bootstrap?.adSettings);
+    const resolvedRules = cloud?.paymentRules ?? bootstrap?.paymentRules ?? DEFAULT_PAYMENT_RULES;
     const resolvedControl = cloud?.appControl
       ? cloud.appControl
-      : sanitizeAppControl(bootstrap.appControl);
+      : sanitizeAppControl(bootstrap?.appControl);
     const resolvedBroadcast =
-      cloud?.broadcastNotification ?? bootstrap.broadcastNotification ?? DEFAULT_BROADCAST_NOTIFICATION;
+      cloud?.broadcastNotification ?? bootstrap?.broadcastNotification ?? DEFAULT_BROADCAST_NOTIFICATION;
+    const resolvedSupport: SupportSettings = bootstrap?.supportSettings ?? {
+      ...EMPTY_SUPPORT_SETTINGS,
+      ...(cloud?.supportSettings || {}),
+    };
+    const resolvedReferral = bootstrap?.referralSettings ??
+      (cloud?.referralSettings
+        ? {
+            enabled: cloud.referralSettings.enabled,
+            commissionPercent: cloud.referralSettings.commissionPercent,
+            minDepositForBonus: cloud.referralSettings.minDepositForBonus,
+            updatedAt: typeof cloud.updatedAt === 'string' ? cloud.updatedAt : '',
+          }
+        : null);
 
     if (cloud) {
       hasCloudPaymentRef.current = true;
@@ -430,8 +449,8 @@ export default function App() {
     setPaymentRules(resolvedRules);
     setAppControl(resolvedControl);
     setBroadcastNotification(resolvedBroadcast);
-    setSupportSettings(bootstrap.supportSettings);
-    setReferralSettings(bootstrap.referralSettings);
+    setSupportSettings(resolvedSupport);
+    setReferralSettings(resolvedReferral);
 
     saveOfflineSnapshot({
       services: resolvedServices,
@@ -442,8 +461,8 @@ export default function App() {
       paymentRules: resolvedRules,
       appControl: resolvedControl,
       broadcastNotification: resolvedBroadcast,
-      supportSettings: bootstrap.supportSettings,
-      referralSettings: bootstrap.referralSettings,
+      supportSettings: resolvedSupport,
+      referralSettings: resolvedReferral,
     });
   }, []);
 

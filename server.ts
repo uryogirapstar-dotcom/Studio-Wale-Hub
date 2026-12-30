@@ -2581,8 +2581,8 @@ app.post('/api/payments', requireGuest, (req, res) => {
   const utrReference = sanitizeText(req.body?.utrReference, 80).toUpperCase();
   const senderNote = sanitizeText(req.body?.senderNote, 240);
 
-  if (!Number.isFinite(amountNum) || amountNum < 10 || amountNum > 1000000000) {
-    res.status(400).json({ error: 'Minimum deposit is ₹10. Enter an amount between ₹10 and ₹1,000,000,000.' });
+  if (!Number.isFinite(amountNum) || amountNum < 1 || amountNum > 1000000000) {
+    res.status(400).json({ error: 'Minimum deposit is ₹1. Enter an amount between ₹1 and ₹1,000,000,000.' });
     return;
   }
   const amount = roundMoney(amountNum);

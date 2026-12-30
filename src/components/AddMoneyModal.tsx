@@ -55,11 +55,10 @@ function generateUniqueTxnRef(): string {
   return `SWH${ts}${rand}`;
 }
 
-function buildDynamicUpiQuery(
+function buildSafeUpiQuery(
   upiId: string,
   accountLabel: string,
   amount: number,
-  txnRef: string,
 ): string {
   const rounded = Number(amount.toFixed(2));
   const cleanAmount = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
@@ -69,15 +68,13 @@ function buildDynamicUpiQuery(
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 40) || 'Studio Wale';
-  const cleanNote = `Studio Wale Wallet ${txnRef}`;
 
+  // Keep only NPCI P2P-safe params (omit tr/tn/"Wallet" keywords which trigger UPI "Risk Policy" blocks on personal UPI IDs)
   return [
     `pa=${encodeURIComponent(upiId.trim())}`,
     `pn=${encodeURIComponent(cleanName)}`,
     `am=${encodeURIComponent(cleanAmount)}`,
     'cu=INR',
-    `tr=${encodeURIComponent(txnRef)}`,
-    `tn=${encodeURIComponent(cleanNote)}`,
   ].join('&');
 }
 
@@ -170,10 +167,9 @@ export function AddMoneyModal({
   const canPayOnline = !isOffline && isValidAmount;
   const upiQuery =
     hasUpiId && isValidAmount
-      ? buildDynamicUpiQuery(trimmedUpiId, effectivePayment.accountLabel, parsedAmount, txnRef)
+      ? buildSafeUpiQuery(trimmedUpiId, effectivePayment.accountLabel, parsedAmount)
       : '';
   const universalUpiUri = upiQuery ? `upi://pay?${upiQuery}` : '';
-  const phonePeUpiUri = upiQuery ? `phonepe://pay?${upiQuery}` : '';
   const dynamicQrUrl = universalUpiUri
     ? `https://quickchart.io/qr?text=${encodeURIComponent(universalUpiUri)}&size=240&margin=2`
     : '';
@@ -504,7 +500,7 @@ export function AddMoneyModal({
                   setErrorMsg(null);
                   setAmount(e.target.value);
                 }}
-                placeholder="Enter amount (₹10 or more)"
+                placeholder="Enter amount (₹1 or more)"
                 className="input-dark w-full min-h-[52px] px-4 rounded-2xl text-lg font-mono tabular-nums"
               />
             </div>
@@ -621,7 +617,7 @@ export function AddMoneyModal({
                 <span>
                   {isValidAmount
                     ? `Generate QR Code (${formatINR(parsedAmount)})`
-                    : 'Enter ₹10+ to Generate QR'}
+                    : 'Enter ₹1+ to Generate QR'}
                 </span>
               </button>
 
@@ -821,21 +817,17 @@ export function AddMoneyModal({
                         )}
 
                         {universalUpiUri && (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                          <div className="space-y-2 pt-1">
                             <a
                               href={universalUpiUri}
-                              className="min-h-[44px] px-3 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-100 inline-flex items-center justify-center gap-1.5"
+                              className="w-full min-h-[44px] px-3 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-100 inline-flex items-center justify-center gap-1.5"
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
-                              Open Any UPI App
+                              Open Any UPI App (GPay / PhonePe / Paytm)
                             </a>
-                            <a
-                              href={phonePeUpiUri}
-                              className="min-h-[44px] px-3 rounded-xl border border-purple-400/40 bg-purple-600/20 hover:bg-purple-600/30 text-xs font-semibold text-purple-100 inline-flex items-center justify-center gap-1.5"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              Pay with PhonePe
-                            </a>
+                            <p className="text-[11px] text-amber-200/90 leading-relaxed bg-amber-500/10 border border-amber-400/25 rounded-xl px-2.5 py-2 text-left">
+                              <strong>Tip:</strong> Agar kisi UPI app me &ldquo;Risk Policy&rdquo; error aaye to <strong>Download QR</strong> karke app ke <strong>Scan from Gallery</strong> se pay karein, ya <strong>UPI ID copy</strong> karke manually payment karein.
+                            </p>
                           </div>
                         )}
 

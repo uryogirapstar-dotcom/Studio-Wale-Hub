@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -751,3 +752,136 @@ public class MainActivity extends BridgeActivity {
 );
 
 console.log(`Injected Android closed-app notification classes for ${appId} in ${javaDir}`);
+
+// 6. Patch Android launcher icons (Client & Admin logos)
+const targetApp = (process.env.TARGET_APP || '').trim().toLowerCase();
+const isAdminApp = targetApp === 'admin' || appId.endsWith('.admin');
+const iconCandidates = isAdminApp
+  ? [
+      path.join(rootDir, 'public/admin-pwa-512x512.png'),
+      path.join(rootDir, 'public/admin-pwa-192x192.png'),
+      path.join(rootDir, 'public/pwa-512x512.png'),
+    ]
+  : [
+      path.join(rootDir, 'public/pwa-512x512.png'),
+      path.join(rootDir, 'public/pwa-192x192.png'),
+    ];
+const iconSource = iconCandidates.find((p) => fs.existsSync(p));
+
+if (!iconSource) {
+  console.warn('Warning: No app icon source PNG found in public/. Keeping default Capacitor icon.');
+} else {
+  const resDir = path.join(androidDir, 'app/src/main/res');
+  const findImageMagick = () => {
+    for (const cmd of ['magick', 'convert']) {
+      try {
+        execFileSync(cmd, ['-version'], { stdio: 'ignore' });
+        return cmd;
+      } catch {
+        // try next
+      }
+    }
+    return null;
+  };
+  const imCmd = findImageMagick();
+
+  const densities = [
+    { dir: 'mipmap-mdpi', icon: 48, fg: 108 },
+    { dir: 'mipmap-hdpi', icon: 72, fg: 162 },
+    { dir: 'mipmap-xhdpi', icon: 96, fg: 216 },
+    { dir: 'mipmap-xxhdpi', icon: 144, fg: 324 },
+    { dir: 'mipmap-xxxhdpi', icon: 192, fg: 432 },
+  ];
+
+  for (const d of densities) {
+    const outDir = path.join(resDir, d.dir);
+    fs.mkdirSync(outDir, { recursive: true });
+    const squareOut = path.join(outDir, 'ic_launcher.png');
+    const roundOut = path.join(outDir, 'ic_launcher_round.png');
+    const fgOut = path.join(outDir, 'ic_launcher_foreground.png');
+
+    if (imCmd) {
+      execFileSync(imCmd, [iconSource, '-resize', `${d.icon}x${d.icon}!`, '-depth', '8', squareOut]);
+      const radius = d.icon / 2;
+      execFileSync(imCmd, [
+        iconSource,
+        '-resize',
+        `${d.icon}x${d.icon}!`,
+        '-alpha',
+        'set',
+        '(',
+        '+clone',
+        '-alpha',
+        'extract',
+        '-fill',
+        'black',
+        '-draw',
+        'color 0,0 reset',
+        '-fill',
+        'white',
+        '-draw',
+        `circle ${radius},${radius} ${radius},0`,
+        ')',
+        '-alpha',
+        'off',
+        '-compose',
+        'CopyOpacity',
+        '-composite',
+        '-depth',
+        '8',
+        roundOut,
+      ]);
+      const fgInner = Math.round(d.fg * 0.72);
+      execFileSync(imCmd, [
+        '-size',
+        `${d.fg}x${d.fg}`,
+        'xc:#070917',
+        '(',
+        iconSource,
+        '-resize',
+        `${fgInner}x${fgInner}`,
+        ')',
+        '-gravity',
+        'center',
+        '-composite',
+        '-depth',
+        '8',
+        fgOut,
+      ]);
+    } else {
+      fs.copyFileSync(iconSource, squareOut);
+      fs.copyFileSync(iconSource, roundOut);
+      fs.copyFileSync(iconSource, fgOut);
+    }
+  }
+
+  // Ensure adaptive icon background color matches app theme
+  const valuesDir = path.join(resDir, 'values');
+  fs.mkdirSync(valuesDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(valuesDir, 'ic_launcher_background.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#070917</color>
+</resources>
+`,
+    'utf8',
+  );
+
+  // Point adaptive icons cleanly to our generated mipmap foreground and background color
+  const anydpiDir = path.join(resDir, 'mipmap-anydpi-v26');
+  fs.mkdirSync(anydpiDir, { recursive: true });
+  const adaptiveXml = `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>
+`;
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher.xml'), adaptiveXml, 'utf8');
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher_round.xml'), adaptiveXml, 'utf8');
+
+  console.log(
+    `Patched ${isAdminApp ? 'Admin' : 'Client'} launcher icons from ${path.basename(iconSource)} using ${imCmd || 'direct-copy fallback'}.`,
+  );
+}
+

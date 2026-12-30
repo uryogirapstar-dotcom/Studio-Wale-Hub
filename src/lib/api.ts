@@ -93,21 +93,10 @@ export class ApiError extends Error {
   }
 }
 
-const DEFAULT_FALLBACK_API = 'https://ais-pre-g2mrlz6pbqjl4lw7tts7af-1048120273093.asia-northeast1.run.app';
-
 export function resolveApiUrl(path: string): string {
   if (path.startsWith('http://') || path.startsWith('https://')) return path;
-  const base = (
-    import.meta.env.VITE_API_BASE_URL ||
-    (typeof window !== 'undefined' && window.location.protocol === 'capacitor:'
-      ? DEFAULT_FALLBACK_API
-      : '')
-  ).trim().replace(/\/+$/, '');
-
+  const base = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
   if (!base) {
-    if (typeof window !== 'undefined' && window.location.protocol === 'capacitor:') {
-      return `${DEFAULT_FALLBACK_API}${path.startsWith('/') ? '' : '/'}${path}`;
-    }
     return path;
   }
   return `${base}${path.startsWith('/') ? '' : '/'}${path}`;
@@ -124,6 +113,16 @@ async function requestJson<T>(
       ...(options.headers || {}),
     },
   });
+
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new ApiError(
+      response.redirected
+        ? 'API server redirected to sign-in. Configure a public backend URL or use cloud sync.'
+        : 'Server endpoint unavailable right now.',
+      response.status || 503,
+    );
+  }
 
   const payload = (await response.json().catch(() => ({}))) as { error?: string };
   if (!response.ok) {

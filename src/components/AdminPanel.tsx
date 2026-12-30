@@ -2024,22 +2024,6 @@ export function AdminPanel({
           </button>
           <button
             type="button"
-            onClick={() => {
-              setAdminNotifications(markAllNotificationsRead('admin'));
-              setNotifModalOpen(true);
-            }}
-            className="relative min-h-[44px] px-4 rounded-xl border border-amber-400/35 bg-amber-500/14 text-sm font-semibold text-amber-200 hover:bg-amber-500/24 inline-flex items-center gap-2 cursor-pointer"
-          >
-            <Bell className="w-4 h-4" />
-            <span>Alerts</span>
-            {adminNotifications.filter((n) => !n.read).length > 0 && (
-              <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold tabular-nums leading-none">
-                {adminNotifications.filter((n) => !n.read).length}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
             onClick={loadOverview}
             disabled={loadingOverview}
             className="min-h-[44px] px-4 rounded-xl border border-violet-300/22 bg-[#111532] text-sm font-medium text-slate-200 hover:border-violet-300/40 inline-flex items-center gap-2 cursor-pointer"
@@ -2057,25 +2041,6 @@ export function AdminPanel({
           </button>
         </div>
       </div>
-
-      <NotificationCenterModal
-        open={notifModalOpen}
-        onClose={() => setNotifModalOpen(false)}
-        audience="admin"
-        notifications={adminNotifications}
-        permissionStatus={notifPermission}
-        backgroundMonitorEnabled={bgMonitorEnabled}
-        onRequestPermission={handleRequestAdminNotifPermission}
-        onToggleBackgroundMonitor={handleToggleAdminBgMonitor}
-        onSendTestNotification={() => {
-          void sendTestNotification('admin', 'admin', () => {
-            setAdminNotifications(loadNotificationHistory('admin'));
-          });
-        }}
-        onClearAll={() => {
-          setAdminNotifications(clearNotificationHistory('admin'));
-        }}
-      />
 
       <NotificationCenterModal
         open={notifModalOpen}
