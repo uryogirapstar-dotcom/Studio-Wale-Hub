@@ -104,6 +104,15 @@ function mapUserRow(row: any): GuestAccountSummary {
   const guestId = String(row.guest_id || '');
   const contactEmail = String(row.contact_email || '');
   const contactPhone = String(row.contact_phone || '');
+  const hasPass = Boolean(row.has_profile_password);
+  const inferredIsGuest =
+    row.is_guest !== undefined && row.is_guest !== null
+      ? Boolean(row.is_guest)
+      : guestId.startsWith('SWH-') && !contactEmail && !contactPhone;
+  const inferredIsVerified =
+    row.is_verified !== undefined && row.is_verified !== null
+      ? Boolean(row.is_verified)
+      : Boolean(contactEmail || contactPhone || hasPass);
   return {
     guestId,
     walletBalance: Number(row.wallet_balance) || 0,
@@ -115,10 +124,10 @@ function mapUserRow(row: any): GuestAccountSummary {
     username: String(row.username || ''),
     contactEmail,
     contactPhone,
-    hasProfilePassword: Boolean(row.has_profile_password),
-    authMethod: (row.auth_method || 'password') as GuestAccountSummary['authMethod'],
-    isVerified: Boolean(row.is_verified ?? true),
-    isGuest: Boolean(row.is_guest ?? false),
+    hasProfilePassword: hasPass,
+    authMethod: (row.auth_method || (hasPass ? 'password' : inferredIsGuest ? 'guest' : 'password')) as GuestAccountSummary['authMethod'],
+    isVerified: inferredIsVerified,
+    isGuest: inferredIsGuest,
     referralCode: deriveReferralCode(guestId),
     referredByGuestId: null,
   };
@@ -249,9 +258,6 @@ export async function supaRegisterCustomerWithContact(payload: {
       .update({
         display_name: updatedName,
         has_profile_password: true,
-        is_verified: true,
-        is_guest: false,
-        auth_method: 'password',
         last_active_at: nowIso(),
       })
       .eq('guest_id', lookup.user.guest_id);
@@ -274,9 +280,6 @@ export async function supaRegisterCustomerWithContact(payload: {
     contact_email: lookup.email,
     contact_phone: lookup.phone,
     has_profile_password: true,
-    auth_method: 'password',
-    is_verified: true,
-    is_guest: false,
     wallet_balance: 0,
     coin_balance: 0,
     blocked: false,
@@ -397,9 +400,6 @@ export async function supaResetCustomerPassword(payload: {
     .from('admin_users')
     .update({
       has_profile_password: true,
-      is_verified: true,
-      is_guest: false,
-      auth_method: 'password',
       last_active_at: nowIso(),
     })
     .eq('guest_id', lookup.user.guest_id);
