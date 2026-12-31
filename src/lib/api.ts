@@ -209,6 +209,7 @@ export async function fetchBootstrap(): Promise<{
   offers?: OfferItem[];
   adSettings?: Partial<AdSettings>;
   appControl?: Partial<AppControlSettings>;
+  razorpayAutoPayEnabled?: boolean;
 }> {
   return requestJson('/api/bootstrap');
 }
@@ -426,7 +427,7 @@ export async function fetchGuestDashboard(
 export async function submitPaymentRequest(
   creds: StoredGuestCredentials,
   payload: { amount: number; utrReference: string; senderNote: string },
-): Promise<{ payment: PaymentRequestRecord; walletBalance: number }> {
+): Promise<{ payment: PaymentRequestRecord; walletBalance: number; autoApproved?: boolean }> {
   return withSupabaseFallback(
     () =>
       requestJson('/api/payments', {
@@ -436,6 +437,39 @@ export async function submitPaymentRequest(
       }),
     () => supaSubmitPaymentRequest(creds, payload),
   );
+}
+
+export async function createRazorpayPaymentLink(
+  creds: StoredGuestCredentials,
+  amount: number,
+): Promise<{
+  payment: PaymentRequestRecord;
+  paymentLinkId: string;
+  shortUrl: string;
+}> {
+  return requestJson('/api/payments/razorpay/create-link', {
+    method: 'POST',
+    headers: guestHeaders(creds),
+    body: JSON.stringify({ amount }),
+  });
+}
+
+export async function verifyRazorpayPaymentLink(
+  creds: StoredGuestCredentials,
+  payload: { paymentLinkId?: string; paymentId?: string },
+): Promise<{
+  ok: boolean;
+  paid: boolean;
+  alreadyCredited?: boolean;
+  status?: string;
+  payment: PaymentRequestRecord;
+  walletBalance: number;
+}> {
+  return requestJson('/api/payments/razorpay/verify', {
+    method: 'POST',
+    headers: guestHeaders(creds),
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function createCustomerOrder(

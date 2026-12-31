@@ -22,6 +22,29 @@ export const APP_VERSION_NAME = '1.0.4';
 export const APP_SETTINGS_COLLECTION = 'app_settings';
 export const APP_SETTINGS_DOC_ID = 'main';
 export const OFFERS_TABLE = 'offers';
+export const DEFAULT_MERCHANT_UPI_ID = 'yogesh549408.rzp@rxairtel';
+export const DEFAULT_MERCHANT_LABEL = 'Studio Wale';
+export const DEFAULT_MERCHANT_QR_PATH = '/assets/aistudio/razorpay-qr-card-1798694715517_fd6aa80c.png';
+export const DEFAULT_MERCHANT_UPI_URI =
+  'upi://pay?cu=INR&mc=5942&mode=19&pa=yogesh549408.rzp@rxairtel&tn=Payment%20To%20Yogesh&tr=UIMhWrO96AKpKVqrv2';
+export const DEFAULT_MERCHANT_EXTERNAL_QR_URL =
+  `https://quickchart.io/qr?text=${encodeURIComponent(DEFAULT_MERCHANT_UPI_URI)}&size=500&margin=2`;
+
+export function buildExternalQrUrlFromUpi(upiId: string, accountLabel = 'Studio Wale'): string {
+  const cleanUpi = upiId.trim();
+  if (!cleanUpi) return '';
+  if (cleanUpi.toLowerCase() === DEFAULT_MERCHANT_UPI_ID) {
+    return DEFAULT_MERCHANT_EXTERNAL_QR_URL;
+  }
+  const cleanName =
+    (accountLabel || 'Studio Wale')
+      .replace(/[^a-zA-Z0-9 ]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 40) || 'Studio Wale';
+  const uri = `upi://pay?cu=INR&pa=${encodeURIComponent(cleanUpi)}&pn=${encodeURIComponent(cleanName)}`;
+  return `https://quickchart.io/qr?text=${encodeURIComponent(uri)}&size=500&margin=2`;
+}
 
 export const EMPTY_BANK_DETAILS: BankDetails = {
   accountHolderName: '',
@@ -107,7 +130,11 @@ export function sanitizeQrImageUrl(raw: unknown): string {
     }
     return '';
   }
-  if (trimmed.startsWith('https://') || trimmed.startsWith('/api/')) {
+  if (
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/api/') ||
+    trimmed.startsWith('/assets/')
+  ) {
     return trimmed.slice(0, 2000);
   }
   return '';

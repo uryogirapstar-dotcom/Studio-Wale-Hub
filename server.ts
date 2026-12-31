@@ -587,13 +587,16 @@ function createInitialDb(): DatabaseSchema {
     paymentSettings: {
       qrFileName: null,
       qrMimeType: null,
-      qrVersion: 0,
-      upiId: envText('DEFAULT_UPI_ID', 100),
-      accountLabel: envText('DEFAULT_ACCOUNT_LABEL', 80) || 'STUDIO WALE HUB',
+      qrVersion: 1,
+      qrImageUrl:
+        envText('DEFAULT_QR_IMAGE_URL', 2000) ||
+        'https://quickchart.io/qr?text=upi%3A%2F%2Fpay%3Fcu%3DINR%26mc%3D5942%26mode%3D19%26pa%3Dyogesh549408.rzp%40rxairtel%26tn%3DPayment%2520To%2520Yogesh%26tr%3DUIMhWrO96AKpKVqrv2&size=500&margin=2',
+      upiId: envText('DEFAULT_UPI_ID', 100) || 'yogesh549408.rzp@rxairtel',
+      accountLabel: envText('DEFAULT_ACCOUNT_LABEL', 80) || 'Studio Wale',
       instructions:
         envText('DEFAULT_UPI_INSTRUCTIONS', 400) ||
-        'Scan the QR code in any UPI app, pay the exact amount, and submit your 12-digit UTR / transaction reference below. Your wallet is credited only after manual admin verification.',
-      updatedAt: '',
+        'Scan the QR code in any UPI app, pay the exact amount, and submit your 12-digit UTR / transaction reference below. Verified payments credit automatically.',
+      updatedAt: ts,
     },
     supportSettings: {
       whatsappNumber: envText('DEFAULT_WHATSAPP', 40),
@@ -1468,7 +1471,7 @@ function sanitizeServerQrUrl(raw: unknown): string {
       ? trimmed
       : '';
   }
-  if (trimmed.startsWith('https://')) {
+  if (trimmed.startsWith('https://') || trimmed.startsWith('/assets/')) {
     return trimmed.slice(0, 2000);
   }
   return '';
@@ -1598,6 +1601,10 @@ app.get('/api/bootstrap', async (_req, res) => {
     offers: db.offers || [],
     adSettings: db.adSettings || {},
     appControl: db.appControl || {},
+    razorpayAutoPayEnabled: Boolean(
+      (process.env.RAZORPAY_KEY_ID || '').trim() &&
+        (process.env.RAZORPAY_KEY_SECRET || '').trim(),
+    ),
   });
 });
 
@@ -2669,8 +2676,126 @@ function applyReferralBonusIfEligible(
   });
 }
 
-// Customer Add Money request (NO automatic credit!)
-app.post('/api/payments', requireGuest, (req, res) => {
+function getRazorpayCredentials(): { keyId: string; keySecret: string } | null {
+  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+  const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  if (!keyId || !keySecret) return null;
+  return { keyId, keySecret };
+}
+
+async function razorpayApiRequest<T>(
+  apiPath: string,
+  options: { method?: 'GET' | 'POST'; body?: Record<string, unknown> } = {},
+): Promise<T> {
+  const creds = getRazorpayCredentials();
+  if (!creds) {
+    throw new Error('Razorpay API keys are not configured on the server.');
+  }
+  const authHeader = Buffer.from(`${creds.keyId}:${creds.keySecret}`).toString('base64');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await fetch(`https://api.razorpay.com/v1${apiPath}`, {
+      method: options.method || 'GET',
+      headers: {
+        Authorization: `Basic ${authHeader}`,
+        'Content-Type': 'application/json',
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let json: any = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      json = {};
+    }
+    if (!res.ok) {
+      const msg =
+        (typeof json?.error?.description === 'string' && json.error.description) ||
+        `Razorpay API error (${res.status})`;
+      throw new Error(msg);
+    }
+    return json as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function approveAndCreditPaymentAtomically(
+  payment: PaymentRequestRecord,
+  guest: GuestRecord,
+  gatewayTxnId: string,
+  adminNote: string,
+  creditAmountOverride?: number,
+): boolean {
+  const alreadyCredited = db.transactions.some(
+    (t) => t.type === 'credit' && t.referenceId === payment.id,
+  );
+  if (payment.status === 'approved' || alreadyCredited) {
+    return false;
+  }
+
+  const ts = nowIso();
+  const creditAmount =
+    typeof creditAmountOverride === 'number' &&
+    Number.isFinite(creditAmountOverride) &&
+    creditAmountOverride > 0
+      ? roundMoney(creditAmountOverride)
+      : roundMoney(payment.amount);
+
+  payment.amount = creditAmount;
+  payment.status = 'approved';
+  payment.source = 'webhook';
+  payment.gatewayTxnId = gatewayTxnId || payment.gatewayTxnId;
+  payment.adminNote = adminNote;
+  payment.reviewedAt = ts;
+
+  guest.walletBalance = roundMoney(guest.walletBalance + creditAmount);
+  guest.lastActiveAt = ts;
+  guest.updatedAt = ts;
+
+  db.transactions.push({
+    id: generateEntityId('TXN'),
+    guestId: guest.guestId,
+    type: 'credit',
+    amount: creditAmount,
+    reason: `Auto-verified deposit (${gatewayTxnId || payment.utrReference})`,
+    referenceId: payment.id,
+    createdAt: ts,
+  });
+
+  applyReferralBonusIfEligible(guest, creditAmount, payment.id, ts);
+  saveDb(db);
+
+  void syncSingleUserToSupabase({
+    guestId: guest.guestId,
+    displayName: guest.displayName || '',
+    username: guest.username || '',
+    contactEmail: guest.contactEmail || '',
+    contactPhone: guest.contactPhone || '',
+    hasProfilePassword: Boolean(guest.profilePasswordHash),
+    authMethod: guest.authMethod || 'password',
+    isVerified: Boolean(guest.isVerified),
+    isGuest: Boolean(guest.isGuest),
+    walletBalance: guest.walletBalance,
+    coinBalance: guest.coinBalance || 0,
+    blocked: Boolean(guest.blocked),
+    blockedReason: guest.blockedReason || '',
+    orderCount: db.orders.filter((o) => o.guestId === guest.guestId).length,
+    pendingPayments: db.payments.filter(
+      (p) => p.guestId === guest.guestId && p.status === 'pending',
+    ).length,
+    lastActiveAt: ts,
+    createdAt: guest.createdAt,
+  });
+
+  return true;
+}
+
+// Customer Add Money request (auto-verifies via Razorpay UTR lookup if keys configured, else queues for webhook/admin)
+app.post('/api/payments', requireGuest, async (req, res) => {
   const guest = (req as Request & { guest: GuestRecord }).guest;
   const amountNum = Number(req.body?.amount);
   const utrReference = sanitizeText(req.body?.utrReference, 80).toUpperCase();
@@ -2690,7 +2815,8 @@ app.post('/api/payments', requireGuest, (req, res) => {
 
   const duplicate = db.payments.find(
     (p) =>
-      p.utrReference.toUpperCase().replace(/[^A-Z0-9]/g, '') === normalizedUtr &&
+      (p.utrReference.toUpperCase().replace(/[^A-Z0-9]/g, '') === normalizedUtr ||
+        (p.gatewayTxnId || '').toUpperCase().replace(/[^A-Z0-9]/g, '') === normalizedUtr) &&
       (p.status === 'pending' || p.status === 'approved'),
   );
   if (duplicate) {
@@ -2698,6 +2824,46 @@ app.post('/api/payments', requireGuest, (req, res) => {
       error: 'This UTR / transaction reference has already been submitted.',
     });
     return;
+  }
+
+  let matchedGatewayId = '';
+  if (getRazorpayCredentials()) {
+    try {
+      const rzpList = await razorpayApiRequest<{ items?: Array<Record<string, any>> }>(
+        '/payments?count=50',
+      );
+      const items = Array.isArray(rzpList?.items) ? rzpList.items : [];
+      const match = items.find((item) => {
+        if (!item || item.status !== 'captured' || String(item.currency || 'INR').toUpperCase() !== 'INR') {
+          return false;
+        }
+        const paidInr = roundMoney(Number(item.amount) / 100);
+        if (Math.abs(paidInr - amount) > 0.01) return false;
+        const rzpId = String(item.id || '').trim().toUpperCase();
+        const rrn = String(item.acquirer_data?.rrn || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const bankTxn = String(item.acquirer_data?.upi_transaction_id || '')
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9]/g, '');
+        const refMatched =
+          (rrn && rrn === normalizedUtr) ||
+          (bankTxn && bankTxn === normalizedUtr) ||
+          (rzpId && rzpId.replace(/[^A-Z0-9]/g, '') === normalizedUtr);
+        if (!refMatched) return false;
+        const alreadyUsed = db.payments.some(
+          (p) =>
+            p.status === 'approved' &&
+            ((rzpId && (p.gatewayTxnId || '').toUpperCase() === rzpId) ||
+              p.utrReference.toUpperCase().replace(/[^A-Z0-9]/g, '') === normalizedUtr),
+        );
+        return !alreadyUsed;
+      });
+      if (match && typeof match.id === 'string') {
+        matchedGatewayId = match.id;
+      }
+    } catch {
+      // Fall back cleanly to pending queue if Razorpay API check fails temporarily
+    }
   }
 
   const ts = nowIso();
@@ -2709,24 +2875,212 @@ app.post('/api/payments', requireGuest, (req, res) => {
     senderNote,
     status: 'pending',
     adminNote: '',
-    source: 'manual',
+    gatewayTxnId: matchedGatewayId || undefined,
+    source: matchedGatewayId ? 'webhook' : 'manual',
     createdAt: ts,
     reviewedAt: null,
   };
 
   guest.lastActiveAt = ts;
   db.payments.push(record);
-  saveDb(db);
+
+  let autoApproved = false;
+  if (matchedGatewayId) {
+    autoApproved = approveAndCreditPaymentAtomically(
+      record,
+      guest,
+      matchedGatewayId,
+      'Auto-verified instantly via Razorpay UTR lookup.',
+      amount,
+    );
+  } else {
+    saveDb(db);
+  }
 
   res.status(201).json({
     payment: record,
     walletBalance: roundMoney(guest.walletBalance),
+    autoApproved,
   });
 });
 
-// Secure Payment Gateway Webhook (HMAC-SHA256 signature verified; never credits on unverified requests)
+// Create Razorpay Instant UPI Payment Link for automatic wallet credit
+app.post('/api/payments/razorpay/create-link', requireGuest, async (req, res) => {
+  if (!getRazorpayCredentials()) {
+    res.status(503).json({
+      error: 'Automatic payment gateway is not configured yet (missing RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET).',
+    });
+    return;
+  }
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const amountNum = Number(req.body?.amount);
+  if (!Number.isFinite(amountNum) || amountNum < 1 || amountNum > 1000000000) {
+    res.status(400).json({ error: 'Minimum deposit is ₹1. Enter a valid amount.' });
+    return;
+  }
+  const amount = roundMoney(amountNum);
+  const amountPaise = Math.round(amount * 100);
+  const paymentId = generateEntityId('PAY');
+  const ts = nowIso();
+
+  try {
+    const cleanPhone = (guest.contactPhone || '').replace(/\D/g, '').slice(-10);
+    const customerObj: Record<string, string> = {
+      name: sanitizeText(guest.displayName || 'Studio Wale Customer', 60) || 'Studio Wale Customer',
+    };
+    if (cleanPhone.length === 10) customerObj.contact = `+91${cleanPhone}`;
+    if (guest.contactEmail && guest.contactEmail.includes('@')) {
+      customerObj.email = guest.contactEmail;
+    }
+
+    const plink = await razorpayApiRequest<{
+      id: string;
+      short_url: string;
+      status: string;
+    }>('/payment_links', {
+      method: 'POST',
+      body: {
+        amount: amountPaise,
+        currency: 'INR',
+        accept_partial: false,
+        reference_id: paymentId,
+        description: `Wallet Deposit (${guest.guestId})`,
+        customer: customerObj,
+        notify: { sms: false, email: false },
+        notes: {
+          guestId: guest.guestId,
+          paymentId,
+        },
+      },
+    });
+
+    const record: PaymentRequestRecord = {
+      id: paymentId,
+      guestId: guest.guestId,
+      amount,
+      utrReference: plink.id.toUpperCase(),
+      senderNote: `Razorpay Auto-Pay (${plink.id})`,
+      status: 'pending',
+      adminNote: 'Awaiting Razorpay confirmation',
+      gatewayTxnId: plink.id,
+      source: 'webhook',
+      createdAt: ts,
+      reviewedAt: null,
+    };
+
+    guest.lastActiveAt = ts;
+    db.payments.push(record);
+    saveDb(db);
+
+    res.status(201).json({
+      payment: record,
+      paymentLinkId: plink.id,
+      shortUrl: plink.short_url,
+    });
+  } catch (err: any) {
+    res.status(502).json({ error: err?.message || 'Could not create Razorpay payment link.' });
+  }
+});
+
+// Verify Razorpay Payment Link server-side and credit wallet automatically
+app.post('/api/payments/razorpay/verify', requireGuest, async (req, res) => {
+  if (!getRazorpayCredentials()) {
+    res.status(503).json({ error: 'Automatic payment gateway is not configured on the server.' });
+    return;
+  }
+  const guest = (req as Request & { guest: GuestRecord }).guest;
+  const paymentLinkId = sanitizeText(req.body?.paymentLinkId, 80);
+  const paymentId = sanitizeText(req.body?.paymentId, 80);
+
+  const record = db.payments.find(
+    (p) =>
+      p.guestId === guest.guestId &&
+      ((paymentId && p.id === paymentId) ||
+        (paymentLinkId && (p.gatewayTxnId === paymentLinkId || p.utrReference === paymentLinkId.toUpperCase()))),
+  );
+  if (!record) {
+    res.status(404).json({ error: 'Payment session not found for this account.' });
+    return;
+  }
+
+  if (record.status === 'approved') {
+    res.json({
+      ok: true,
+      paid: true,
+      alreadyCredited: true,
+      payment: record,
+      walletBalance: roundMoney(guest.walletBalance),
+    });
+    return;
+  }
+
+  const targetLinkId = paymentLinkId || record.gatewayTxnId || '';
+  if (!targetLinkId.startsWith('plink_')) {
+    res.status(400).json({ error: 'Invalid Razorpay payment link reference.' });
+    return;
+  }
+
+  try {
+    const plink = await razorpayApiRequest<{
+      id: string;
+      status: string;
+      amount: number;
+      amount_paid?: number;
+      notes?: Record<string, string>;
+      payments?: Array<{ payment_id?: string; status?: string }>;
+    }>(`/payment_links/${encodeURIComponent(targetLinkId)}`);
+
+    if (plink.notes?.guestId && plink.notes.guestId !== guest.guestId) {
+      res.status(403).json({ error: 'Payment ownership mismatch.' });
+      return;
+    }
+
+    if (plink.status !== 'paid') {
+      res.json({
+        ok: true,
+        paid: false,
+        status: plink.status,
+        payment: record,
+        walletBalance: roundMoney(guest.walletBalance),
+      });
+      return;
+    }
+
+    const paidInr = roundMoney(Number(plink.amount_paid || plink.amount) / 100);
+    const capturedSub = Array.isArray(plink.payments)
+      ? plink.payments.find((p) => p.status === 'captured' || p.payment_id)
+      : undefined;
+    const finalGatewayId = capturedSub?.payment_id || plink.id;
+    if (capturedSub?.payment_id) {
+      record.utrReference = capturedSub.payment_id.toUpperCase();
+    }
+
+    approveAndCreditPaymentAtomically(
+      record,
+      guest,
+      finalGatewayId,
+      'Verified automatically via Razorpay Payment Link.',
+      paidInr,
+    );
+
+    res.json({
+      ok: true,
+      paid: true,
+      payment: record,
+      walletBalance: roundMoney(guest.walletBalance),
+    });
+  } catch (err: any) {
+    res.status(502).json({ error: err?.message || 'Unable to verify payment with Razorpay.' });
+  }
+});
+
+// Secure Payment Gateway Webhook (HMAC-SHA256 signature verified; supports Razorpay & custom webhooks)
 app.post('/api/payments/webhook', (req, res) => {
-  const secret = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
+  const secret = (
+    process.env.RAZORPAY_WEBHOOK_SECRET ||
+    process.env.PAYMENT_WEBHOOK_SECRET ||
+    ''
+  ).trim();
   if (!secret) {
     res.status(503).json({ error: 'Payment webhook secret is not configured on the server.' });
     return;
@@ -2759,11 +3113,13 @@ app.post('/api/payments/webhook', (req, res) => {
     return;
   }
 
-  const body = (req.body || {}) as Record<string, unknown>;
+  const body = (req.body || {}) as Record<string, any>;
   const rawEvent = String(body.event || body.status || '').trim().toLowerCase();
   const isSuccess =
     rawEvent === 'payment_success' ||
     rawEvent === 'payment.captured' ||
+    rawEvent === 'payment_link.paid' ||
+    rawEvent === 'qr_code.credited' ||
     rawEvent === 'captured' ||
     rawEvent === 'success' ||
     rawEvent === 'paid';
@@ -2778,28 +3134,65 @@ app.post('/api/payments/webhook', (req, res) => {
     return;
   }
 
-  const gatewayTxnId = sanitizeText(
-    body.gatewayTxnId || body.transactionId || body.utrReference || body.tr,
+  const rzpPayment = body.payload?.payment?.entity;
+  const rzpPlink = body.payload?.payment_link?.entity;
+  const rzpQr = body.payload?.qr_code?.entity;
+  const isNestedRazorpay = Boolean(rzpPayment || rzpPlink || rzpQr);
+
+  const rzpRrn = sanitizeText(
+    rzpPayment?.acquirer_data?.rrn || rzpPayment?.acquirer_data?.upi_transaction_id,
     100,
   ).toUpperCase();
-  const paymentId = sanitizeText(body.paymentId, 80);
-  const guestId = sanitizeText(body.guestId, 40).toUpperCase();
-  const amountNum = roundMoney(Number(body.amount));
+  const rzpPayId = sanitizeText(rzpPayment?.id, 100);
+  const rzpPlinkId = sanitizeText(rzpPlink?.id, 100);
 
-  if (!gatewayTxnId && !paymentId) {
+  const gatewayTxnId = sanitizeText(
+    rzpPayId ||
+      rzpPlinkId ||
+      body.gatewayTxnId ||
+      body.transactionId ||
+      body.utrReference ||
+      body.tr,
+    100,
+  ).toUpperCase();
+  const paymentId = sanitizeText(
+    body.paymentId ||
+      rzpPlink?.reference_id ||
+      rzpPlink?.notes?.paymentId ||
+      rzpPayment?.notes?.paymentId,
+    80,
+  );
+  const guestId = sanitizeText(
+    body.guestId ||
+      rzpPlink?.notes?.guestId ||
+      rzpPayment?.notes?.guestId ||
+      rzpQr?.notes?.guestId,
+    40,
+  ).toUpperCase();
+
+  const rawAmountNum = isNestedRazorpay
+    ? Number(rzpPayment?.amount ?? rzpPlink?.amount_paid ?? rzpPlink?.amount ?? 0) / 100
+    : Number(body.amount);
+  const amountNum = roundMoney(rawAmountNum);
+
+  if (!gatewayTxnId && !paymentId && !rzpRrn) {
     res.status(400).json({ error: 'Webhook payload missing transaction reference.' });
     return;
   }
 
   const normGatewayRef = gatewayTxnId.replace(/[^A-Z0-9]/g, '');
+  const normRrn = rzpRrn.replace(/[^A-Z0-9]/g, '');
 
-  // Idempotency / duplicate guard across gatewayTxnId and utrReference
+  // Idempotency / duplicate guard across paymentId, plinkId, gatewayTxnId, and RRN/UTR
   const existingByGateway = db.payments.find(
     (p) =>
       (paymentId && p.id === paymentId) ||
+      (rzpPlinkId && (p.gatewayTxnId || '') === rzpPlinkId) ||
       (gatewayTxnId && (p.gatewayTxnId || '').toUpperCase() === gatewayTxnId) ||
       (normGatewayRef &&
-        p.utrReference.toUpperCase().replace(/[^A-Z0-9]/g, '') === normGatewayRef),
+        p.utrReference.toUpperCase().replace(/[^A-Z0-9]/g, '') === normGatewayRef) ||
+      (normRrn &&
+        p.utrReference.toUpperCase().replace(/[^A-Z0-9]/g, '') === normRrn),
   );
 
   const ts = nowIso();
@@ -2818,7 +3211,8 @@ app.post('/api/payments/webhook', (req, res) => {
       existingByGateway.source = 'webhook';
       existingByGateway.gatewayTxnId = gatewayTxnId || existingByGateway.gatewayTxnId;
       existingByGateway.adminNote =
-        sanitizeText(body.reason, 240) || 'Gateway reported payment failed.';
+        sanitizeText(rzpPayment?.error_description || body.reason, 240) ||
+        'Gateway reported payment failed.';
       existingByGateway.reviewedAt = ts;
       saveDb(db);
       res.json({ ok: true, payment: existingByGateway });
@@ -2832,27 +3226,16 @@ app.post('/api/payments/webhook', (req, res) => {
     }
     const creditAmount =
       Number.isFinite(amountNum) && amountNum > 0 ? amountNum : existingByGateway.amount;
-    existingByGateway.amount = creditAmount;
-    existingByGateway.status = 'approved';
-    existingByGateway.source = 'webhook';
-    existingByGateway.gatewayTxnId = gatewayTxnId || existingByGateway.gatewayTxnId;
-    existingByGateway.adminNote = 'Verified automatically via payment gateway webhook.';
-    existingByGateway.reviewedAt = ts;
-
-    guest.walletBalance = roundMoney(guest.walletBalance + creditAmount);
-    guest.updatedAt = ts;
-
-    db.transactions.push({
-      id: generateEntityId('TXN'),
-      guestId: guest.guestId,
-      type: 'credit',
-      amount: creditAmount,
-      reason: `Gateway verified deposit (${gatewayTxnId || existingByGateway.utrReference})`,
-      referenceId: existingByGateway.id,
-      createdAt: ts,
-    });
-    applyReferralBonusIfEligible(guest, creditAmount, existingByGateway.id, ts);
-    saveDb(db);
+    if (rzpRrn && existingByGateway.utrReference.startsWith('PLINK_')) {
+      existingByGateway.utrReference = rzpRrn;
+    }
+    approveAndCreditPaymentAtomically(
+      existingByGateway,
+      guest,
+      gatewayTxnId || existingByGateway.gatewayTxnId || rzpRrn,
+      'Verified automatically via payment gateway webhook.',
+      creditAmount,
+    );
     res.json({ ok: true, payment: existingByGateway, walletBalance: guest.walletBalance });
     return;
   }
@@ -2860,7 +3243,7 @@ app.post('/api/payments/webhook', (req, res) => {
   // Create fresh record from verified webhook when pre-submitted row wasn't queued yet
   const guest = db.guests.find((g) => g.guestId === guestId);
   if (!guest || !Number.isFinite(amountNum) || amountNum <= 0 || amountNum > 1000000000) {
-    res.status(400).json({ error: 'Valid guestId and positive amount are required.' });
+    res.status(200).json({ ok: true, unmatched: true });
     return;
   }
 
@@ -2868,35 +3251,32 @@ app.post('/api/payments/webhook', (req, res) => {
     id: generateEntityId('PAY'),
     guestId: guest.guestId,
     amount: amountNum,
-    utrReference: gatewayTxnId,
-    senderNote: sanitizeText(body.note, 240) || 'Gateway webhook payment',
-    status: isSuccess ? 'approved' : 'rejected',
+    utrReference: rzpRrn || gatewayTxnId,
+    senderNote: sanitizeText(body.note, 240) || 'Razorpay automatic payment',
+    status: isSuccess ? 'pending' : 'rejected',
     adminNote: isSuccess
       ? 'Verified automatically via payment gateway webhook.'
-      : sanitizeText(body.reason, 240) || 'Gateway reported payment failed.',
+      : sanitizeText(rzpPayment?.error_description || body.reason, 240) ||
+        'Gateway reported payment failed.',
     gatewayTxnId,
     source: 'webhook',
     createdAt: ts,
-    reviewedAt: ts,
+    reviewedAt: isSuccess ? null : ts,
   };
   db.payments.push(createdPayment);
 
   if (isSuccess) {
-    guest.walletBalance = roundMoney(guest.walletBalance + amountNum);
-    guest.updatedAt = ts;
-    db.transactions.push({
-      id: generateEntityId('TXN'),
-      guestId: guest.guestId,
-      type: 'credit',
-      amount: amountNum,
-      reason: `Gateway verified deposit (${gatewayTxnId})`,
-      referenceId: createdPayment.id,
-      createdAt: ts,
-    });
-    applyReferralBonusIfEligible(guest, amountNum, createdPayment.id, ts);
+    approveAndCreditPaymentAtomically(
+      createdPayment,
+      guest,
+      gatewayTxnId || rzpRrn,
+      'Verified automatically via payment gateway webhook.',
+      amountNum,
+    );
+  } else {
+    saveDb(db);
   }
 
-  saveDb(db);
   res.status(201).json({ ok: true, payment: createdPayment, walletBalance: guest.walletBalance });
 });
 

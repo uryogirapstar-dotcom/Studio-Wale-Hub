@@ -91,8 +91,13 @@ import {
   DEFAULT_AD_SETTINGS,
   DEFAULT_APP_CONTROL,
   DEFAULT_BROADCAST_NOTIFICATION,
+  DEFAULT_MERCHANT_EXTERNAL_QR_URL,
+  DEFAULT_MERCHANT_LABEL,
+  DEFAULT_MERCHANT_QR_PATH,
+  DEFAULT_MERCHANT_UPI_ID,
   DEFAULT_PAYMENT_RULES,
   EMPTY_BANK_DETAILS,
+  buildExternalQrUrlFromUpi,
   fetchAppSettingsOnce,
   sanitizeAdSettings,
   sanitizeBroadcastNotification,
@@ -294,8 +299,9 @@ export function AdminPanel({
   const [servicePlatformFilter, setServicePlatformFilter] = useState<'all' | PlatformCategory>('all');
   const [serviceQualityFilter, setServiceQualityFilter] = useState<'all' | ServiceQuality>('all');
 
-  // Order note edits
+  // Order note edits & link copy state
   const [orderNotes, setOrderNotes] = useState<Record<string, string>>({});
+  const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null);
   // Payment & withdrawal note edits
   const [paymentNotes, setPaymentNotes] = useState<Record<string, string>>({});
   const [withdrawalNotes, setWithdrawalNotes] = useState<Record<string, string>>({});
@@ -455,14 +461,23 @@ export function AdminPanel({
 
       // Hydrate from server + Supabase (authoritative PostgreSQL database)
       setCloudLoaded(true);
-      setUpiId(data.paymentSettings.upiId || supaApp?.upiId || '');
-      setAccountLabel(data.paymentSettings.accountLabel || supaApp?.accountLabel || 'STUDIO WALE HUB');
+      const hydratedUpi = data.paymentSettings.upiId || supaApp?.upiId || DEFAULT_MERCHANT_UPI_ID;
+      const hydratedQr =
+        data.paymentSettings.qrImageUrl?.startsWith('https://') ||
+        data.paymentSettings.qrImageUrl?.startsWith('data:image/') ||
+        data.paymentSettings.qrImageUrl?.startsWith('/assets/')
+          ? data.paymentSettings.qrImageUrl
+          : supaApp?.qrImageUrl || '';
+      setUpiId(hydratedUpi);
+      setAccountLabel(
+        data.paymentSettings.accountLabel || supaApp?.accountLabel || DEFAULT_MERCHANT_LABEL,
+      );
       setInstructions(data.paymentSettings.instructions || supaApp?.instructions || '');
       setQrImageUrl(
-        data.paymentSettings.qrImageUrl?.startsWith('https://') ||
-          data.paymentSettings.qrImageUrl?.startsWith('data:image/')
-          ? data.paymentSettings.qrImageUrl
-          : supaApp?.qrImageUrl || '',
+        hydratedQr ||
+          (hydratedUpi.trim().toLowerCase() === DEFAULT_MERCHANT_UPI_ID
+            ? DEFAULT_MERCHANT_EXTERNAL_QR_URL
+            : ''),
       );
       setBankDetails(
         data.bankDetails && typeof data.bankDetails === 'object'
@@ -1189,7 +1204,9 @@ export function AdminPanel({
 
       let nextQrUrl = removeQr
         ? ''
-        : qrCandidate.startsWith('data:image/') || qrCandidate.startsWith('https://')
+        : qrCandidate.startsWith('data:image/') ||
+            qrCandidate.startsWith('https://') ||
+            qrCandidate.startsWith('/assets/')
           ? qrCandidate
           : '';
       let savedToSupabase = false;
@@ -2582,7 +2599,66 @@ export function AdminPanel({
                     <h3 className="font-display text-lg font-semibold text-white mt-0.5">
                       {order.serviceName}
                     </h3>
-                    <p className="text-xs text-sky-300 break-all mt-0.5">{order.targetLink}</p>
+                    <div className="mt-2 rounded-xl border border-sky-400/25 bg-[#0a0f26]/90 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <p className="text-xs text-sky-300 break-all select-all">{order.targetLink}</p>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              if (navigator.clipboard?.writeText) {
+                                await navigator.clipboard.writeText(order.targetLink);
+                              } else {
+                                const el = document.createElement('textarea');
+                                el.value = order.targetLink;
+                                el.setAttribute('readonly', '');
+                                el.style.position = 'fixed';
+                                el.style.opacity = '0';
+                                document.body.appendChild(el);
+                                el.select();
+                                document.execCommand('copy');
+                                document.body.removeChild(el);
+                              }
+                              setCopiedOrderId(order.id);
+                              window.setTimeout(() => {
+                                setCopiedOrderId((prev) => (prev === order.id ? null : prev));
+                              }, 2000);
+                            } catch {
+                              setBanner({ type: 'err', text: 'Could not copy link automatically. Please select & copy.' });
+                            }
+                          }}
+                          className={`min-h-[34px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+                            copiedOrderId === order.id
+                              ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                              : 'border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-200'
+                          }`}
+                        >
+                          {copiedOrderId === order.id ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Copied!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Copy Link</span>
+                            </>
+                          )}
+                        </button>
+                        {/^https?:\/\/[^\s]+$/i.test(order.targetLink.trim()) && (
+                          <a
+                            href={order.targetLink.trim()}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-[34px] px-2.5 rounded-lg border border-violet-300/25 bg-[#14193a] hover:border-amber-400/45 text-xs font-semibold text-slate-200 inline-flex items-center gap-1"
+                            title="Open target link"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Open</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
                   </div>
                   <div className="text-left sm:text-right shrink-0">
                     <p className="font-mono text-lg font-bold text-amber-300 tabular-nums">
@@ -2908,7 +2984,9 @@ export function AdminPanel({
       {section === 'qr' && overview && (() => {
         const previewQrSrc =
           pendingQrDataUrl ||
-          (qrImageUrl.startsWith('data:image/') || qrImageUrl.startsWith('https://')
+          (qrImageUrl.startsWith('data:image/') ||
+          qrImageUrl.startsWith('https://') ||
+          qrImageUrl.startsWith('/assets/')
             ? qrImageUrl
             : overview.paymentSettings.qrImageAvailable && overview.paymentSettings.qrImageUrl
               ? overview.paymentSettings.qrImageUrl
@@ -2951,6 +3029,42 @@ export function AdminPanel({
                 )}
 
                 <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingQrDataUrl(null);
+                      setQrCompressionInfo('Verified Razorpay Merchant external HTTPS QR URL filled');
+                      setQrImageUrl(DEFAULT_MERCHANT_EXTERNAL_QR_URL);
+                      setUpiId(DEFAULT_MERCHANT_UPI_ID);
+                      setAccountLabel(DEFAULT_MERCHANT_LABEL);
+                      setBanner({
+                        type: 'ok',
+                        text: 'Razorpay Merchant External QR Image URL & UPI ID filled! Tap "Save / Update Payment Details" below to make it live on all APKs.',
+                      });
+                    }}
+                    className="min-h-[42px] px-4 rounded-xl border border-emerald-400/45 bg-emerald-500/15 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    Use My Razorpay Merchant QR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingQrDataUrl(null);
+                      setQrCompressionInfo('Official Razorpay Merchant card image selected');
+                      setQrImageUrl(DEFAULT_MERCHANT_QR_PATH);
+                      setUpiId(DEFAULT_MERCHANT_UPI_ID);
+                      setAccountLabel(DEFAULT_MERCHANT_LABEL);
+                      setBanner({
+                        type: 'ok',
+                        text: 'Local Razorpay Merchant card image filled! Tap "Save / Update Payment Details" below.',
+                      });
+                    }}
+                    className="min-h-[42px] px-3.5 rounded-xl border border-violet-300/30 bg-[#121636] text-xs font-semibold text-slate-200 hover:border-amber-400/50 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <QrCode className="w-4 h-4" />
+                    Use Card Image
+                  </button>
                   <label className="min-h-[42px] px-4 rounded-xl border border-amber-400/45 bg-amber-500/14 text-xs font-semibold text-amber-200 hover:bg-amber-500/24 inline-flex items-center gap-2 cursor-pointer">
                     <Upload className="w-4 h-4" />
                     Upload QR from Gallery
@@ -2986,11 +3100,64 @@ export function AdminPanel({
                 )}
               </div>
 
-              {/* Optional HTTPS URL */}
-              <div>
-                <label htmlFor="qr-url" className="block text-xs font-medium text-slate-300 mb-1">
-                  Or External QR Image URL (optional https://)
-                </label>
+              {/* External HTTPS QR Image URL */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="qr-url" className="block text-xs font-medium text-slate-300">
+                    External QR Image URL (https://)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetUpi = upiId.trim() || DEFAULT_MERCHANT_UPI_ID;
+                        const targetLabel = accountLabel.trim() || DEFAULT_MERCHANT_LABEL;
+                        const generatedUrl = buildExternalQrUrlFromUpi(targetUpi, targetLabel);
+                        if (!generatedUrl) {
+                          setBanner({ type: 'err', text: 'Enter a valid UPI ID first to generate QR URL.' });
+                          return;
+                        }
+                        setPendingQrDataUrl(null);
+                        setQrImageUrl(generatedUrl);
+                        if (!upiId.trim()) setUpiId(DEFAULT_MERCHANT_UPI_ID);
+                        if (!accountLabel.trim()) setAccountLabel(DEFAULT_MERCHANT_LABEL);
+                        setQrCompressionInfo(`External QR Image URL generated for ${targetUpi}`);
+                        setBanner({
+                          type: 'ok',
+                          text: 'External QR Image URL ready! Tap "Save / Update Payment Details" below to sync live.',
+                        });
+                      }}
+                      className="min-h-[30px] px-2.5 rounded-lg border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-[11px] font-semibold text-amber-200 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <QrCode className="w-3 h-3" />
+                      <span>Generate URL</span>
+                    </button>
+                    {!isBase64Qr && qrImageUrl.startsWith('https://') && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(qrImageUrl.trim());
+                          } catch {
+                            const ta = document.createElement('textarea');
+                            ta.value = qrImageUrl.trim();
+                            ta.style.position = 'fixed';
+                            ta.style.opacity = '0';
+                            document.body.appendChild(ta);
+                            ta.select();
+                            document.execCommand('copy');
+                            document.body.removeChild(ta);
+                          }
+                          setBanner({ type: 'ok', text: 'External QR Image URL copied!' });
+                        }}
+                        className="min-h-[30px] px-2.5 rounded-lg border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-[11px] font-semibold text-emerald-200 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>Copy URL</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <input
                   id="qr-url"
                   type="url"
@@ -3002,11 +3169,14 @@ export function AdminPanel({
                   }}
                   placeholder={
                     isBase64Qr
-                      ? 'Using uploaded Base64 QR (paste https:// URL to replace)'
+                      ? 'Using uploaded Base64 QR (paste https:// URL or tap Generate URL)'
                       : 'https://your-image-host.com/qr-code.png'
                   }
                   className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
                 />
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Tap <strong>Generate URL</strong> to create a live public <span className="font-mono">https://</span> QR image link from your UPI ID, then save to update every Client APK.
+                </p>
               </div>
 
               {/* Bank Account Details */}

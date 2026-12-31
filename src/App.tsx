@@ -42,6 +42,7 @@ import {
   clearStoredGuest,
   convertCoinsToWallet,
   createCustomerOrder,
+  createRazorpayPaymentLink,
   createSupportTicket,
   createWithdrawalRequest,
   fetchBootstrap,
@@ -55,6 +56,7 @@ import {
   submitPaymentRequest,
   syncGuestCoins,
   updateGuestProfile,
+  verifyRazorpayPaymentLink,
   type StoredGuestCredentials,
 } from './lib/api';
 import { AdminBrandLogo, BrandLogo } from './components/BrandAssets';
@@ -304,6 +306,7 @@ export default function App() {
 
   const [addMoneyOpen, setAddMoneyOpen] = useState(false);
   const [suggestedAmount, setSuggestedAmount] = useState<number | undefined>(undefined);
+  const [razorpayAutoPayEnabled, setRazorpayAutoPayEnabled] = useState(false);
 
   // Client Real-Time & Closed-APK Order Notifications
   const [clientNotifications, setClientNotifications] = useState<OrderNotificationRecord[]>([]);
@@ -455,6 +458,9 @@ export default function App() {
     setBroadcastNotification(resolvedBroadcast);
     setSupportSettings(resolvedSupport);
     setReferralSettings(resolvedReferral);
+    if (bootstrap) {
+      setRazorpayAutoPayEnabled(Boolean(bootstrap.razorpayAutoPayEnabled));
+    }
 
     saveOfflineSnapshot({
       services: resolvedServices,
@@ -729,8 +735,44 @@ export default function App() {
     requireOnline();
     if (!creds) throw new Error('Guest session not ready. Please connect to the internet.');
     const res = await submitPaymentRequest(creds, payload);
+    if (typeof res.walletBalance === 'number') {
+      setWalletBalance(res.walletBalance);
+    }
     await syncGuestDashboard(creds);
     return res.payment;
+  }
+
+  async function handleCreateRazorpayLink(amount: number): Promise<{
+    payment: PaymentRequestRecord;
+    paymentLinkId: string;
+    shortUrl: string;
+  }> {
+    requireOnline();
+    if (!creds) throw new Error('Account session not ready. Please connect to the internet.');
+    const res = await createRazorpayPaymentLink(creds, amount);
+    void syncGuestDashboard(creds).catch(() => undefined);
+    return res;
+  }
+
+  async function handleVerifyRazorpayPayment(payload: {
+    paymentLinkId?: string;
+    paymentId?: string;
+  }): Promise<{
+    ok: boolean;
+    paid: boolean;
+    alreadyCredited?: boolean;
+    status?: string;
+    payment: PaymentRequestRecord;
+    walletBalance: number;
+  }> {
+    requireOnline();
+    if (!creds) throw new Error('Account session not ready. Please connect to the internet.');
+    const res = await verifyRazorpayPaymentLink(creds, payload);
+    if (res.paid && typeof res.walletBalance === 'number') {
+      setWalletBalance(res.walletBalance);
+      await syncGuestDashboard(creds);
+    }
+    return res;
   }
 
   async function handleRequestWithdrawal(payload: {
@@ -1672,9 +1714,12 @@ export default function App() {
         bankDetails={bankDetails}
         payments={payments}
         refreshing={refreshing}
+        razorpayAutoPayEnabled={razorpayAutoPayEnabled}
         onRefreshStatus={handleRefresh}
         onClose={() => setAddMoneyOpen(false)}
         onSubmitPayment={handleSubmitPayment}
+        onCreateRazorpayLink={handleCreateRazorpayLink}
+        onVerifyRazorpayPayment={handleVerifyRazorpayPayment}
       />
 
       {/* Rewarded Video Ad Modal */}

@@ -17,10 +17,17 @@ import {
   WifiOff,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type { AppSettingsDoc, BankDetails, PaymentRequestRecord, PaymentSettings } from '../types';
 import { formatDateTime, formatINR } from '../lib/api';
-import { fetchAppSettingsOnce, hasBankDetails, subscribeAppSettings } from '../lib/appSettings';
+import {
+  DEFAULT_MERCHANT_EXTERNAL_QR_URL,
+  DEFAULT_MERCHANT_UPI_ID,
+  fetchAppSettingsOnce,
+  hasBankDetails,
+  subscribeAppSettings,
+} from '../lib/appSettings';
 
 interface AddMoneyModalProps {
   open: boolean;
@@ -30,6 +37,7 @@ interface AddMoneyModalProps {
   bankDetails?: BankDetails;
   payments: PaymentRequestRecord[];
   refreshing: boolean;
+  razorpayAutoPayEnabled?: boolean;
   onRefreshStatus: () => void;
   onClose: () => void;
   onSubmitPayment: (payload: {
@@ -37,10 +45,26 @@ interface AddMoneyModalProps {
     utrReference: string;
     senderNote: string;
   }) => Promise<PaymentRequestRecord>;
+  onCreateRazorpayLink?: (amount: number) => Promise<{
+    payment: PaymentRequestRecord;
+    paymentLinkId: string;
+    shortUrl: string;
+  }>;
+  onVerifyRazorpayPayment?: (payload: {
+    paymentLinkId?: string;
+    paymentId?: string;
+  }) => Promise<{
+    ok: boolean;
+    paid: boolean;
+    alreadyCredited?: boolean;
+    status?: string;
+    payment: PaymentRequestRecord;
+    walletBalance: number;
+  }>;
 }
 
 type PaymentMethodId = 'all_upi' | 'qr' | 'bank';
-type ModalStep = 'pay' | 'verify' | 'status' | 'history';
+type ModalStep = 'pay' | 'auto_pay' | 'verify' | 'status' | 'history';
 
 const PRESET_AMOUNTS = [1, 10, 50, 100];
 const MIN_DEPOSIT_INR = 1;
@@ -55,11 +79,22 @@ function generateUniqueTxnRef(): string {
   return `SWH${ts}${rand}`;
 }
 
+function isMerchantUpiId(upiId: string): boolean {
+  const clean = upiId.trim().toLowerCase();
+  return (
+    clean.includes('.rzp@') ||
+    clean.startsWith('paytmqr') ||
+    clean.startsWith('bharatpe') ||
+    clean.startsWith('q') && clean.includes('@ybl')
+  );
+}
+
 function buildSafeUpiQuery(
   upiId: string,
   accountLabel: string,
   amount: number,
 ): string {
+  const cleanUpi = upiId.trim();
   const rounded = Number(amount.toFixed(2));
   const cleanAmount = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
   const cleanName =
@@ -69,13 +104,17 @@ function buildSafeUpiQuery(
       .trim()
       .slice(0, 40) || 'Studio Wale';
 
-  // Keep only NPCI P2P-safe params (omit tr/tn/"Wallet" keywords which trigger UPI "Risk Policy" blocks on personal UPI IDs)
-  return [
-    `pa=${encodeURIComponent(upiId.trim())}`,
+  const params = [
+    `pa=${encodeURIComponent(cleanUpi)}`,
     `pn=${encodeURIComponent(cleanName)}`,
-    `am=${encodeURIComponent(cleanAmount)}`,
-    'cu=INR',
-  ].join('&');
+  ];
+  if (cleanUpi.toLowerCase() === DEFAULT_MERCHANT_UPI_ID) {
+    params.push('mc=5942', 'mode=19', 'tr=UIMhWrO96AKpKVqrv2');
+  } else if (isMerchantUpiId(cleanUpi)) {
+    params.push('mc=5942');
+  }
+  params.push(`am=${encodeURIComponent(cleanAmount)}`, 'cu=INR');
+  return params.join('&');
 }
 
 export function AddMoneyModal({
@@ -86,9 +125,12 @@ export function AddMoneyModal({
   bankDetails,
   payments,
   refreshing,
+  razorpayAutoPayEnabled = false,
   onRefreshStatus,
   onClose,
   onSubmitPayment,
+  onCreateRazorpayLink,
+  onVerifyRazorpayPayment,
 }: AddMoneyModalProps) {
   const [step, setStep] = useState<ModalStep>('pay');
   const [amount, setAmount] = useState<string>(
@@ -108,6 +150,15 @@ export function AddMoneyModal({
   const [preferDynamicQr, setPreferDynamicQr] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [autoPayLink, setAutoPayLink] = useState<{
+    paymentLinkId: string;
+    shortUrl: string;
+    paymentId: string;
+    amount: number;
+  } | null>(null);
+  const [autoPayCreating, setAutoPayCreating] = useState(false);
+  const [autoPayVerifying, setAutoPayVerifying] = useState(false);
+  const [autoPayInfo, setAutoPayInfo] = useState<string | null>(null);
   const [trackedPaymentId, setTrackedPaymentId] = useState<string | null>(null);
   const [trackedFallback, setTrackedFallback] = useState<PaymentRequestRecord | null>(null);
   const [livePaymentOverride, setLivePaymentOverride] = useState<PaymentSettings | null>(null);
@@ -153,6 +204,48 @@ export function AddMoneyModal({
     };
   }, [open]);
 
+  // Auto-verify Razorpay link cleanly when user returns to the app after paying
+  useEffect(() => {
+    if (!open || step !== 'auto_pay' || !autoPayLink || !onVerifyRazorpayPayment) return;
+    const checkOnReturn = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      if (autoPayVerifying) return;
+      setAutoPayVerifying(true);
+      void onVerifyRazorpayPayment({
+        paymentLinkId: autoPayLink.paymentLinkId,
+        paymentId: autoPayLink.paymentId,
+      })
+        .then((res) => {
+          if (res.paid) {
+            setTrackedPaymentId(res.payment.id);
+            setTrackedFallback(res.payment);
+            setAutoPayInfo(null);
+            setStep('status');
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          setAutoPayVerifying(false);
+        });
+    };
+    window.addEventListener('focus', checkOnReturn);
+    document.addEventListener('visibilitychange', checkOnReturn);
+    return () => {
+      window.removeEventListener('focus', checkOnReturn);
+      document.removeEventListener('visibilitychange', checkOnReturn);
+    };
+  }, [open, step, autoPayLink, onVerifyRazorpayPayment, autoPayVerifying]);
+
+  const trackedApproved = Boolean(
+    trackedPaymentId && payments.some((p) => p.id === trackedPaymentId && p.status === 'approved'),
+  );
+  useEffect(() => {
+    if (open && step === 'auto_pay' && trackedApproved) {
+      setAutoPayInfo(null);
+      setStep('status');
+    }
+  }, [open, step, trackedApproved]);
+
   if (!open) return null;
 
   const effectivePayment = livePaymentOverride ?? paymentSettings;
@@ -164,6 +257,13 @@ export function AddMoneyModal({
     Number.isFinite(parsedAmount) && parsedAmount >= MIN_DEPOSIT_INR && parsedAmount <= 1000000000;
   const trimmedUpiId = effectivePayment.upiId.trim();
   const hasUpiId = isValidUpiId(trimmedUpiId);
+  const hasVerifiedMerchantUpi = isMerchantUpiId(trimmedUpiId);
+  const resolvedQrImageUrl =
+    effectivePayment.qrImageUrl ||
+    (trimmedUpiId.toLowerCase() === DEFAULT_MERCHANT_UPI_ID
+      ? DEFAULT_MERCHANT_EXTERNAL_QR_URL
+      : '');
+  const hasResolvedQr = Boolean(resolvedQrImageUrl);
   const canPayOnline = !isOffline && isValidAmount;
   const upiQuery =
     hasUpiId && isValidAmount
@@ -283,10 +383,72 @@ export function AddMoneyModal({
     }
   }
 
+  async function handleStartAutoPay() {
+    setErrorMsg(null);
+    setAutoPayInfo(null);
+    if (isOffline) {
+      setErrorMsg('Internet connection is required for automatic payment.');
+      return;
+    }
+    if (!isValidAmount) {
+      setErrorMsg(`Minimum amount is ₹${MIN_DEPOSIT_INR}.`);
+      return;
+    }
+    if (!onCreateRazorpayLink) {
+      setErrorMsg('Automatic payment is not available right now.');
+      return;
+    }
+    setAutoPayCreating(true);
+    try {
+      const res = await onCreateRazorpayLink(parsedAmount);
+      setAutoPayLink({
+        paymentLinkId: res.paymentLinkId,
+        shortUrl: res.shortUrl,
+        paymentId: res.payment.id,
+        amount: parsedAmount,
+      });
+      setTrackedPaymentId(res.payment.id);
+      setTrackedFallback(res.payment);
+      setStep('auto_pay');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to start automatic payment link.');
+    } finally {
+      setAutoPayCreating(false);
+    }
+  }
+
+  async function handleVerifyAutoPay() {
+    if (!autoPayLink || !onVerifyRazorpayPayment) return;
+    setErrorMsg(null);
+    setAutoPayInfo(null);
+    setAutoPayVerifying(true);
+    try {
+      const res = await onVerifyRazorpayPayment({
+        paymentLinkId: autoPayLink.paymentLinkId,
+        paymentId: autoPayLink.paymentId,
+      });
+      if (res.paid) {
+        setTrackedPaymentId(res.payment.id);
+        setTrackedFallback(res.payment);
+        setStep('status');
+      } else {
+        setAutoPayInfo(
+          `Payment status is "${res.status || 'created'}". Complete payment first, then tap Verify again (wallet credits automatically once paid).`,
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not verify payment status.');
+    } finally {
+      setAutoPayVerifying(false);
+    }
+  }
+
   function handleCloseReset() {
     setStep('pay');
     setSelectedMethod('all_upi');
     setErrorMsg(null);
+    setAutoPayLink(null);
+    setAutoPayInfo(null);
     setTrackedPaymentId(null);
     setTrackedFallback(null);
     onClose();
@@ -307,15 +469,20 @@ export function AddMoneyModal({
                 ? 'Payment History'
                 : step === 'pay'
                   ? 'Add Funds'
-                  : step === 'verify'
-                    ? selectedMethod === 'bank'
-                      ? 'Bank Transfer & Verify'
-                      : 'Scan & Pay via UPI'
-                    : 'Payment Status'}
+                  : step === 'auto_pay'
+                    ? 'Instant Auto-Pay'
+                    : step === 'verify'
+                      ? selectedMethod === 'bank'
+                        ? 'Bank Transfer & Verify'
+                        : 'Scan & Pay via UPI'
+                      : 'Payment Status'}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
               {guestId ? `Account ${guestId}` : 'Offline mode'}
               {step === 'verify' && isValidAmount ? ` · ${formatINR(parsedAmount)} · ${txnRef}` : ''}
+              {step === 'auto_pay' && autoPayLink
+                ? ` · ${formatINR(autoPayLink.amount)} · ${autoPayLink.paymentLinkId}`
+                : ''}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -512,15 +679,15 @@ export function AddMoneyModal({
             )}
 
             {/* Quick Live Payment Preview (QR / UPI ID / Bank Copy) */}
-            {(effectivePayment.qrImageAvailable || hasUpiId || showBankTransfer) && (
+            {(hasResolvedQr || hasUpiId || showBankTransfer) && (
               <div className="rounded-2xl border border-violet-300/18 bg-[#0a0d22]/85 p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-white">Direct Payment Details</span>
-                  {effectivePayment.qrImageUrl && (
+                  {resolvedQrImageUrl && (
                     <button
                       type="button"
                       onClick={() =>
-                        void handleDownloadQrImage(effectivePayment.qrImageUrl || '', 'payment-qr')
+                        void handleDownloadQrImage(resolvedQrImageUrl, 'studio-wale-merchant-qr')
                       }
                       className="text-[11px] font-semibold text-amber-200 hover:text-amber-100 inline-flex items-center gap-1 cursor-pointer"
                     >
@@ -607,11 +774,33 @@ export function AddMoneyModal({
             )}
 
             <div className="space-y-2.5 pt-1">
+              {razorpayAutoPayEnabled && onCreateRazorpayLink && (
+                <button
+                  type="button"
+                  onClick={() => void handleStartAutoPay()}
+                  disabled={!canPayOnline || autoPayCreating}
+                  className="gold-button w-full min-h-[54px] px-5 rounded-2xl text-base font-bold transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2.5 cursor-pointer"
+                >
+                  <Zap className="w-5 h-5" />
+                  <span>
+                    {autoPayCreating
+                      ? 'Creating Instant Pay Link...'
+                      : isValidAmount
+                        ? `Instant Auto-Pay (${formatINR(parsedAmount)})`
+                        : 'Enter ₹1+ for Instant Auto-Pay'}
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => handleGenerateQrOrPay('qr')}
-                disabled={!canPayOnline || (!hasUpiId && !effectivePayment.qrImageAvailable)}
-                className="gold-button w-full min-h-[54px] px-5 rounded-2xl text-base font-bold transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2.5 cursor-pointer"
+                disabled={!canPayOnline || (!hasUpiId && !hasResolvedQr)}
+                className={`${
+                  razorpayAutoPayEnabled && onCreateRazorpayLink
+                    ? 'w-full min-h-[48px] px-4 rounded-2xl border border-amber-400/35 bg-amber-500/12 hover:bg-amber-500/20 text-sm font-semibold text-amber-100'
+                    : 'gold-button w-full min-h-[54px] px-5 rounded-2xl text-base font-bold'
+                } transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2.5 cursor-pointer`}
               >
                 <QrCode className="w-5 h-5" />
                 <span>
@@ -656,8 +845,107 @@ export function AddMoneyModal({
             <div className="rounded-2xl bg-[#0a0d22]/85 border border-violet-300/14 p-3 flex items-start gap-2.5 text-xs text-slate-300">
               <ShieldCheck className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
               <p className="leading-relaxed">
-                Wallet balance is credited <strong>only after server-side payment verification</strong>. Fake or unverified transactions are never credited.
+                {razorpayAutoPayEnabled
+                  ? 'Instant Auto-Pay and verified Razorpay UTR deposits credit your wallet automatically within seconds — no manual admin approval needed.'
+                  : 'Wallet balance is credited after server-side payment verification or instant gateway confirmation.'}
               </p>
+            </div>
+          </div>
+        )}
+
+        {/* STEP 2A: RAZORPAY INSTANT AUTO-PAY */}
+        {step === 'auto_pay' && autoPayLink && (
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-emerald-400/35 bg-emerald-500/10 p-4 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-emerald-300">
+                  <Zap className="w-4 h-4" />
+                  100% Automatic Wallet Credit
+                </span>
+                <span className="font-mono text-sm font-bold text-white tabular-nums">
+                  {formatINR(autoPayLink.amount)}
+                </span>
+              </div>
+              <p className="text-xs text-slate-200 leading-relaxed">
+                1. Niche <strong>Open Razorpay Pay Page</strong> dabakar UPI / PhonePe / GPay / Paytm se pay karein.
+                <br />
+                2. Payment complete hote hi app automatically verify karega (ya <strong>Verify &amp; Credit Wallet</strong> dabayein).
+              </p>
+            </div>
+
+            {autoPayInfo && (
+              <div className="rounded-2xl border border-amber-400/35 bg-amber-500/12 p-3 text-xs text-amber-100 leading-relaxed">
+                {autoPayInfo}
+              </div>
+            )}
+
+            <div className="rounded-2xl border border-violet-300/18 bg-[#0a0d22]/90 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-400">Payment Link ID</span>
+                <span className="font-mono text-amber-200 font-semibold">
+                  {autoPayLink.paymentLinkId}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-slate-400 truncate font-mono">
+                  {autoPayLink.shortUrl}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText('autopay-url', autoPayLink.shortUrl)}
+                  className="min-h-[30px] px-2.5 rounded-lg border border-violet-300/20 bg-[#181e46] text-[11px] font-semibold text-amber-200 hover:border-amber-400/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  {copiedField === 'autopay-url' ? (
+                    <>
+                      <Check className="w-3 h-3 text-emerald-300" />
+                      <span className="text-emerald-300">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Copy Link</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              <a
+                href={autoPayLink.shortUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="gold-button w-full min-h-[52px] px-5 rounded-2xl text-base font-bold inline-flex items-center justify-center gap-2"
+              >
+                <ExternalLink className="w-5 h-5" />
+                <span>Open Razorpay Pay Page ({formatINR(autoPayLink.amount)})</span>
+              </a>
+
+              <button
+                type="button"
+                onClick={() => void handleVerifyAutoPay()}
+                disabled={autoPayVerifying || isOffline}
+                className="w-full min-h-[48px] px-4 rounded-2xl border border-emerald-400/45 bg-emerald-500/20 hover:bg-emerald-500/30 text-sm font-bold text-emerald-200 disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 ${autoPayVerifying ? 'animate-spin' : ''}`} />
+                <span>
+                  {autoPayVerifying
+                    ? 'Verifying Payment...'
+                    : 'Verify & Credit Wallet Automatically'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoPayInfo(null);
+                  setStep('pay');
+                }}
+                className="w-full min-h-[44px] rounded-2xl border border-violet-300/18 bg-[#0b0e24] text-sm font-medium text-slate-300 hover:text-white inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Change Amount / Payment Method
+              </button>
             </div>
           </div>
         )}
@@ -728,15 +1016,13 @@ export function AddMoneyModal({
             ) : (
               <div className="rounded-2xl bg-[#0a0d22]/90 border border-violet-300/18 p-4 flex flex-col items-center text-center gap-3">
                 {(() => {
-                  const hasAdminQr = Boolean(
-                    effectivePayment.qrImageAvailable && effectivePayment.qrImageUrl,
-                  );
+                  const hasAdminQr = hasResolvedQr;
                   const showDynamic =
                     Boolean(dynamicQrUrl && !qrFailed) && (!hasAdminQr || preferDynamicQr);
                   const activeQrSrc = showDynamic
                     ? dynamicQrUrl
                     : hasAdminQr
-                      ? effectivePayment.qrImageUrl || ''
+                      ? resolvedQrImageUrl
                       : '';
                   return (
                     <>
@@ -818,16 +1104,28 @@ export function AddMoneyModal({
 
                         {universalUpiUri && (
                           <div className="space-y-2 pt-1">
-                            <p className="text-[11px] text-emerald-200/95 leading-relaxed bg-emerald-500/10 border border-emerald-400/25 rounded-xl px-3 py-2 text-left">
-                              <strong>Best Way (No Risk Alert):</strong> Upar <strong>Copy UPI ID</strong> dabayein ya <strong>Download QR</strong> karke Paytm / PhonePe / GPay me <em>Scan from Gallery</em> ya <em>Pay to UPI ID</em> se pay karein.
-                            </p>
-                            <a
-                              href={universalUpiUri}
-                              className="w-full min-h-[42px] px-3 rounded-xl border border-violet-300/25 bg-[#14193a] hover:bg-[#1c2350] text-xs font-medium text-slate-200 inline-flex items-center justify-center gap-1.5"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5 text-amber-300" />
-                              Direct Open UPI App (Merchant UPI IDs only)
-                            </a>
+                            {hasVerifiedMerchantUpi ? (
+                              <a
+                                href={universalUpiUri}
+                                className="gold-button w-full min-h-[46px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                Pay Now via UPI App (Verified Merchant)
+                              </a>
+                            ) : (
+                              <>
+                                <p className="text-[11px] text-emerald-200/95 leading-relaxed bg-emerald-500/10 border border-emerald-400/25 rounded-xl px-3 py-2 text-left">
+                                  <strong>Best Way (No Risk Alert):</strong> Upar <strong>Copy UPI ID</strong> dabayein ya <strong>Download QR</strong> karke Paytm / PhonePe / GPay me <em>Scan from Gallery</em> ya <em>Pay to UPI ID</em> se pay karein.
+                                </p>
+                                <a
+                                  href={universalUpiUri}
+                                  className="w-full min-h-[42px] px-3 rounded-xl border border-violet-300/25 bg-[#14193a] hover:bg-[#1c2350] text-xs font-medium text-slate-200 inline-flex items-center justify-center gap-1.5"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5 text-amber-300" />
+                                  Direct Open UPI App (Merchant UPI IDs only)
+                                </a>
+                              </>
+                            )}
                           </div>
                         )}
 
@@ -924,6 +1222,11 @@ export function AddMoneyModal({
                   <p className="text-sm text-slate-200">
                     {formatINR(liveTrackedPayment.amount)} has been verified and credited to your wallet.
                   </p>
+                  {liveTrackedPayment.adminNote && (
+                    <p className="text-xs text-emerald-200/85 pt-0.5">
+                      {liveTrackedPayment.adminNote}
+                    </p>
+                  )}
                 </div>
               </>
             ) : liveTrackedPayment.status === 'rejected' ? (
