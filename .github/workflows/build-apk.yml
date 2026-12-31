@@ -6,6 +6,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     name: Build ${{ matrix.label }} APK
@@ -188,3 +191,40 @@ jobs:
           path: out-apk/*.apk
           if-no-files-found: error
           retention-days: 30
+
+  publish-release:
+    name: Publish Public Release APKs
+    needs: build-apk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Client APK artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: Final-Client-APK
+          path: release-apks
+
+      - name: Download Admin APK artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: Final-Admin-APK
+          path: release-apks
+
+      - name: Publish APKs to permanent latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -lh release-apks/*.apk
+          if gh release view latest --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload latest release-apks/*.apk --clobber --repo "$REPO"
+            gh release edit latest --latest --title "Studio Wale Hub Latest APKs" --repo "$REPO"
+          else
+            gh release create latest release-apks/*.apk \
+              --repo "$REPO" \
+              --target "$GITHUB_SHA" \
+              --latest \
+              --title "Studio Wale Hub Latest APKs" \
+              --notes "Latest release APKs for Studio Wale Hub Client App and SW Admin."
+          fi
+
