@@ -553,7 +553,7 @@ export async function supaFetchGuestDashboard(creds: StoredGuestCredentials): Pr
 export async function supaSubmitPaymentRequest(
   creds: StoredGuestCredentials,
   payload: { amount: number; utrReference: string; senderNote: string },
-): Promise<{ payment: PaymentRequestRecord; walletBalance: number }> {
+): Promise<{ payment: PaymentRequestRecord; walletBalance: number; autoApproved?: boolean }> {
   const amount = Math.round(Number(payload.amount) * 100) / 100;
   if (!Number.isFinite(amount) || amount < 1) {
     throw new Error('Minimum deposit amount is ₹1.');
@@ -588,34 +588,68 @@ export async function supaSubmitPaymentRequest(
     reviewed_at: '',
   };
 
-  const { error: insErr } = await supabase.from('admin_payments').insert(row);
+  const { data: insertedRow, error: insErr } = await supabase
+    .from('admin_payments')
+    .insert(row)
+    .select('*')
+    .single();
   if (insErr) throw new Error(formatSupabaseWriteError(insErr, 'Could not submit payment request'));
+
+  const finalStatus =
+    insertedRow?.status === 'approved' || insertedRow?.status === 'rejected'
+      ? insertedRow.status
+      : 'pending';
+  const finalAmount = Number(insertedRow?.amount) || amount;
+  const finalAdminNote = String(insertedRow?.admin_note || '');
+  const finalSource = (insertedRow?.source || 'manual') as PaymentRequestRecord['source'];
+  const finalReviewedAt = insertedRow?.reviewed_at ? String(insertedRow.reviewed_at) : null;
+  const autoApproved = finalStatus === 'approved';
 
   const { error: userUpdErr } = await supabase
     .from('admin_users')
-    .update({
-      pending_payments: (Number(userRow.pending_payments) || 0) + 1,
-      last_active_at: ts,
-    })
+    .update(
+      autoApproved
+        ? { last_active_at: ts }
+        : {
+            pending_payments: (Number(userRow.pending_payments) || 0) + 1,
+            last_active_at: ts,
+          },
+    )
     .eq('guest_id', creds.guestId);
   if (userUpdErr) {
     throw new Error(formatSupabaseWriteError(userUpdErr, 'Could not update payment counter'));
   }
 
+  let latestWalletBalance = Number(userRow.wallet_balance) || 0;
+  if (autoApproved) {
+    const { data: freshUser } = await supabase
+      .from('admin_users')
+      .select('wallet_balance')
+      .eq('guest_id', creds.guestId)
+      .maybeSingle();
+    if (freshUser && typeof freshUser.wallet_balance !== 'undefined') {
+      latestWalletBalance = Number(freshUser.wallet_balance) || latestWalletBalance;
+    } else {
+      latestWalletBalance = Math.round((latestWalletBalance + finalAmount) * 100) / 100;
+    }
+  }
+
   return {
     payment: {
-      id,
+      id: String(insertedRow?.id || id),
       guestId: creds.guestId,
-      amount,
-      utrReference,
-      senderNote: row.sender_note,
-      status: 'pending',
-      adminNote: '',
-      source: 'manual',
-      createdAt: ts,
-      reviewedAt: null,
+      amount: finalAmount,
+      utrReference: String(insertedRow?.utr_reference || utrReference),
+      senderNote: String(insertedRow?.sender_note || row.sender_note),
+      status: finalStatus,
+      adminNote: finalAdminNote,
+      gatewayTxnId: insertedRow?.gateway_txn_id ? String(insertedRow.gateway_txn_id) : undefined,
+      source: finalSource,
+      createdAt: String(insertedRow?.created_at || ts),
+      reviewedAt: finalReviewedAt,
     },
-    walletBalance: Number(userRow.wallet_balance) || 0,
+    walletBalance: latestWalletBalance,
+    autoApproved,
   };
 }
 

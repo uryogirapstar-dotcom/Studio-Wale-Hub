@@ -86,7 +86,7 @@ export interface PaymentRequestRecord {
   status: PaymentStatus;
   adminNote: string;
   gatewayTxnId?: string;
-  source?: 'manual' | 'webhook';
+  source?: 'manual' | 'webhook' | 'razorpay_link';
   createdAt: string;
   reviewedAt: string | null;
 }

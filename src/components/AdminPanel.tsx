@@ -2583,7 +2583,11 @@ export function AdminPanel({
                           : 'text-amber-300'
                     }`}
                   >
-                    {pay.status === 'pending' ? 'Pending Verification' : pay.status}
+                    {pay.status === 'pending'
+                      ? 'Pending Verification'
+                      : pay.status === 'approved' && (pay.source === 'webhook' || pay.source === 'razorpay_link')
+                        ? 'Auto-Approved (Razorpay)'
+                        : pay.status}
                   </span>
                 </div>
 
