@@ -264,3 +264,109 @@ begin
   alter publication supabase_realtime add table order_notifications;
 exception when others then null;
 end $$;
+
+-- 8. Zero-Reinstall Client APK Auto-Verify (Razorpay Verified Receipts + Trigger)
+create table if not exists public.razorpay_verified_receipts (
+  gateway_txn_id text primary key,
+  rrn text default '',
+  amount numeric not null default 0,
+  raw_event text default '',
+  consumed boolean not null default false,
+  consumed_by_payment_id text default '',
+  created_at timestamptz not null default timezone('utc'::text, now()),
+  consumed_at timestamptz
+);
+
+create index if not exists idx_rzp_receipts_rrn
+  on public.razorpay_verified_receipts (rrn)
+  where consumed = false and rrn <> '';
+
+-- Lock down table: only Edge Function (service_role) & SECURITY DEFINER trigger can access
+alter table public.razorpay_verified_receipts enable row level security;
+revoke all on public.razorpay_verified_receipts from anon, authenticated;
+
+create or replace function public.auto_verify_admin_payment()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_norm_ref text;
+  v_receipt public.razorpay_verified_receipts%rowtype;
+  v_now_iso text := to_char(timezone('utc'::text, now()), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+begin
+  if coalesce(new.status, 'pending') <> 'pending' then
+    return new;
+  end if;
+
+  v_norm_ref := upper(regexp_replace(coalesce(new.utr_reference, ''), '[^A-Za-z0-9]', '', 'g'));
+  if length(v_norm_ref) < 4 then
+    return new;
+  end if;
+
+  select * into v_receipt
+  from public.razorpay_verified_receipts
+  where consumed = false
+    and (
+      gateway_txn_id = v_norm_ref
+      or (rrn <> '' and rrn = v_norm_ref)
+    )
+  order by created_at desc
+  limit 1
+  for update skip locked;
+
+  if not found then
+    return new;
+  end if;
+
+  update public.razorpay_verified_receipts
+  set consumed = true,
+      consumed_by_payment_id = new.id,
+      consumed_at = timezone('utc'::text, now())
+  where gateway_txn_id = v_receipt.gateway_txn_id;
+
+  -- Overwrite with exact Razorpay verified amount so clients cannot spoof deposit amount
+  new.status := 'approved';
+  new.source := 'webhook';
+  new.amount := v_receipt.amount;
+  new.gateway_txn_id := v_receipt.gateway_txn_id;
+  new.admin_note := 'Auto-verified via Razorpay Webhook.';
+  new.reviewed_at := v_now_iso;
+
+  if coalesce(new.guest_id, '') <> '' then
+    update public.admin_users
+    set wallet_balance = round((coalesce(wallet_balance, 0) + v_receipt.amount)::numeric, 2),
+        last_active_at = v_now_iso
+    where guest_id = new.guest_id;
+
+    insert into public.order_notifications (
+      id, audience, guest_id, order_id, event_type, status,
+      title, body, amount, refunded_amount, service_name, created_at
+    ) values (
+      'ADMIN-PAY-' || new.id || '-OK',
+      'admin',
+      new.guest_id,
+      new.id,
+      'payment_received',
+      'approved',
+      'Payment Received! ₹' || v_receipt.amount::text,
+      new.guest_id || ' · Ref ' || coalesce(nullif(v_receipt.rrn, ''), v_receipt.gateway_txn_id) || ' (Auto)',
+      v_receipt.amount,
+      0,
+      'Razorpay Auto-Credit',
+      v_now_iso
+    )
+    on conflict (id) do nothing;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_auto_verify_admin_payment on public.admin_payments;
+create trigger trg_auto_verify_admin_payment
+  before insert on public.admin_payments
+  for each row
+  execute function public.auto_verify_admin_payment();
+

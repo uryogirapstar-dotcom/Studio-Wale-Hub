@@ -44,6 +44,7 @@ import {
   supaSyncGuestCoins,
   supaUpdateGuestProfile,
 } from './supabaseClientOps';
+import { supabase } from './supabase';
 
 export interface StoredGuestCredentials {
   guestId: string;
@@ -439,6 +440,23 @@ export async function submitPaymentRequest(
   );
 }
 
+async function extractEdgeFnError(error: unknown, fallback: string): Promise<string> {
+  try {
+    const ctx = (error as { context?: Response })?.context;
+    if (ctx && typeof ctx.json === 'function') {
+      const body = (await ctx.json()) as { error?: string };
+      if (body?.error) return String(body.error);
+    }
+  } catch {
+    // Ignore parse error
+  }
+  const msg = error instanceof Error ? error.message : String(error || '');
+  if (/failed to fetch|404|not found/i.test(msg)) {
+    return 'Instant Auto-Pay Edge Function deploy nahi hua hai. Supabase me create-razorpay-link / verify-razorpay-link deploy karein.';
+  }
+  return msg || fallback;
+}
+
 export async function createRazorpayPaymentLink(
   creds: StoredGuestCredentials,
   amount: number,
@@ -447,11 +465,31 @@ export async function createRazorpayPaymentLink(
   paymentLinkId: string;
   shortUrl: string;
 }> {
-  return requestJson('/api/payments/razorpay/create-link', {
-    method: 'POST',
-    headers: guestHeaders(creds),
-    body: JSON.stringify({ amount }),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/payments/razorpay/create-link', {
+        method: 'POST',
+        headers: guestHeaders(creds),
+        body: JSON.stringify({ amount }),
+      }),
+    async () => {
+      const { data, error } = await supabase.functions.invoke('create-razorpay-link', {
+        body: { guestId: creds.guestId, amount },
+      });
+      if (error || !data?.shortUrl) {
+        throw new Error(
+          error
+            ? await extractEdgeFnError(error, 'Could not create Razorpay payment link.')
+            : String(data?.error || 'Could not create Razorpay payment link.'),
+        );
+      }
+      return data as {
+        payment: PaymentRequestRecord;
+        paymentLinkId: string;
+        shortUrl: string;
+      };
+    },
+  );
 }
 
 export async function verifyRazorpayPaymentLink(
@@ -465,11 +503,38 @@ export async function verifyRazorpayPaymentLink(
   payment: PaymentRequestRecord;
   walletBalance: number;
 }> {
-  return requestJson('/api/payments/razorpay/verify', {
-    method: 'POST',
-    headers: guestHeaders(creds),
-    body: JSON.stringify(payload),
-  });
+  return withSupabaseFallback(
+    () =>
+      requestJson('/api/payments/razorpay/verify', {
+        method: 'POST',
+        headers: guestHeaders(creds),
+        body: JSON.stringify(payload),
+      }),
+    async () => {
+      const { data, error } = await supabase.functions.invoke('verify-razorpay-link', {
+        body: {
+          guestId: creds.guestId,
+          paymentLinkId: payload.paymentLinkId || '',
+          paymentId: payload.paymentId || '',
+        },
+      });
+      if (error || !data?.ok) {
+        throw new Error(
+          error
+            ? await extractEdgeFnError(error, 'Could not verify Razorpay payment status.')
+            : String(data?.error || 'Could not verify Razorpay payment status.'),
+        );
+      }
+      return data as {
+        ok: boolean;
+        paid: boolean;
+        alreadyCredited?: boolean;
+        status?: string;
+        payment: PaymentRequestRecord;
+        walletBalance: number;
+      };
+    },
+  );
 }
 
 export async function createCustomerOrder(

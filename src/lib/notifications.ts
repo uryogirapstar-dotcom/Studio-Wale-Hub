@@ -13,7 +13,7 @@ import {
   type StoredGuestCredentials,
 } from './api';
 import { supabase } from './supabase';
-import { speakPaymentAlert } from './voiceAlerts';
+import { loadVoiceAlertPrefs, speakOrderAlert, speakPaymentAlert } from './voiceAlerts';
 
 const SUPABASE_URL =
   import.meta.env.VITE_SUPABASE_URL || 'https://kqgumhehevipqdlboqeh.supabase.co';
@@ -304,12 +304,15 @@ export async function syncNativeOrderMonitor(params: {
   const plugin = getNativeOrderMonitorPlugin();
   if (!plugin?.configure) return { running: false };
   try {
+    const voicePrefs = loadVoiceAlertPrefs();
     await plugin.configure({
       mode: params.audience,
       guestId: params.guestId || '',
       supabaseUrl: SUPABASE_URL,
       supabaseAnonKey: SUPABASE_ANON_KEY,
       enabled: params.backgroundServiceEnabled,
+      voiceEnabled: voicePrefs.enabled,
+      voiceLang: voicePrefs.language,
     });
     if (params.backgroundServiceEnabled && plugin.startBackgroundMonitor) {
       const res = await plugin.startBackgroundMonitor();
@@ -553,6 +556,9 @@ export function startAdminOrderWatcher(params: {
     markNotificationIdSeen(notif.id);
     appendNotificationToHistory(scope, notif);
     void triggerSystemNotification(notif);
+    if (notif.eventType === 'new_order') {
+      speakOrderAlert(notif.amount);
+    }
     params.onNotification(notif);
     params.onNewOrderDetected?.();
   };
@@ -806,6 +812,12 @@ export function startAdminPaymentVoiceWatcher(params: {
       changed = true;
 
       if (status === 'rejected') continue;
+      const source = String(r.source || '').toLowerCase();
+      const utrRef = String(r.utr_reference || '');
+      // Skip unfinished Razorpay checkout links; only speak once approved/paid
+      if (status === 'pending' && (source === 'razorpay_link' || utrRef.startsWith('PLINK_'))) {
+        continue;
+      }
       // Speak on brand-new payment OR when a pending payment becomes approved automatically
       if (!prevStatus || (prevStatus !== 'approved' && status === 'approved')) {
         emitPaymentAlert(

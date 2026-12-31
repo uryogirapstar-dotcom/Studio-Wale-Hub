@@ -306,7 +306,7 @@ export default function App() {
 
   const [addMoneyOpen, setAddMoneyOpen] = useState(false);
   const [suggestedAmount, setSuggestedAmount] = useState<number | undefined>(undefined);
-  const [razorpayAutoPayEnabled, setRazorpayAutoPayEnabled] = useState(false);
+  const [razorpayAutoPayEnabled, setRazorpayAutoPayEnabled] = useState(true);
 
   // Client Real-Time & Closed-APK Order Notifications
   const [clientNotifications, setClientNotifications] = useState<OrderNotificationRecord[]>([]);
@@ -458,8 +458,8 @@ export default function App() {
     setBroadcastNotification(resolvedBroadcast);
     setSupportSettings(resolvedSupport);
     setReferralSettings(resolvedReferral);
-    if (bootstrap) {
-      setRazorpayAutoPayEnabled(Boolean(bootstrap.razorpayAutoPayEnabled));
+    if (bootstrap && typeof bootstrap.razorpayAutoPayEnabled === 'boolean') {
+      setRazorpayAutoPayEnabled(bootstrap.razorpayAutoPayEnabled);
     }
 
     saveOfflineSnapshot({

@@ -134,7 +134,9 @@ Deno.serve(async (req) => {
   const rzpPayId = clampText(rzpPayment?.id, 100);
   const rzpPlinkId = clampText(rzpPlink?.id, 100);
   const rzpRrn = clampText(
-    rzpPayment?.acquirer_data?.rrn || rzpPayment?.acquirer_data?.upi_transaction_id,
+    rzpPayment?.acquirer_data?.rrn ||
+      rzpPayment?.acquirer_data?.upi_transaction_id ||
+      rzpPayment?.acquirer_data?.bank_transaction_id,
     100,
   ).toUpperCase();
   const gatewayTxnId = (rzpPayId || rzpPlinkId || rzpRrn).toUpperCase();
@@ -263,6 +265,31 @@ Deno.serve(async (req) => {
       });
     }
 
+    // Record consumed receipt so the same UTR/Payment ID cannot be reused later by another submission
+    if (normGateway) {
+      await supabase.from('razorpay_verified_receipts').upsert(
+        {
+          gateway_txn_id: normGateway,
+          rrn: normRrn,
+          amount: creditAmount,
+          raw_event: rawEvent,
+          consumed: true,
+          consumed_by_payment_id: matched.id,
+          consumed_at: nowIso,
+        },
+        { onConflict: 'gateway_txn_id', ignoreDuplicates: true },
+      );
+      await supabase
+        .from('razorpay_verified_receipts')
+        .update({
+          consumed: true,
+          consumed_by_payment_id: matched.id,
+          consumed_at: nowIso,
+        })
+        .eq('gateway_txn_id', normGateway)
+        .eq('consumed', false);
+    }
+
     const guestId = String(matched.guest_id || '');
     if (guestId) {
       const { data: userRow } = await supabase
@@ -360,6 +387,27 @@ Deno.serve(async (req) => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
+    }
+  }
+
+  // Store unmatched verified Razorpay receipt so already-launched Client APKs auto-verify
+  // the instant the user submits their UTR / Payment ID (via DB trigger on admin_payments)
+  if (isSuccess && normGateway && amountInr > 0 && amountInr <= 1000000000) {
+    const { error: receiptErr } = await supabase.from('razorpay_verified_receipts').upsert(
+      {
+        gateway_txn_id: normGateway,
+        rrn: normRrn,
+        amount: amountInr,
+        raw_event: rawEvent,
+        consumed: false,
+      },
+      { onConflict: 'gateway_txn_id', ignoreDuplicates: true },
+    );
+    if (!receiptErr) {
+      return new Response(
+        JSON.stringify({ ok: true, queuedForAutoVerify: true, gatewayTxnId: normGateway, rrn: normRrn }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
     }
   }
 

@@ -199,8 +199,12 @@ public final class OrderPoller {
     public static final String KEY_SUPA_URL = "supabaseUrl";
     public static final String KEY_SUPA_KEY = "supabaseAnonKey";
     public static final String KEY_ENABLED = "enabled";
+    public static final String KEY_VOICE_ENABLED = "voiceEnabled";
+    public static final String KEY_VOICE_LANG = "voiceLang";
     private static final String KEY_ADMIN_SEEDED = "admin_seeded";
     private static final String KEY_ADMIN_SEEN_IDS = "admin_seen_ids";
+    private static final String KEY_ADMIN_PAY_SEEDED = "admin_pay_seeded";
+    private static final String KEY_ADMIN_PAY_SEEN_IDS = "admin_pay_seen_ids";
     private static final String KEY_CLIENT_MAP_PREFIX = "client_status_map_";
 
     public static final String ADMIN_CHANNEL_ID = "swh_orders_admin";
@@ -322,8 +326,131 @@ public final class OrderPoller {
             JSONArray rows = new JSONArray(sb.toString());
             if ("admin".equals(mode)) {
                 handleAdminRows(ctx, prefs, rows);
+                pollAdminPayments(ctx, prefs, supaUrl, supaKey);
             } else {
                 handleClientRows(ctx, prefs, guestId, rows);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String formatSpeechAmount(double amount) {
+        double rounded = Math.round(amount * 100.0) / 100.0;
+        if (Math.abs(rounded - Math.rint(rounded)) < 0.001) {
+            return String.format(Locale.US, "%d", (long) Math.rint(rounded));
+        }
+        return String.format(Locale.US, "%.2f", rounded);
+    }
+
+    private static void speakIfBackgroundAdmin(Context ctx, SharedPreferences prefs, String hindiText, String englishText) {
+        try {
+            if (MainActivity.isAppInForeground) return;
+            if (!prefs.getBoolean(KEY_VOICE_ENABLED, true)) return;
+            String lang = prefs.getString(KEY_VOICE_LANG, "hi-IN");
+            String msg = "en-IN".equalsIgnoreCase(lang) ? englishText : hindiText;
+            SoundboxSpeaker.speak(ctx, msg, lang, null);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void pollAdminPayments(Context ctx, SharedPreferences prefs, String supaUrl, String supaKey) {
+        try {
+            String endpoint = supaUrl
+                + "/rest/v1/admin_payments?select=id,guest_id,amount,status,utr_reference,source,created_at&order=created_at.desc&limit=35";
+            URL url = new URL(endpoint);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("apikey", supaKey);
+            conn.setRequestProperty("Authorization", "Bearer " + supaKey);
+            conn.setRequestProperty("Accept", "application/json");
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                conn.disconnect();
+                return;
+            }
+
+            BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line);
+            }
+            reader.close();
+            conn.disconnect();
+
+            JSONArray rows = new JSONArray(sb.toString());
+            boolean seeded = prefs.getBoolean(KEY_ADMIN_PAY_SEEDED, false);
+            JSONArray storedArr = new JSONArray(prefs.getString(KEY_ADMIN_PAY_SEEN_IDS, "[]"));
+            Set<String> seen = new HashSet<>();
+            for (int i = 0; i < storedArr.length(); i++) {
+                String k = storedArr.optString(i, "");
+                if (!k.isEmpty()) seen.add(k);
+            }
+
+            if (!seeded) {
+                JSONArray nextArr = new JSONArray();
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject row = rows.getJSONObject(i);
+                    String id = row.optString("id", "");
+                    String status = row.optString("status", "pending").toLowerCase(Locale.US);
+                    if (!id.isEmpty()) nextArr.put(id + ":" + status);
+                }
+                prefs.edit()
+                    .putBoolean(KEY_ADMIN_PAY_SEEDED, true)
+                    .putString(KEY_ADMIN_PAY_SEEN_IDS, nextArr.toString())
+                    .apply();
+                return;
+            }
+
+            boolean changed = false;
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.getJSONObject(i);
+                String id = row.optString("id", "");
+                String status = row.optString("status", "pending").toLowerCase(Locale.US);
+                if (id.isEmpty()) continue;
+                String key = id + ":" + status;
+                if (seen.contains(key)) continue;
+                seen.add(key);
+                changed = true;
+
+                if (!"approved".equals(status) && !"pending".equals(status)) continue;
+
+                String guestId = row.optString("guest_id", "");
+                String ref = row.optString("utr_reference", "");
+                String source = row.optString("source", "").toLowerCase(Locale.US);
+                // Do not announce unfinished Razorpay checkout links; only speak once actually approved/paid
+                if ("pending".equals(status) && ("razorpay_link".equals(source) || ref.startsWith("PLINK_"))) {
+                    continue;
+                }
+                double amount = row.optDouble("amount", 0.0);
+                String amtStr = formatSpeechAmount(amount);
+
+                String title = "approved".equals(status)
+                    ? String.format(Locale.US, "Payment Received! \\u20B9%.2f", amount)
+                    : String.format(Locale.US, "New Payment Request \\u20B9%.2f", amount);
+                String body = (guestId.isEmpty() ? "" : guestId + " \\u00B7 ")
+                    + (ref.isEmpty() ? status : "Ref " + ref);
+                postNotification(ctx, ADMIN_CHANNEL_ID, ("ADMIN-PAY-" + key).hashCode(), title, body);
+
+                String hiMsg = "approved".equals(status)
+                    ? "Studio Wale Hub par " + amtStr + " rupaye prapt hue."
+                    : "Studio Wale Hub par " + amtStr + " rupaye ki nayi payment aayi hai.";
+                String enMsg = "approved".equals(status)
+                    ? "Received " + amtStr + " rupees on Studio Wale Hub."
+                    : "New payment request of " + amtStr + " rupees received on Studio Wale Hub.";
+                speakIfBackgroundAdmin(ctx, prefs, hiMsg, enMsg);
+            }
+
+            if (changed) {
+                JSONArray nextArr = new JSONArray();
+                int count = 0;
+                for (String s : seen) {
+                    nextArr.put(s);
+                    count++;
+                    if (count >= 400) break;
+                }
+                prefs.edit().putString(KEY_ADMIN_PAY_SEEN_IDS, nextArr.toString()).apply();
             }
         } catch (Throwable ignored) {}
     }
@@ -367,6 +494,14 @@ public final class OrderPoller {
                 String title = String.format(Locale.US, "New Order! \\u20B9%.2f", amount);
                 String body = serviceName + " \\u00B7 Qty " + qty + (guestId.isEmpty() ? "" : " (" + guestId + ")");
                 postNotification(ctx, ADMIN_CHANNEL_ID, ("ADMIN-" + id).hashCode(), title, body);
+
+                String amtStr = formatSpeechAmount(amount);
+                speakIfBackgroundAdmin(
+                    ctx,
+                    prefs,
+                    "Studio Wale Hub par " + amtStr + " rupaye ka naya order aaya hai.",
+                    "New order of " + amtStr + " rupees received on Studio Wale Hub."
+                );
             }
 
             if (changed) {
@@ -544,7 +679,7 @@ import androidx.core.app.NotificationCompat;
 
 public class OrderMonitorService extends Service {
     private static final int FG_NOTIFICATION_ID = 9001;
-    private static final long POLL_INTERVAL_MS = 15000L;
+    private static final long POLL_INTERVAL_MS = 12000L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean running = false;
@@ -577,8 +712,11 @@ public class OrderMonitorService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, FG_NOTIFICATION_ID, launchIntent, piFlags);
 
         String mode = prefs.getString(OrderPoller.KEY_MODE, "client");
+        if ("admin".equals(mode) && prefs.getBoolean(OrderPoller.KEY_VOICE_ENABLED, true)) {
+            SoundboxSpeaker.warmUp(getApplicationContext());
+        }
         String subtitle = "admin".equals(mode)
-            ? "Listening for new customer orders even when closed"
+            ? "Listening for new orders & payments with Soundbox voice alerts"
             : "Listening for Pending, Completed & Refund updates";
 
         Notification notification = new NotificationCompat.Builder(this, OrderPoller.MONITOR_CHANNEL_ID)
@@ -643,35 +781,167 @@ public class BootReceiver extends BroadcastReceiver {
 );
 
 fs.writeFileSync(
-  path.join(javaDir, 'SwhOrderMonitorPlugin.java'),
+  path.join(javaDir, 'SoundboxSpeaker.java'),
   `package ${appId};
 
 import android.content.Context;
-import android.content.Intent;
-import android.content.SharedPreferences;
 import android.media.AudioAttributes;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.tts.TextToSpeech;
+import java.util.Locale;
+
+public final class SoundboxSpeaker {
+    public interface Callback {
+        void onResult(boolean ok, String reason);
+    }
+
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static TextToSpeech tts;
+    private static boolean ttsReady = false;
+    private static boolean ttsInitializing = false;
+    private static String pendingText = null;
+    private static String pendingLang = "hi-IN";
+    private static Callback pendingCallback = null;
+
+    private SoundboxSpeaker() {}
+
+    public static void warmUp(Context ctx) {
+        if (ctx == null) return;
+        final Context appCtx = ctx.getApplicationContext();
+        MAIN_HANDLER.post(() -> ensureInitialized(appCtx));
+    }
+
+    public static void speak(Context ctx, final String text, final String langTag, final Callback cb) {
+        if (ctx == null || text == null || text.trim().isEmpty()) {
+            if (cb != null) cb.onResult(false, "Empty speech text.");
+            return;
+        }
+        final Context appCtx = ctx.getApplicationContext();
+        final String cleanText = text.trim();
+        final String cleanLang = (langTag == null || langTag.trim().isEmpty()) ? "hi-IN" : langTag.trim();
+
+        MAIN_HANDLER.post(() -> {
+            if (ttsReady && tts != null) {
+                speakNow(cleanText, cleanLang, cb);
+                return;
+            }
+            if (pendingCallback != null) {
+                pendingCallback.onResult(false, "Replaced by newer voice alert.");
+                pendingCallback = null;
+            }
+            pendingText = cleanText;
+            pendingLang = cleanLang;
+            pendingCallback = cb;
+            ensureInitialized(appCtx);
+        });
+    }
+
+    private static void ensureInitialized(Context appCtx) {
+        if (ttsReady && tts != null) return;
+        if (ttsInitializing) return;
+        ttsInitializing = true;
+
+        try {
+            tts = new TextToSpeech(appCtx, status -> MAIN_HANDLER.post(() -> {
+                ttsInitializing = false;
+                if (status == TextToSpeech.SUCCESS && tts != null) {
+                    ttsReady = true;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build();
+                        tts.setAudioAttributes(attrs);
+                    }
+                    if (pendingText != null) {
+                        String t = pendingText;
+                        String l = pendingLang;
+                        Callback c = pendingCallback;
+                        pendingText = null;
+                        pendingCallback = null;
+                        speakNow(t, l, c);
+                    }
+                } else {
+                    ttsReady = false;
+                    Callback c = pendingCallback;
+                    pendingText = null;
+                    pendingCallback = null;
+                    if (c != null) {
+                        c.onResult(false, "Android Text-to-Speech engine unavailable. Phone Settings me Google Speech Services enable karein.");
+                    }
+                }
+            }));
+        } catch (Throwable ex) {
+            ttsInitializing = false;
+            ttsReady = false;
+            Callback c = pendingCallback;
+            pendingText = null;
+            pendingCallback = null;
+            if (c != null) {
+                c.onResult(false, "TTS init failed: " + ex.getMessage());
+            }
+        }
+    }
+
+    private static void speakNow(String text, String langTag, Callback cb) {
+        try {
+            Locale requested = Locale.forLanguageTag(langTag);
+            int langRes = tts.setLanguage(requested);
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                int inRes = tts.setLanguage(Locale.forLanguageTag("en-IN"));
+                if (inRes == TextToSpeech.LANG_MISSING_DATA || inRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    int usRes = tts.setLanguage(Locale.US);
+                    if (usRes == TextToSpeech.LANG_MISSING_DATA || usRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        tts.setLanguage(Locale.getDefault());
+                    }
+                }
+            }
+            tts.setSpeechRate(0.96f);
+            tts.setPitch(1.02f);
+
+            int speakRes;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                Bundle params = new Bundle();
+                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
+                speakRes = tts.speak(text, TextToSpeech.QUEUE_ADD, params, "swh-voice-" + System.currentTimeMillis());
+            } else {
+                speakRes = tts.speak(text, TextToSpeech.QUEUE_ADD, null);
+            }
+
+            if (cb != null) {
+                cb.onResult(
+                    speakRes == TextToSpeech.SUCCESS,
+                    speakRes == TextToSpeech.SUCCESS ? "" : "Android TTS could not play audio."
+                );
+            }
+        } catch (Throwable ex) {
+            if (cb != null) cb.onResult(false, "Speech failed: " + ex.getMessage());
+        }
+    }
+}
+`,
+  'utf8',
+);
+
+fs.writeFileSync(
+  path.join(javaDir, 'SwhOrderMonitorPlugin.java'),
+  `package ${appId};
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.Build;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import java.util.Locale;
 
 @CapacitorPlugin(name = "SwhOrderMonitor")
 public class SwhOrderMonitorPlugin extends Plugin {
-    private TextToSpeech tts;
-    private boolean ttsReady = false;
-    private boolean ttsInitializing = false;
-    private String pendingText = null;
-    private String pendingLang = "hi-IN";
-    private PluginCall pendingCall = null;
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-
     @PluginMethod
     public void configure(PluginCall call) {
         Context ctx = getContext();
@@ -682,19 +952,45 @@ public class SwhOrderMonitorPlugin extends Plugin {
         boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
 
         SharedPreferences prefs = ctx.getSharedPreferences(OrderPoller.PREFS_NAME, Context.MODE_PRIVATE);
-        prefs.edit()
+        SharedPreferences.Editor editor = prefs.edit()
             .putString(OrderPoller.KEY_MODE, mode)
             .putString(OrderPoller.KEY_GUEST_ID, guestId)
             .putString(OrderPoller.KEY_SUPA_URL, supabaseUrl)
             .putString(OrderPoller.KEY_SUPA_KEY, supabaseAnonKey)
-            .putBoolean(OrderPoller.KEY_ENABLED, enabled)
-            .apply();
+            .putBoolean(OrderPoller.KEY_ENABLED, enabled);
+
+        if (call.hasOption("voiceEnabled")) {
+            editor.putBoolean(OrderPoller.KEY_VOICE_ENABLED, Boolean.TRUE.equals(call.getBoolean("voiceEnabled", true)));
+        }
+        if (call.hasOption("voiceLang")) {
+            editor.putString(OrderPoller.KEY_VOICE_LANG, call.getString("voiceLang", "hi-IN"));
+        }
+        editor.apply();
 
         if (enabled) {
             OrderPoller.ensureChannels(ctx);
             OrderPoller.schedulePeriodicJob(ctx);
+            if ("admin".equals(mode)) {
+                SoundboxSpeaker.warmUp(ctx);
+            }
         } else {
             OrderPoller.cancelPeriodicJob(ctx);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setVoicePrefs(PluginCall call) {
+        Context ctx = getContext();
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        String lang = call.getString("lang", "hi-IN");
+        SharedPreferences prefs = ctx.getSharedPreferences(OrderPoller.PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit()
+            .putBoolean(OrderPoller.KEY_VOICE_ENABLED, enabled)
+            .putString(OrderPoller.KEY_VOICE_LANG, lang)
+            .apply();
+        if (enabled) {
+            SoundboxSpeaker.warmUp(ctx);
         }
         call.resolve();
     }
@@ -751,144 +1047,16 @@ public class SwhOrderMonitorPlugin extends Plugin {
 
     @PluginMethod
     public void speak(PluginCall call) {
-        final String text = call.getString("text", "").trim();
-        final String lang = call.getString("lang", "hi-IN").trim();
-        if (text.isEmpty()) {
+        String text = call.getString("text", "").trim();
+        String lang = call.getString("lang", "hi-IN").trim();
+        SoundboxSpeaker.speak(getContext(), text, lang, (ok, reason) -> {
             JSObject ret = new JSObject();
-            ret.put("ok", false);
-            ret.put("reason", "Empty speech text.");
-            call.resolve(ret);
-            return;
-        }
-
-        mainHandler.post(() -> {
-            if (ttsReady && tts != null) {
-                speakNow(text, lang, call);
-                return;
-            }
-
-            if (pendingCall != null) {
-                JSObject prev = new JSObject();
-                prev.put("ok", false);
-                prev.put("reason", "Replaced by newer voice alert.");
-                pendingCall.resolve(prev);
-                pendingCall = null;
-            }
-            pendingText = text;
-            pendingLang = lang;
-            pendingCall = call;
-
-            if (ttsInitializing) return;
-            ttsInitializing = true;
-
-            try {
-                Context appCtx = getContext().getApplicationContext();
-                tts = new TextToSpeech(appCtx, status -> mainHandler.post(() -> {
-                    ttsInitializing = false;
-                    if (status == TextToSpeech.SUCCESS && tts != null) {
-                        ttsReady = true;
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                            AudioAttributes attrs = new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                .build();
-                            tts.setAudioAttributes(attrs);
-                        }
-                        if (pendingText != null && pendingCall != null) {
-                            String t = pendingText;
-                            String l = pendingLang;
-                            PluginCall c = pendingCall;
-                            pendingText = null;
-                            pendingCall = null;
-                            speakNow(t, l, c);
-                        }
-                    } else {
-                        ttsReady = false;
-                        if (pendingCall != null) {
-                            JSObject err = new JSObject();
-                            err.put("ok", false);
-                            err.put("reason", "Android Text-to-Speech engine unavailable. Phone Settings me Google Speech Services enable karein.");
-                            pendingCall.resolve(err);
-                            pendingCall = null;
-                        }
-                        pendingText = null;
-                    }
-                }));
-            } catch (Throwable ex) {
-                ttsInitializing = false;
-                ttsReady = false;
-                if (pendingCall != null) {
-                    JSObject err = new JSObject();
-                    err.put("ok", false);
-                    err.put("reason", "TTS init failed: " + ex.getMessage());
-                    pendingCall.resolve(err);
-                    pendingCall = null;
-                }
-                pendingText = null;
-            }
-        });
-    }
-
-    private void speakNow(String text, String langTag, PluginCall call) {
-        try {
-            Locale requested = Locale.forLanguageTag(langTag.isEmpty() ? "hi-IN" : langTag);
-            int langRes = tts.setLanguage(requested);
-            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                int inRes = tts.setLanguage(Locale.forLanguageTag("en-IN"));
-                if (inRes == TextToSpeech.LANG_MISSING_DATA || inRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    int usRes = tts.setLanguage(Locale.US);
-                    if (usRes == TextToSpeech.LANG_MISSING_DATA || usRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        tts.setLanguage(Locale.getDefault());
-                    }
-                }
-            }
-            tts.setSpeechRate(0.96f);
-            tts.setPitch(1.02f);
-
-            int speakRes;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                Bundle params = new Bundle();
-                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
-                speakRes = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "swh-voice-" + System.currentTimeMillis());
-            } else {
-                speakRes = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null);
-            }
-
-            JSObject ret = new JSObject();
-            ret.put("ok", speakRes == TextToSpeech.SUCCESS);
-            if (speakRes != TextToSpeech.SUCCESS) {
-                ret.put("reason", "Android TTS could not play audio.");
+            ret.put("ok", ok);
+            if (!ok && reason != null && !reason.isEmpty()) {
+                ret.put("reason", reason);
             }
             call.resolve(ret);
-        } catch (Throwable ex) {
-            JSObject err = new JSObject();
-            err.put("ok", false);
-            err.put("reason", "Speech failed: " + ex.getMessage());
-            call.resolve(err);
-        }
-    }
-
-    @Override
-    protected void handleOnDestroy() {
-        mainHandler.post(() -> {
-            if (pendingCall != null) {
-                JSObject err = new JSObject();
-                err.put("ok", false);
-                err.put("reason", "App closed.");
-                pendingCall.resolve(err);
-                pendingCall = null;
-            }
-            if (tts != null) {
-                try {
-                    tts.stop();
-                    tts.shutdown();
-                } catch (Throwable ignored) {}
-                tts = null;
-            }
-            ttsReady = false;
-            ttsInitializing = false;
         });
-        super.handleOnDestroy();
     }
 }
 `,
@@ -903,10 +1071,24 @@ import android.os.Bundle;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+    public static volatile boolean isAppInForeground = false;
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(SwhOrderMonitorPlugin.class);
         super.onCreate(savedInstanceState);
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        isAppInForeground = true;
+    }
+
+    @Override
+    public void onPause() {
+        isAppInForeground = false;
+        super.onPause();
     }
 }
 `,

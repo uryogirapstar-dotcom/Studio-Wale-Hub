@@ -39,10 +39,19 @@ export function saveVoiceAlertPrefs(prefs: VoiceAlertPrefs): void {
   } catch {
     // Ignore storage quota errors
   }
+  try {
+    const plugin = getNativeTtsPlugin();
+    if (plugin?.setVoicePrefs) {
+      void plugin.setVoicePrefs({ enabled: prefs.enabled, lang: prefs.language }).catch(() => undefined);
+    }
+  } catch {
+    // Ignore native bridge sync errors
+  }
 }
 
 function getNativeTtsPlugin(): {
   speak?: (opts: { text: string; lang: string }) => Promise<{ ok?: boolean; reason?: string }>;
+  setVoicePrefs?: (opts: { enabled: boolean; lang: string }) => Promise<void>;
 } | null {
   try {
     if (!Capacitor.isNativePlatform()) return null;
@@ -234,6 +243,53 @@ export function speakPaymentAlert(
   const prefs = loadVoiceAlertPrefs();
   if (!options?.force && !prefs.enabled) return false;
   void speakPaymentAlertAsync(amount, options);
+  return isSpeechSupported();
+}
+
+export async function speakOrderAlertAsync(
+  amount: number,
+  options?: { language?: VoiceAlertLang; force?: boolean },
+): Promise<VoiceSpeakResult> {
+  if (typeof window === 'undefined') {
+    return { ok: false, error: 'Window unavailable.' };
+  }
+  const prefs = loadVoiceAlertPrefs();
+  if (!options?.force && !prefs.enabled) {
+    return { ok: false };
+  }
+
+  const lang = options?.language || prefs.language;
+  const amtText = formatSpokenAmount(amount);
+  const text =
+    lang === 'en-IN'
+      ? `New order of ${amtText} rupees received on Studio Wale Hub.`
+      : `Studio Wale Hub par ${amtText} rupaye ka naya order aaya hai.`;
+
+  playSoundboxChime();
+  await delay(320);
+
+  if (Capacitor.isNativePlatform()) {
+    const nativePlugin = getNativeTtsPlugin();
+    if (nativePlugin?.speak) {
+      try {
+        const res = await nativePlugin.speak({ text, lang });
+        if (res?.ok) return { ok: true };
+      } catch {
+        // Fallback to web speech below
+      }
+    }
+  }
+  return speakViaWebSpeech(text, lang);
+}
+
+export function speakOrderAlert(
+  amount: number,
+  options?: { language?: VoiceAlertLang; force?: boolean },
+): boolean {
+  if (typeof window === 'undefined') return false;
+  const prefs = loadVoiceAlertPrefs();
+  if (!options?.force && !prefs.enabled) return false;
+  void speakOrderAlertAsync(amount, options);
   return isSpeechSupported();
 }
 
