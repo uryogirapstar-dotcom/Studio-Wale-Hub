@@ -44,7 +44,7 @@ import {
   supaSyncGuestCoins,
   supaUpdateGuestProfile,
 } from './supabaseClientOps';
-import { supabase } from './supabase';
+import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase';
 
 export interface StoredGuestCredentials {
   guestId: string;
@@ -440,21 +440,54 @@ export async function submitPaymentRequest(
   );
 }
 
-async function extractEdgeFnError(error: unknown, fallback: string): Promise<string> {
+async function invokeSupabaseEdgeFunction<T>(
+  fnName: string,
+  body: Record<string, unknown>,
+  fallbackError: string,
+): Promise<T> {
+  const baseUrl = SUPABASE_URL.replace(/\/+$/, '');
+  let response: Response;
   try {
-    const ctx = (error as { context?: Response })?.context;
-    if (ctx && typeof ctx.json === 'function') {
-      const body = (await ctx.json()) as { error?: string };
-      if (body?.error) return String(body.error);
-    }
+    response = await fetch(`${baseUrl}/functions/v1/${fnName}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_ANON_KEY,
+      },
+      body: JSON.stringify(body),
+    });
   } catch {
-    // Ignore parse error
+    throw new Error('Could not connect to Instant Auto-Pay server. Check internet connection and try again.');
   }
-  const msg = error instanceof Error ? error.message : String(error || '');
-  if (/failed to fetch|404|not found/i.test(msg)) {
-    return 'Instant Auto-Pay Edge Function deploy nahi hua hai. Supabase me create-razorpay-link / verify-razorpay-link deploy karein.';
+
+  const rawText = await response.text().catch(() => '');
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+  } catch {
+    parsed = {};
   }
-  return msg || fallback;
+
+  if (!response.ok) {
+    const serverMsg = typeof parsed.error === 'string' ? parsed.error.trim() : '';
+    if (serverMsg) {
+      throw new Error(serverMsg);
+    }
+    const gwMsg = typeof parsed.message === 'string' ? parsed.message.trim() : '';
+    const gwCode = typeof parsed.code === 'string' ? parsed.code.trim() : '';
+    if (response.status === 404 || gwCode === 'NOT_FOUND' || /requested function was not found/i.test(gwMsg)) {
+      throw new Error(
+        `Instant Auto-Pay Edge Function (${fnName}) deploy nahi hua hai. Supabase me deploy karein.`,
+      );
+    }
+    throw new Error(gwMsg || fallbackError);
+  }
+
+  if (typeof parsed.error === 'string' && parsed.error.trim()) {
+    throw new Error(parsed.error.trim());
+  }
+
+  return parsed as T;
 }
 
 export async function createRazorpayPaymentLink(
@@ -473,20 +506,22 @@ export async function createRazorpayPaymentLink(
         body: JSON.stringify({ amount }),
       }),
     async () => {
-      const { data, error } = await supabase.functions.invoke('create-razorpay-link', {
-        body: { guestId: creds.guestId, amount },
-      });
-      if (error || !data?.shortUrl) {
-        throw new Error(
-          error
-            ? await extractEdgeFnError(error, 'Could not create Razorpay payment link.')
-            : String(data?.error || 'Could not create Razorpay payment link.'),
-        );
+      const data = await invokeSupabaseEdgeFunction<{
+        payment?: PaymentRequestRecord;
+        paymentLinkId?: string;
+        shortUrl?: string;
+      }>(
+        'create-razorpay-link',
+        { guestId: creds.guestId, amount },
+        'Could not create Razorpay payment link.',
+      );
+      if (!data.shortUrl || !data.payment || !data.paymentLinkId) {
+        throw new Error('Could not create Razorpay payment link.');
       }
-      return data as {
-        payment: PaymentRequestRecord;
-        paymentLinkId: string;
-        shortUrl: string;
+      return {
+        payment: data.payment,
+        paymentLinkId: data.paymentLinkId,
+        shortUrl: data.shortUrl,
       };
     },
   );
@@ -511,27 +546,32 @@ export async function verifyRazorpayPaymentLink(
         body: JSON.stringify(payload),
       }),
     async () => {
-      const { data, error } = await supabase.functions.invoke('verify-razorpay-link', {
-        body: {
+      const data = await invokeSupabaseEdgeFunction<{
+        ok?: boolean;
+        paid?: boolean;
+        alreadyCredited?: boolean;
+        status?: string;
+        payment?: PaymentRequestRecord;
+        walletBalance?: number;
+      }>(
+        'verify-razorpay-link',
+        {
           guestId: creds.guestId,
           paymentLinkId: payload.paymentLinkId || '',
           paymentId: payload.paymentId || '',
         },
-      });
-      if (error || !data?.ok) {
-        throw new Error(
-          error
-            ? await extractEdgeFnError(error, 'Could not verify Razorpay payment status.')
-            : String(data?.error || 'Could not verify Razorpay payment status.'),
-        );
+        'Could not verify Razorpay payment status.',
+      );
+      if (!data.ok || !data.payment) {
+        throw new Error('Could not verify Razorpay payment status.');
       }
-      return data as {
-        ok: boolean;
-        paid: boolean;
-        alreadyCredited?: boolean;
-        status?: string;
-        payment: PaymentRequestRecord;
-        walletBalance: number;
+      return {
+        ok: true,
+        paid: Boolean(data.paid),
+        alreadyCredited: data.alreadyCredited,
+        status: data.status,
+        payment: data.payment,
+        walletBalance: Number(data.walletBalance) || 0,
       };
     },
   );

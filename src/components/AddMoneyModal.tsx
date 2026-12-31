@@ -521,7 +521,7 @@ export function AddMoneyModal({
           </div>
         )}
 
-        {errorMsg && (
+        {errorMsg && (step === 'history' || step === 'status') && (
           <div
             role="alert"
             className="rounded-2xl border border-rose-400/40 bg-rose-500/12 p-3 text-sm text-rose-200"
@@ -777,6 +777,15 @@ export function AddMoneyModal({
             )}
 
             <div className="space-y-2.5 pt-1">
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="rounded-2xl border border-rose-400/40 bg-rose-500/12 p-3 text-sm text-rose-200"
+                >
+                  {errorMsg}
+                </div>
+              )}
+
               {razorpayAutoPayEnabled && onCreateRazorpayLink && (
                 <button
                   type="button"
@@ -877,6 +886,15 @@ export function AddMoneyModal({
             {autoPayInfo && (
               <div className="rounded-2xl border border-amber-400/35 bg-amber-500/12 p-3 text-xs text-amber-100 leading-relaxed">
                 {autoPayInfo}
+              </div>
+            )}
+
+            {errorMsg && (
+              <div
+                role="alert"
+                className="rounded-2xl border border-rose-400/40 bg-rose-500/12 p-3 text-sm text-rose-200"
+              >
+                {errorMsg}
               </div>
             )}
 
@@ -1132,6 +1150,15 @@ export function AddMoneyModal({
             )}
 
             <div className="space-y-3">
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="rounded-2xl border border-rose-400/40 bg-rose-500/12 p-3 text-sm text-rose-200"
+                >
+                  {errorMsg}
+                </div>
+              )}
+
               {razorpayAutoPayEnabled && onCreateRazorpayLink && (
                 <button
                   type="button"
