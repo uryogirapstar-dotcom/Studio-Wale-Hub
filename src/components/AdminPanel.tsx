@@ -136,6 +136,7 @@ import {
   loadVoiceAlertPrefs,
   saveVoiceAlertPrefs,
   speakTestVoiceAlert,
+  speakTestVoiceAlertAsync,
   type VoiceAlertLang,
 } from '../lib/voiceAlerts';
 import { AdminAuthScreen } from './AdminAuthScreen';
@@ -2139,12 +2140,13 @@ export function AdminPanel({
         <button
           type="button"
           onClick={() => {
-            const ok = speakTestVoiceAlert(voiceAlertLang);
-            setToast({
-              type: ok ? 'ok' : 'err',
-              text: ok
-                ? 'Soundbox voice alert tested!'
-                : 'Voice playback is not supported on this device browser.',
+            void speakTestVoiceAlertAsync(voiceAlertLang).then((res) => {
+              setToast({
+                type: res.ok ? 'ok' : 'err',
+                text: res.ok
+                  ? 'Soundbox voice alert tested!'
+                  : res.error || 'Voice playback is not supported on this device browser.',
+              });
             });
           }}
           className="min-h-[34px] px-3 rounded-xl border border-amber-400/45 bg-amber-500/20 hover:bg-amber-500/30 text-xs font-semibold text-amber-100 inline-flex items-center gap-1.5 cursor-pointer"
@@ -2283,12 +2285,13 @@ export function AdminPanel({
           saveVoiceAlertPrefs({ enabled: voiceAlertEnabled, language: nextLang });
         }}
         onTestVoiceAlert={() => {
-          const ok = speakTestVoiceAlert(voiceAlertLang);
-          setToast({
-            type: ok ? 'ok' : 'err',
-            text: ok
-              ? 'Soundbox voice alert tested!'
-              : 'Voice playback is not supported on this device browser.',
+          void speakTestVoiceAlertAsync(voiceAlertLang).then((res) => {
+            setToast({
+              type: res.ok ? 'ok' : 'err',
+              text: res.ok
+                ? 'Soundbox voice alert tested!'
+                : res.error || 'Voice playback is not supported on this device browser.',
+            });
           });
         }}
       />

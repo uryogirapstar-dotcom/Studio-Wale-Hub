@@ -153,6 +153,12 @@ const serviceDeclarations = `
 if (!manifest.includes('OrderSyncJobService')) {
   manifest = manifest.replace('</application>', `${serviceDeclarations}    </application>`);
 }
+if (!manifest.includes('android.intent.action.TTS_SERVICE')) {
+  manifest = manifest.replace(
+    '</manifest>',
+    `    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n    </queries>\n</manifest>`,
+  );
+}
 fs.writeFileSync(manifestPath, manifest, 'utf8');
 
 // 5. Write native Java classes for Closed-APK Order Notifications
@@ -643,15 +649,29 @@ fs.writeFileSync(
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.media.AudioAttributes;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.speech.tts.TextToSpeech;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.util.Locale;
 
 @CapacitorPlugin(name = "SwhOrderMonitor")
 public class SwhOrderMonitorPlugin extends Plugin {
+    private TextToSpeech tts;
+    private boolean ttsReady = false;
+    private boolean ttsInitializing = false;
+    private String pendingText = null;
+    private String pendingLang = "hi-IN";
+    private PluginCall pendingCall = null;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
     @PluginMethod
     public void configure(PluginCall call) {
         Context ctx = getContext();
@@ -727,6 +747,148 @@ public class SwhOrderMonitorPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("running", prefs.getBoolean(OrderPoller.KEY_ENABLED, false));
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void speak(PluginCall call) {
+        final String text = call.getString("text", "").trim();
+        final String lang = call.getString("lang", "hi-IN").trim();
+        if (text.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("reason", "Empty speech text.");
+            call.resolve(ret);
+            return;
+        }
+
+        mainHandler.post(() -> {
+            if (ttsReady && tts != null) {
+                speakNow(text, lang, call);
+                return;
+            }
+
+            if (pendingCall != null) {
+                JSObject prev = new JSObject();
+                prev.put("ok", false);
+                prev.put("reason", "Replaced by newer voice alert.");
+                pendingCall.resolve(prev);
+                pendingCall = null;
+            }
+            pendingText = text;
+            pendingLang = lang;
+            pendingCall = call;
+
+            if (ttsInitializing) return;
+            ttsInitializing = true;
+
+            try {
+                Context appCtx = getContext().getApplicationContext();
+                tts = new TextToSpeech(appCtx, status -> mainHandler.post(() -> {
+                    ttsInitializing = false;
+                    if (status == TextToSpeech.SUCCESS && tts != null) {
+                        ttsReady = true;
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                            AudioAttributes attrs = new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build();
+                            tts.setAudioAttributes(attrs);
+                        }
+                        if (pendingText != null && pendingCall != null) {
+                            String t = pendingText;
+                            String l = pendingLang;
+                            PluginCall c = pendingCall;
+                            pendingText = null;
+                            pendingCall = null;
+                            speakNow(t, l, c);
+                        }
+                    } else {
+                        ttsReady = false;
+                        if (pendingCall != null) {
+                            JSObject err = new JSObject();
+                            err.put("ok", false);
+                            err.put("reason", "Android Text-to-Speech engine unavailable. Phone Settings me Google Speech Services enable karein.");
+                            pendingCall.resolve(err);
+                            pendingCall = null;
+                        }
+                        pendingText = null;
+                    }
+                }));
+            } catch (Throwable ex) {
+                ttsInitializing = false;
+                ttsReady = false;
+                if (pendingCall != null) {
+                    JSObject err = new JSObject();
+                    err.put("ok", false);
+                    err.put("reason", "TTS init failed: " + ex.getMessage());
+                    pendingCall.resolve(err);
+                    pendingCall = null;
+                }
+                pendingText = null;
+            }
+        });
+    }
+
+    private void speakNow(String text, String langTag, PluginCall call) {
+        try {
+            Locale requested = Locale.forLanguageTag(langTag.isEmpty() ? "hi-IN" : langTag);
+            int langRes = tts.setLanguage(requested);
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                int inRes = tts.setLanguage(Locale.forLanguageTag("en-IN"));
+                if (inRes == TextToSpeech.LANG_MISSING_DATA || inRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    int usRes = tts.setLanguage(Locale.US);
+                    if (usRes == TextToSpeech.LANG_MISSING_DATA || usRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        tts.setLanguage(Locale.getDefault());
+                    }
+                }
+            }
+            tts.setSpeechRate(0.96f);
+            tts.setPitch(1.02f);
+
+            int speakRes;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                Bundle params = new Bundle();
+                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
+                speakRes = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "swh-voice-" + System.currentTimeMillis());
+            } else {
+                speakRes = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null);
+            }
+
+            JSObject ret = new JSObject();
+            ret.put("ok", speakRes == TextToSpeech.SUCCESS);
+            if (speakRes != TextToSpeech.SUCCESS) {
+                ret.put("reason", "Android TTS could not play audio.");
+            }
+            call.resolve(ret);
+        } catch (Throwable ex) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("reason", "Speech failed: " + ex.getMessage());
+            call.resolve(err);
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        mainHandler.post(() -> {
+            if (pendingCall != null) {
+                JSObject err = new JSObject();
+                err.put("ok", false);
+                err.put("reason", "App closed.");
+                pendingCall.resolve(err);
+                pendingCall = null;
+            }
+            if (tts != null) {
+                try {
+                    tts.stop();
+                    tts.shutdown();
+                } catch (Throwable ignored) {}
+                tts = null;
+            }
+            ttsReady = false;
+            ttsInitializing = false;
+        });
+        super.handleOnDestroy();
     }
 }
 `,
