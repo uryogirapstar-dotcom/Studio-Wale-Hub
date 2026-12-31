@@ -27,6 +27,7 @@ import {
   hasBankDetails,
   subscribeAppSettings,
 } from '../lib/appSettings';
+import { launchNativeUpiPayment } from '../lib/notifications';
 
 interface AddMoneyModalProps {
   open: boolean;
@@ -53,6 +54,26 @@ const MIN_DEPOSIT_INR = 1;
 
 function isValidUpiId(upiId: string): boolean {
   return /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64}$/.test(upiId.trim());
+}
+
+function validateUtrValue(raw: string, isBank: boolean): { ok: boolean; reason: string } {
+  const clean = raw.trim().replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  const minLen = isBank ? 8 : 12;
+  if (!clean) {
+    return { ok: false, reason: isBank ? 'Enter transaction reference (8+ characters).' : 'Enter 12-digit UTR number from your UPI receipt.' };
+  }
+  if (clean.length < minLen) {
+    return {
+      ok: false,
+      reason: isBank
+        ? `Reference too short (${clean.length}/${minLen} chars).`
+        : `12-digit UTR required (${clean.length}/12 characters entered).`,
+    };
+  }
+  if (/^([A-Z0-9])\1{7,}$/.test(clean) || clean === '123456789012') {
+    return { ok: false, reason: 'Please enter your real payment UTR, not a sample number.' };
+  }
+  return { ok: true, reason: 'Valid UTR entered — ready to submit.' };
 }
 
 function generateUniqueTxnRef(): string {
@@ -129,6 +150,7 @@ export function AddMoneyModal({
   const [preferDynamicQr, setPreferDynamicQr] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [upiLaunchNote, setUpiLaunchNote] = useState<string | null>(null);
   const [trackedPaymentId, setTrackedPaymentId] = useState<string | null>(null);
   const [trackedFallback, setTrackedFallback] = useState<PaymentRequestRecord | null>(null);
   const [livePaymentOverride, setLivePaymentOverride] = useState<PaymentSettings | null>(null);
@@ -273,6 +295,39 @@ export function AddMoneyModal({
     setStep('verify');
   }
 
+  async function handleLaunchUpiApp() {
+    if (!universalUpiUri) return;
+    setErrorMsg(null);
+    setUpiLaunchNote(null);
+    const nativeRes = await launchNativeUpiPayment(universalUpiUri);
+    if (!nativeRes.supported) {
+      const a = document.createElement('a');
+      a.href = universalUpiUri;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return;
+    }
+    if (nativeRes.error) {
+      setErrorMsg(nativeRes.error);
+      return;
+    }
+    if (nativeRes.utr) {
+      setUtrReference(nativeRes.utr);
+      setUpiLaunchNote(`UTR ${nativeRes.utr} auto-captured! Tap Submit Payment & UTR below.`);
+      return;
+    }
+    if (nativeRes.status === 'FAILURE') {
+      setErrorMsg('Payment was cancelled or failed in the UPI app.');
+      return;
+    }
+    setUpiLaunchNote(
+      'UPI app wapas switch ho gaya. Agar payment ho gaya hai to UPI app ki History se 12-digit UTR copy karke niche daalein (aage se Download QR use karne par screen auto-close nahi hogi).',
+    );
+  }
+
+  const utrValidation = validateUtrValue(utrReference, selectedMethod === 'bank');
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
@@ -284,9 +339,8 @@ export function AddMoneyModal({
       setErrorMsg(`Minimum deposit amount is ₹${MIN_DEPOSIT_INR}.`);
       return;
     }
-    const cleanUtr = utrReference.trim().replace(/[^A-Za-z0-9]/g, '');
-    if (cleanUtr.length < 6) {
-      setErrorMsg('Enter your valid UTR / transaction reference (at least 6 letters or digits).');
+    if (!utrValidation.ok) {
+      setErrorMsg(utrValidation.reason);
       return;
     }
 
@@ -851,45 +905,41 @@ export function AddMoneyModal({
                           </button>
                         )}
 
-                        {universalUpiUri && (
-                          <div className="space-y-2 pt-1">
-                            {hasVerifiedMerchantUpi ? (
-                              <a
-                                href={universalUpiUri}
-                                className="gold-button w-full min-h-[46px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5"
-                              >
-                                <ExternalLink className="w-3.5 h-3.5" />
-                                Pay Now via UPI App (Verified Merchant)
-                              </a>
-                            ) : (
-                              <>
-                                <p className="text-[11px] text-emerald-200/95 leading-relaxed bg-emerald-500/10 border border-emerald-400/25 rounded-xl px-3 py-2 text-left">
-                                  <strong>Best Way (No Risk Alert):</strong> Upar <strong>Copy UPI ID</strong> dabayein ya <strong>Download QR</strong> karke Paytm / PhonePe / GPay me <em>Scan from Gallery</em> ya <em>Pay to UPI ID</em> se pay karein.
-                                </p>
-                                <a
-                                  href={universalUpiUri}
-                                  className="w-full min-h-[42px] px-3 rounded-xl border border-violet-300/25 bg-[#14193a] hover:bg-[#1c2350] text-xs font-medium text-slate-200 inline-flex items-center justify-center gap-1.5"
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5 text-amber-300" />
-                                  Direct Open UPI App (Merchant UPI IDs only)
-                                </a>
-                              </>
-                            )}
-                          </div>
-                        )}
-
                         {activeQrSrc && (
-                          <div className="flex justify-center">
+                          <div className="flex justify-center pt-1">
                             <button
                               type="button"
                               onClick={() =>
                                 void handleDownloadQrImage(activeQrSrc, `studiowale-qr-${txnRef}`)
                               }
-                              className="min-h-[38px] px-3.5 rounded-xl border border-violet-300/20 bg-[#121636] text-xs font-semibold text-slate-200 hover:border-amber-400/50 hover:text-amber-200 inline-flex items-center gap-1.5 cursor-pointer"
+                              className="gold-button w-full min-h-[46px] px-4 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
                             >
-                              <Download className="w-3.5 h-3.5" />
-                              Download QR
+                              <Download className="w-4 h-4" />
+                              1. Download QR (Copy UTR aaram se — Auto-Return nahi hoga)
                             </button>
+                          </div>
+                        )}
+
+                        {universalUpiUri && (
+                          <div className="space-y-2 pt-1">
+                            <p className="text-[11px] text-emerald-200/95 leading-relaxed bg-emerald-500/10 border border-emerald-400/25 rounded-xl px-3 py-2 text-left">
+                              <strong>Best Way (UTR copy karne ke liye):</strong> Upar <strong>Download QR</strong> ya <strong>Copy UPI ID</strong> karke PhonePe / GPay / Paytm se pay karein — payment ke baad app khud band nahi hoga aur aap aaram se UTR copy kar payenge.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => void handleLaunchUpiApp()}
+                              className="w-full min-h-[42px] px-3 rounded-xl border border-violet-300/25 bg-[#14193a] hover:bg-[#1c2350] text-xs font-medium text-slate-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 text-amber-300" />
+                              {hasVerifiedMerchantUpi
+                                ? 'Open UPI App Directly (Auto-Capture UTR)'
+                                : 'Direct Open UPI App'}
+                            </button>
+                            {upiLaunchNote && (
+                              <div className="rounded-xl border border-emerald-400/35 bg-emerald-500/12 px-3 py-2 text-[11px] text-emerald-200 text-left leading-relaxed">
+                                {upiLaunchNote}
+                              </div>
+                            )}
                           </div>
                         )}
 
@@ -917,19 +967,29 @@ export function AddMoneyModal({
 
               <div>
                 <label htmlFor="deposit-utr" className="block text-sm font-semibold text-white mb-1.5">
-                  UTR / Transaction Reference ID
+                  UTR / Transaction Reference ID <span className="text-rose-300">*</span>
                 </label>
                 <input
                   id="deposit-utr"
                   type="text"
                   required
-                  minLength={6}
+                  minLength={selectedMethod === 'bank' ? 8 : 12}
                   maxLength={80}
                   value={utrReference}
-                  onChange={(e) => setUtrReference(e.target.value)}
-                  placeholder="Enter 12-digit UTR after payment"
+                  onChange={(e) => {
+                    setErrorMsg(null);
+                    setUtrReference(e.target.value);
+                  }}
+                  placeholder={selectedMethod === 'bank' ? 'Enter IMPS/NEFT Reference ID' : 'Enter 12-digit UTR after payment'}
                   className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm font-mono uppercase"
                 />
+                <p
+                  className={`text-[11px] mt-1.5 ${
+                    utrValidation.ok ? 'text-emerald-300' : 'text-amber-300/90'
+                  }`}
+                >
+                  {utrValidation.reason}
+                </p>
               </div>
 
               <div>
@@ -949,10 +1009,14 @@ export function AddMoneyModal({
 
               <button
                 type="submit"
-                disabled={submitting || isOffline}
-                className="gold-button w-full min-h-[52px] rounded-2xl text-base font-bold transition disabled:opacity-50 cursor-pointer"
+                disabled={submitting || isOffline || !utrValidation.ok}
+                className="gold-button w-full min-h-[52px] rounded-2xl text-base font-bold transition disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
               >
-                {submitting ? 'Submitting...' : 'Submit Payment & UTR'}
+                {submitting
+                  ? 'Submitting...'
+                  : utrValidation.ok
+                    ? 'Submit Payment & UTR'
+                    : 'Enter Valid UTR First to Submit'}
               </button>
 
               <button

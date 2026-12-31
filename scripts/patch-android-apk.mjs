@@ -933,11 +933,14 @@ fs.writeFileSync(
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Build;
+import androidx.activity.result.ActivityResult;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 @CapacitorPlugin(name = "SwhOrderMonitor")
@@ -1057,6 +1060,46 @@ public class SwhOrderMonitorPlugin extends Plugin {
             }
             call.resolve(ret);
         });
+    }
+
+    @PluginMethod
+    public void launchUpiIntent(PluginCall call) {
+        String uriStr = call.getString("uri", "").trim();
+        if (uriStr.isEmpty()) {
+            call.reject("Missing UPI URI");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uriStr));
+            Intent chooser = Intent.createChooser(intent, "Pay with UPI App");
+            startActivityForResult(call, chooser, "handleUpiActivityResult");
+        } catch (Throwable ex) {
+            JSObject ret = new JSObject();
+            ret.put("launched", false);
+            ret.put("error", "No UPI app found on this device.");
+            call.resolve(ret);
+        }
+    }
+
+    @ActivityCallback
+    private void handleUpiActivityResult(PluginCall call, ActivityResult result) {
+        JSObject ret = new JSObject();
+        ret.put("launched", true);
+        if (result != null) {
+            ret.put("resultCode", result.getResultCode());
+            Intent data = result.getData();
+            if (data != null) {
+                String response = data.getStringExtra("response");
+                if (response != null) {
+                    ret.put("response", response);
+                }
+                String status = data.getStringExtra("Status");
+                if (status != null) {
+                    ret.put("status", status);
+                }
+            }
+        }
+        call.resolve(ret);
     }
 }
 `,

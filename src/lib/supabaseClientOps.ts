@@ -559,8 +559,13 @@ export async function supaSubmitPaymentRequest(
     throw new Error('Minimum deposit amount is ₹1.');
   }
   const utrReference = (payload.utrReference || '').trim();
-  if (utrReference.length < 4) {
-    throw new Error('Enter a valid UTR / Transaction Reference number.');
+  const cleanUtr = utrReference.replace(/[^A-Za-z0-9]/g, '');
+  if (
+    cleanUtr.length < 8 ||
+    /^([A-Z0-9])\1{7,}$/i.test(cleanUtr) ||
+    cleanUtr === '123456789012'
+  ) {
+    throw new Error('Enter your valid 12-digit UTR / Transaction Reference after paying.');
   }
 
   const [{ data: userRow, error: userErr }, { data: dupUtr }] = await Promise.all([

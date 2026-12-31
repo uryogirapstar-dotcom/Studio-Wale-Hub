@@ -44,6 +44,13 @@ function getNativeOrderMonitorPlugin(): {
   startBackgroundMonitor?: () => Promise<{ running?: boolean }>;
   stopBackgroundMonitor?: () => Promise<{ running?: boolean }>;
   isMonitorRunning?: () => Promise<{ running?: boolean }>;
+  launchUpiIntent?: (opts: { uri: string }) => Promise<{
+    launched?: boolean;
+    resultCode?: number;
+    response?: string;
+    status?: string;
+    error?: string;
+  }>;
 } | null {
   try {
     if (!Capacitor.isNativePlatform()) return null;
@@ -51,6 +58,49 @@ function getNativeOrderMonitorPlugin(): {
     return plugins?.SwhOrderMonitor || null;
   } catch {
     return null;
+  }
+}
+
+export async function launchNativeUpiPayment(uri: string): Promise<{
+  supported: boolean;
+  utr?: string;
+  status?: string;
+  error?: string;
+}> {
+  const plugin = getNativeOrderMonitorPlugin();
+  if (!plugin || typeof plugin.launchUpiIntent !== 'function') {
+    return { supported: false };
+  }
+  try {
+    const res = await plugin.launchUpiIntent({ uri });
+    if (!res?.launched) {
+      return {
+        supported: true,
+        error: res?.error || 'Could not open a UPI app on this device.',
+      };
+    }
+    const rawResponse = typeof res.response === 'string' ? res.response : '';
+    const params = new URLSearchParams(rawResponse);
+    const statusVal = (params.get('Status') || res.status || '').trim().toUpperCase();
+    const approvalRef = (params.get('ApprovalRefNo') || '').trim().toUpperCase();
+    const txnRef = (params.get('txnRef') || '').trim().toUpperCase();
+    // Ignore our own static merchant tr constant when scanning returned UPI response
+    const candidateRef =
+      approvalRef && approvalRef !== 'NA' && approvalRef !== 'NULL'
+        ? approvalRef
+        : txnRef && txnRef !== 'UIMHWRO96AKPKVQRV2' && /^[A-Z0-9]{10,30}$/.test(txnRef)
+          ? txnRef
+          : '';
+    return {
+      supported: true,
+      status: statusVal || undefined,
+      utr: candidateRef || undefined,
+    };
+  } catch (err) {
+    return {
+      supported: true,
+      error: err instanceof Error ? err.message : 'Unable to open UPI app.',
+    };
   }
 }
 
