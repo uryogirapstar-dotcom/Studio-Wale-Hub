@@ -35,6 +35,7 @@ import {
   Upload,
   UserCheck,
   Users,
+  Volume2,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -128,8 +129,15 @@ import {
   saveBackgroundMonitorPref,
   sendTestNotification,
   startAdminOrderWatcher,
+  startAdminPaymentVoiceWatcher,
   syncNativeOrderMonitor,
 } from '../lib/notifications';
+import {
+  loadVoiceAlertPrefs,
+  saveVoiceAlertPrefs,
+  speakTestVoiceAlert,
+  type VoiceAlertLang,
+} from '../lib/voiceAlerts';
 import { AdminAuthScreen } from './AdminAuthScreen';
 import { NotificationCenterModal } from './NotificationCenterModal';
 import {
@@ -331,6 +339,12 @@ export function AdminPanel({
   const [notifPermission, setNotifPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
   const [bgMonitorEnabled, setBgMonitorEnabled] = useState<boolean>(() =>
     loadBackgroundMonitorPref('admin'),
+  );
+  const [voiceAlertEnabled, setVoiceAlertEnabled] = useState<boolean>(() =>
+    loadVoiceAlertPrefs().enabled,
+  );
+  const [voiceAlertLang, setVoiceAlertLang] = useState<VoiceAlertLang>(() =>
+    loadVoiceAlertPrefs().language,
   );
 
 
@@ -633,8 +647,20 @@ export function AdminPanel({
       usersChannel = null;
     }
 
+    const stopPaymentVoiceWatcher = startAdminPaymentVoiceWatcher({
+      scope: 'admin',
+      onNotification: (notif) => {
+        setAdminNotifications(loadNotificationHistory('admin'));
+        setToast({ type: 'ok', text: `${notif.title} — ${notif.body}` });
+      },
+      onPaymentDetected: () => {
+        void loadOverviewRef.current();
+      },
+    });
+
     return () => {
       stopWatcher();
+      stopPaymentVoiceWatcher();
       cleanPush?.();
       if (usersChannel) {
         void supabase.removeChannel(usersChannel).catch(() => undefined);
@@ -722,8 +748,20 @@ export function AdminPanel({
       },
     });
 
+    const stopPaymentVoiceWatcher = startAdminPaymentVoiceWatcher({
+      scope: 'admin',
+      onNotification: (notif) => {
+        setAdminNotifications(loadNotificationHistory('admin'));
+        setToast({ type: 'ok', text: `${notif.title} — ${notif.body}` });
+      },
+      onPaymentDetected: () => {
+        void loadOverview();
+      },
+    });
+
     return () => {
       stopWatcher();
+      stopPaymentVoiceWatcher();
       cleanPush?.();
     };
   }, [token, status?.authenticated, supaSession, bgMonitorEnabled, loadOverview]);
@@ -2170,6 +2208,26 @@ export function AdminPanel({
         onClearAll={() => {
           setAdminNotifications(clearNotificationHistory('admin'));
         }}
+        voiceAlertEnabled={voiceAlertEnabled}
+        voiceAlertLang={voiceAlertLang}
+        onToggleVoiceAlert={(next) => {
+          setVoiceAlertEnabled(next);
+          saveVoiceAlertPrefs({ enabled: next, language: voiceAlertLang });
+          if (next) speakTestVoiceAlert(voiceAlertLang);
+        }}
+        onChangeVoiceLang={(nextLang) => {
+          setVoiceAlertLang(nextLang);
+          saveVoiceAlertPrefs({ enabled: voiceAlertEnabled, language: nextLang });
+        }}
+        onTestVoiceAlert={() => {
+          const ok = speakTestVoiceAlert(voiceAlertLang);
+          setToast({
+            type: ok ? 'ok' : 'err',
+            text: ok
+              ? 'Soundbox voice alert tested!'
+              : 'Voice playback is not supported on this device browser.',
+          });
+        }}
       />
 
       {standalone && <PWAInstallCard variant="admin" />}
@@ -2422,6 +2480,67 @@ export function AdminPanel({
       {/* Section: Payments Verification */}
       {section === 'payments' && overview && (
         <section className="space-y-3">
+          <div className="rounded-2xl border border-emerald-400/35 bg-emerald-500/10 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <span className="h-9 w-9 rounded-xl bg-emerald-500/20 border border-emerald-400/35 flex items-center justify-center text-emerald-300 shrink-0">
+                <Volume2 className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-semibold text-white">
+                  Soundbox Voice Payment Alert {voiceAlertEnabled ? '(ON)' : '(OFF)'}
+                </p>
+                <p className="text-[11px] text-emerald-100/80 leading-snug">
+                  Payment aate hi bol kar batayega ({voiceAlertLang === 'hi-IN' ? 'Hindi' : 'English'}).
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !voiceAlertEnabled;
+                  setVoiceAlertEnabled(next);
+                  saveVoiceAlertPrefs({ enabled: next, language: voiceAlertLang });
+                  if (next) speakTestVoiceAlert(voiceAlertLang);
+                }}
+                className={`min-h-[34px] px-3 rounded-xl border text-xs font-semibold cursor-pointer ${
+                  voiceAlertEnabled
+                    ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100'
+                    : 'border-violet-300/25 bg-[#121636] text-slate-300'
+                }`}
+              >
+                {voiceAlertEnabled ? 'ON' : 'Turn ON'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextLang: VoiceAlertLang = voiceAlertLang === 'hi-IN' ? 'en-IN' : 'hi-IN';
+                  setVoiceAlertLang(nextLang);
+                  saveVoiceAlertPrefs({ enabled: voiceAlertEnabled, language: nextLang });
+                }}
+                className="min-h-[34px] px-3 rounded-xl border border-violet-300/25 bg-[#121636] text-xs font-semibold text-slate-200 hover:border-amber-400/45 cursor-pointer"
+              >
+                {voiceAlertLang === 'hi-IN' ? 'हिंदी' : 'EN'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = speakTestVoiceAlert(voiceAlertLang);
+                  setToast({
+                    type: ok ? 'ok' : 'err',
+                    text: ok
+                      ? 'Soundbox voice alert tested!'
+                      : 'Voice playback is not supported on this device browser.',
+                  });
+                }}
+                className="min-h-[34px] px-3 rounded-xl border border-amber-400/45 bg-amber-500/20 hover:bg-amber-500/30 text-xs font-semibold text-amber-100 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                Test Voice
+              </button>
+            </div>
+          </div>
+
           {overview.payments.length === 0 ? (
             <div className="glossy-card rounded-3xl p-8 text-center text-slate-400">
               No payment requests submitted yet.

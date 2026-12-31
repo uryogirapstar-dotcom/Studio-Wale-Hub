@@ -3,16 +3,19 @@ import {
   BellRing,
   CheckCircle2,
   Clock3,
+  IndianRupee,
   RotateCcw,
   ShieldAlert,
   ShoppingBag,
   Sparkles,
   Trash2,
+  Volume2,
   X,
   XCircle,
 } from 'lucide-react';
 import type { NotificationAudience, OrderNotificationRecord } from '../types';
 import { formatDateTime } from '../lib/api';
+import type { VoiceAlertLang } from '../lib/voiceAlerts';
 
 interface NotificationCenterModalProps {
   open: boolean;
@@ -25,6 +28,11 @@ interface NotificationCenterModalProps {
   onToggleBackgroundMonitor: (enabled: boolean) => void;
   onSendTestNotification: () => void;
   onClearAll: () => void;
+  voiceAlertEnabled?: boolean;
+  voiceAlertLang?: VoiceAlertLang;
+  onToggleVoiceAlert?: (enabled: boolean) => void;
+  onChangeVoiceLang?: (lang: VoiceAlertLang) => void;
+  onTestVoiceAlert?: () => void;
 }
 
 export function NotificationCenterModal({
@@ -38,6 +46,11 @@ export function NotificationCenterModal({
   onToggleBackgroundMonitor,
   onSendTestNotification,
   onClearAll,
+  voiceAlertEnabled = false,
+  voiceAlertLang = 'hi-IN',
+  onToggleVoiceAlert,
+  onChangeVoiceLang,
+  onTestVoiceAlert,
 }: NotificationCenterModalProps) {
   if (!open) return null;
 
@@ -137,6 +150,69 @@ export function NotificationCenterModal({
               className="h-5 w-5 accent-amber-400 shrink-0 cursor-pointer"
             />
           </label>
+
+          {/* Voice Payment Alert (Soundbox Mode) — Admin Only */}
+          {audience === 'admin' && onToggleVoiceAlert && (
+            <div className="rounded-2xl border border-emerald-400/35 bg-emerald-500/10 p-3.5 space-y-2.5">
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Volume2 className="w-5 h-5 text-emerald-300 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-semibold text-white">
+                      Voice Payment Alert (Soundbox Mode)
+                    </p>
+                    <p className="text-[11px] text-emerald-100/80 mt-0.5 leading-snug">
+                      Payment aate hi bol kar batayega — jaise Soundbox.
+                    </p>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={voiceAlertEnabled}
+                  onChange={(e) => onToggleVoiceAlert(e.target.checked)}
+                  className="h-5 w-5 accent-emerald-400 shrink-0 cursor-pointer"
+                />
+              </label>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="inline-flex rounded-xl border border-emerald-400/25 bg-[#0a1322] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => onChangeVoiceLang?.('hi-IN')}
+                    className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition ${
+                      voiceAlertLang === 'hi-IN'
+                        ? 'bg-emerald-500/30 text-emerald-200'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    हिंदी (Hindi)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onChangeVoiceLang?.('en-IN')}
+                    className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition ${
+                      voiceAlertLang === 'en-IN'
+                        ? 'bg-emerald-500/30 text-emerald-200'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    English
+                  </button>
+                </div>
+
+                {onTestVoiceAlert && (
+                  <button
+                    type="button"
+                    onClick={onTestVoiceAlert}
+                    className="min-h-[32px] px-3 rounded-xl border border-emerald-400/45 bg-emerald-500/20 hover:bg-emerald-500/30 text-[11px] font-semibold text-emerald-100 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Volume2 className="w-3.5 h-3.5" />
+                    Test Voice
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Notifications List */}
@@ -160,13 +236,14 @@ export function NotificationCenterModal({
               const isRefunded = status === 'refunded';
               const isCancelled = status === 'cancelled';
               const isNewOrder = item.eventType === 'new_order';
+              const isPayment = item.eventType === 'payment_received';
 
               return (
                 <div
                   key={item.id}
                   className={`rounded-2xl border p-3.5 flex items-start gap-3 ${
-                    isCompleted
-                      ? 'border-emerald-400/30 bg-emerald-500/10'
+                    isPayment || isCompleted
+                      ? 'border-emerald-400/35 bg-emerald-500/12'
                       : isRefunded
                         ? 'border-violet-400/35 bg-violet-500/12'
                         : isNewOrder
@@ -178,8 +255,8 @@ export function NotificationCenterModal({
                 >
                   <div
                     className={`h-9 w-9 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${
-                      isCompleted
-                        ? 'bg-emerald-500/20 text-emerald-300'
+                      isPayment || isCompleted
+                        ? 'bg-emerald-500/22 text-emerald-300'
                         : isRefunded
                           ? 'bg-violet-500/20 text-violet-200'
                           : isNewOrder
@@ -189,7 +266,9 @@ export function NotificationCenterModal({
                               : 'bg-sky-500/20 text-sky-300'
                     }`}
                   >
-                    {isNewOrder ? (
+                    {isPayment ? (
+                      <IndianRupee className="w-4 h-4" />
+                    ) : isNewOrder ? (
                       <ShoppingBag className="w-4 h-4" />
                     ) : isCompleted ? (
                       <CheckCircle2 className="w-4 h-4" />

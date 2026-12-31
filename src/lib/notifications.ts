@@ -13,6 +13,7 @@ import {
   type StoredGuestCredentials,
 } from './api';
 import { supabase } from './supabase';
+import { speakPaymentAlert } from './voiceAlerts';
 
 const SUPABASE_URL =
   import.meta.env.VITE_SUPABASE_URL || 'https://kqgumhehevipqdlboqeh.supabase.co';
@@ -684,6 +685,190 @@ export function startAdminOrderWatcher(params: {
             serviceName: String(row.service_name || ''),
             createdAt: String(row.created_at || new Date().toISOString()),
           });
+        },
+      )
+      .subscribe();
+  } catch {
+    channel = null;
+  }
+
+  return () => {
+    stopped = true;
+    window.clearInterval(pollTimer);
+    if (channel) {
+      void supabase.removeChannel(channel).catch(() => undefined);
+    }
+  };
+}
+
+const ADMIN_SEEDED_PAYMENTS_KEY = 'swh_admin_seeded_payments_v1';
+
+function loadAdminSeededPaymentMap(): Record<string, string> | null {
+  try {
+    const raw = window.localStorage.getItem(ADMIN_SEEDED_PAYMENTS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, string>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveAdminSeededPaymentMap(map: Record<string, string>): void {
+  try {
+    const entries = Object.entries(map).slice(-350);
+    window.localStorage.setItem(ADMIN_SEEDED_PAYMENTS_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function buildAdminPaymentNotification(pay: {
+  id: string;
+  guestId: string;
+  amount: number;
+  status: string;
+  utrReference: string;
+  source?: string;
+  createdAt?: string;
+}): OrderNotificationRecord {
+  const amt = Number(pay.amount) || 0;
+  const isApproved = String(pay.status || '').toLowerCase() === 'approved';
+  const cleanAmt = Number.isInteger(amt) ? String(amt) : amt.toFixed(2);
+  return {
+    id: `ADMIN-PAY-${pay.id}-${isApproved ? 'OK' : 'NEW'}`,
+    audience: 'admin',
+    guestId: pay.guestId,
+    orderId: pay.id,
+    eventType: 'payment_received',
+    status: isApproved ? 'approved' : String(pay.status || 'pending'),
+    title: isApproved ? `Payment Received! ₹${cleanAmt}` : `New Payment Request! ₹${cleanAmt}`,
+    body: `${pay.guestId || 'Customer'} · Ref ${pay.utrReference || pay.id}${pay.source === 'webhook' ? ' (Auto)' : ''}`,
+    amount: amt,
+    refundedAmount: 0,
+    serviceName: isApproved ? 'Wallet Auto-Credit' : 'UPI / QR Payment',
+    createdAt: pay.createdAt || new Date().toISOString(),
+  };
+}
+
+export function startAdminPaymentVoiceWatcher(params: {
+  scope?: string;
+  onNotification: (notif: OrderNotificationRecord) => void;
+  onPaymentDetected?: () => void;
+}): () => void {
+  const scope = params.scope || 'admin';
+  let stopped = false;
+
+  const emitPaymentAlert = (notif: OrderNotificationRecord) => {
+    if (stopped || hasSeenNotificationId(notif.id)) return;
+    markNotificationIdSeen(notif.id);
+    appendNotificationToHistory(scope, notif);
+    void triggerSystemNotification(notif);
+    speakPaymentAlert(notif.amount, { status: notif.status });
+    params.onNotification(notif);
+    params.onPaymentDetected?.();
+  };
+
+  const processPayments = (
+    rows: Array<{
+      id: string;
+      guest_id?: string;
+      amount?: number;
+      utr_reference?: string;
+      status?: string;
+      source?: string;
+      created_at?: string;
+    }>,
+  ) => {
+    if (stopped) return;
+    const stored = loadAdminSeededPaymentMap();
+    if (stored === null) {
+      // First load: seed existing payments silently so old payments aren't announced
+      const initial: Record<string, string> = {};
+      for (const r of rows) {
+        if (r?.id) initial[String(r.id)] = String(r.status || 'pending');
+      }
+      saveAdminSeededPaymentMap(initial);
+      return;
+    }
+
+    let changed = false;
+    for (const r of rows) {
+      const pid = String(r?.id || '');
+      if (!pid) continue;
+      const status = String(r.status || 'pending').toLowerCase();
+      const prevStatus = stored[pid];
+      if (prevStatus === status) continue;
+
+      stored[pid] = status;
+      changed = true;
+
+      if (status === 'rejected') continue;
+      // Speak on brand-new payment OR when a pending payment becomes approved automatically
+      if (!prevStatus || (prevStatus !== 'approved' && status === 'approved')) {
+        emitPaymentAlert(
+          buildAdminPaymentNotification({
+            id: pid,
+            guestId: String(r.guest_id || ''),
+            amount: Number(r.amount) || 0,
+            status,
+            utrReference: String(r.utr_reference || ''),
+            source: r.source ? String(r.source) : undefined,
+            createdAt: String(r.created_at || new Date().toISOString()),
+          }),
+        );
+      }
+    }
+    if (changed) {
+      saveAdminSeededPaymentMap(stored);
+    }
+  };
+
+  const pollNow = async () => {
+    if (stopped) return;
+    try {
+      const { data } = await supabase
+        .from('admin_payments')
+        .select('id,guest_id,amount,utr_reference,status,source,created_at')
+        .order('created_at', { ascending: false })
+        .limit(40);
+      if (Array.isArray(data)) {
+        processPayments(data);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  };
+
+  void pollNow();
+  const pollTimer = window.setInterval(() => {
+    void pollNow();
+  }, 10000);
+
+  let channel: ReturnType<typeof supabase.channel> | null = null;
+  try {
+    const channelName = `swh_admin_payments_voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    channel = supabase
+      .channel(channelName)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'admin_payments' },
+        (payload) => {
+          const row = (payload.new || {}) as Record<string, any>;
+          if (!row.id) return;
+          processPayments([
+            {
+              id: String(row.id),
+              guest_id: row.guest_id,
+              amount: Number(row.amount) || 0,
+              utr_reference: row.utr_reference,
+              status: row.status,
+              source: row.source,
+              created_at: row.created_at,
+            },
+          ]);
         },
       )
       .subscribe();
