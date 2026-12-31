@@ -17,8 +17,14 @@ import { supabase } from './supabase';
 
 export type Unsubscribe = () => void;
 
-export const APP_VERSION_CODE = 11;
-export const APP_VERSION_NAME = '1.0.10';
+export const APP_VERSION_CODE = 12;
+export const APP_VERSION_NAME = '1.0.11';
+export const DEFAULT_CLIENT_APK_URL =
+  'https://github.com/uryogirapstar-dotcom/Studio-Wale-Hub/releases/latest/download/Studio-Wale-Hub-Final-Release.apk';
+export const DEFAULT_ADMIN_APK_URL =
+  'https://github.com/uryogirapstar-dotcom/Studio-Wale-Hub/releases/latest/download/SW-Admin-Final-Release.apk';
+export const GITHUB_LATEST_RELEASE_API =
+  'https://api.github.com/repos/uryogirapstar-dotcom/Studio-Wale-Hub/releases/latest';
 export const APP_SETTINGS_COLLECTION = 'app_settings';
 export const APP_SETTINGS_DOC_ID = 'main';
 export const OFFERS_TABLE = 'offers';
@@ -84,8 +90,8 @@ export const DEFAULT_APP_CONTROL: AppControlSettings = {
   maintenanceMessage: 'App is temporarily under maintenance. We will be back shortly.',
   forceUpdateEnabled: false,
   minVersionCode: 1,
-  latestVersionName: '1.0.10',
-  updateUrl: '',
+  latestVersionName: '1.0.11',
+  updateUrl: DEFAULT_CLIENT_APK_URL,
   privacyPolicyUrl: '',
   supportLink: '',
 };
@@ -234,7 +240,7 @@ export function sanitizeAppControl(raw: Partial<AppControlSettings> | undefined 
     forceUpdateEnabled: Boolean(raw?.forceUpdateEnabled),
     minVersionCode: Number.isFinite(minVer) && minVer >= 1 ? Math.min(1000000, Math.round(minVer)) : 1,
     latestVersionName: clampStr(raw?.latestVersionName, 40) || APP_VERSION_NAME,
-    updateUrl: safeHttpsOrEmpty(raw?.updateUrl, 500),
+    updateUrl: safeHttpsOrEmpty(raw?.updateUrl, 500) || DEFAULT_CLIENT_APK_URL,
     privacyPolicyUrl: safeHttpsOrEmpty(raw?.privacyPolicyUrl, 500),
     supportLink: safeHttpsOrEmpty(raw?.supportLink, 500),
   };

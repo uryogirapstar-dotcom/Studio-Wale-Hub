@@ -14,6 +14,9 @@ jobs:
     name: Build ${{ matrix.label }} APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      version_code: ${{ steps.app_meta.outputs.version_code }}
+      version_name: ${{ steps.app_meta.outputs.version_name }}
 
     strategy:
       fail-fast: false
@@ -110,6 +113,15 @@ jobs:
             export GOOGLE_SERVICES_JSON="$GOOGLE_SERVICES_JSON_CLIENT"
           fi
           node scripts/patch-android-apk.mjs
+
+      - name: Read app version metadata
+        id: app_meta
+        run: |
+          set -euo pipefail
+          V_CODE="$(node -e 'const s=require("fs").readFileSync("src/lib/appSettings.ts","utf8"); const m=s.match(/APP_VERSION_CODE\s*=\s*(\d+)/); console.log(m?m[1]:"1");')"
+          V_NAME="$(node -e 'const s=require("fs").readFileSync("src/lib/appSettings.ts","utf8"); const m=s.match(/APP_VERSION_NAME\s*=\s*\x27([^\x27]+)\x27/); console.log(m?m[1]:"1.0.0");')"
+          echo "version_code=$V_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$V_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Build Release APK with Gradle
         working-directory: android
@@ -213,18 +225,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          VER_CODE: ${{ needs.build-apk.outputs.version_code }}
+          VER_NAME: ${{ needs.build-apk.outputs.version_name }}
         run: |
           set -euo pipefail
           ls -lh release-apks/*.apk
+          REL_TITLE="Studio Wale Hub v${VER_NAME} (v${VER_CODE})"
+          REL_NOTES="[SWH_VERSION:${VER_CODE}:${VER_NAME}] Latest release APKs for Studio Wale Hub Client App and SW Admin."
           if gh release view latest --repo "$REPO" >/dev/null 2>&1; then
             gh release upload latest release-apks/*.apk --clobber --repo "$REPO"
-            gh release edit latest --latest --title "Studio Wale Hub Latest APKs" --repo "$REPO"
+            gh release edit latest --latest --title "$REL_TITLE" --notes "$REL_NOTES" --repo "$REPO"
           else
             gh release create latest release-apks/*.apk \
               --repo "$REPO" \
               --target "$GITHUB_SHA" \
               --latest \
-              --title "Studio Wale Hub Latest APKs" \
-              --notes "Latest release APKs for Studio Wale Hub Client App and SW Admin."
+              --title "$REL_TITLE" \
+              --notes "$REL_NOTES"
           fi
 

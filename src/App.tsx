@@ -110,6 +110,7 @@ import {
   DEFAULT_AD_SETTINGS,
   DEFAULT_APP_CONTROL,
   DEFAULT_BROADCAST_NOTIFICATION,
+  DEFAULT_CLIENT_APK_URL,
   DEFAULT_PAYMENT_RULES,
   EMPTY_BANK_DETAILS,
   fetchAppSettingsOnce,
@@ -219,7 +220,8 @@ export default function App() {
   const [showRefer, setShowRefer] = useState(() =>
     isAdminAppMode ? false : Boolean(initialNav.current?.showRefer),
   );
-  const appUpdate = useAppUpdate();
+  const appUpdate = useAppUpdate(IS_ADMIN_ONLY_BUILD || isAdminAppMode);
+  const [dismissedAutoUpdate, setDismissedAutoUpdate] = useState(false);
 
   // Revocable opaque admin session token (password is never stored on device)
   const [adminToken, setAdminTokenState] = useState<string | null>(() =>
@@ -1199,13 +1201,24 @@ export default function App() {
     );
   }
 
-  // Live remote Force Update gate (customer app only)
-  if (
+  const hasRemoteApkUpdate =
+    !isAdminAppMode &&
+    Boolean(appUpdate.apkUpdateInfo && appUpdate.apkUpdateInfo.versionCode > APP_VERSION_CODE);
+  const isMandatoryUpdate =
     !isAdminAppMode &&
     appControl.forceUpdateEnabled &&
-    appControl.minVersionCode > APP_VERSION_CODE
-  ) {
-    const hasUpdateUrl = safeHttps(appControl.updateUrl);
+    appControl.minVersionCode > APP_VERSION_CODE;
+
+  // Live Force Update OR Automatic New GitHub Release Prompt (no manual Admin link needed)
+  if (isMandatoryUpdate || (hasRemoteApkUpdate && !dismissedAutoUpdate)) {
+    const resolvedUpdateUrl = safeHttps(appControl.updateUrl)
+      ? appControl.updateUrl.trim()
+      : appUpdate.apkUpdateInfo?.downloadUrl || DEFAULT_CLIENT_APK_URL;
+    const targetVersionLabel = isMandatoryUpdate
+      ? appControl.latestVersionName || `v${appControl.minVersionCode}`
+      : appUpdate.apkUpdateInfo
+        ? `${appUpdate.apkUpdateInfo.versionName} (v${appUpdate.apkUpdateInfo.versionCode})`
+        : 'Latest';
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center p-6 text-slate-100">
         <div className="max-w-md w-full glossy-card rounded-3xl p-8 text-center space-y-5 border-violet-400/40">
@@ -1216,29 +1229,30 @@ export default function App() {
             <ArrowUpCircle className="w-6 h-6" />
           </div>
           <div className="space-y-2">
-            <h1 className="font-display text-2xl font-bold text-white">Update Required</h1>
+            <h1 className="font-display text-2xl font-bold text-white">
+              {isMandatoryUpdate ? 'Update Required' : 'New Update Available'}
+            </h1>
             <p className="text-sm text-slate-300 leading-relaxed">
-              A newer version ({appControl.latestVersionName || `v${appControl.minVersionCode}`}) is
-              required to continue using STUDIO WALE HUB.
+              Version <span className="font-semibold text-amber-300">{targetVersionLabel}</span> is
+              ready for STUDIO WALE HUB.
             </p>
           </div>
-          {hasUpdateUrl ? (
-            <a
-              href={appControl.updateUrl.trim()}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="gold-button w-full min-h-[48px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2"
-            >
-              Update Now
-              <ExternalLink className="w-4 h-4" />
-            </a>
-          ) : (
+          <a
+            href={resolvedUpdateUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="gold-button w-full min-h-[48px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2"
+          >
+            Update Now
+            <ExternalLink className="w-4 h-4" />
+          </a>
+          {!isMandatoryUpdate && (
             <button
               type="button"
-              onClick={appUpdate.applyUpdate}
-              className="gold-button w-full min-h-[48px] px-5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+              onClick={() => setDismissedAutoUpdate(true)}
+              className="w-full min-h-[44px] px-5 rounded-2xl border border-violet-300/20 bg-[#121633] text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
             >
-              Update App Now
+              Later
             </button>
           )}
           {IS_ADMIN_ONLY_BUILD && adminViewingClient && (

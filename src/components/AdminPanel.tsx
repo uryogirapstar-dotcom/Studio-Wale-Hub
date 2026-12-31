@@ -4369,7 +4369,7 @@ export function AdminPanel({
             </div>
             <div>
               <label htmlFor="ctrl-update-url" className="block text-xs font-medium text-slate-300 mb-1">
-                Update Link (https:// — Play Store / APK download link)
+                Update Link (Auto-filled with permanent GitHub APK link — manual change optional)
               </label>
               <input
                 id="ctrl-update-url"
@@ -4379,7 +4379,7 @@ export function AdminPanel({
                 onChange={(e) =>
                   setAppControl((prev) => ({ ...prev, updateUrl: e.target.value }))
                 }
-                placeholder="https://studio-wale-hub.onrender.com/"
+                placeholder="https://github.com/uryogirapstar-dotcom/Studio-Wale-Hub/releases/latest/download/Studio-Wale-Hub-Final-Release.apk"
                 className="input-dark w-full min-h-[44px] px-3.5 rounded-xl text-sm font-mono"
               />
             </div>
