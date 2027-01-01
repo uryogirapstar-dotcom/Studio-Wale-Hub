@@ -1,14 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Building2,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  ClipboardPaste,
   Clock,
   Copy,
   Download,
   ExternalLink,
+  HelpCircle,
   History,
   QrCode,
   RefreshCw,
@@ -74,6 +79,26 @@ function validateUtrValue(raw: string, isBank: boolean): { ok: boolean; reason: 
     return { ok: false, reason: 'Please enter your real payment UTR, not a sample number.' };
   }
   return { ok: true, reason: 'Valid UTR entered — ready to submit.' };
+}
+
+function extractUtrFromClipboardText(raw: string, isBank: boolean): string | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const twelveDigitMatches = text.match(/\b\d{12}\b/g);
+  if (twelveDigitMatches) {
+    for (const candidate of twelveDigitMatches) {
+      if (validateUtrValue(candidate, isBank).ok) {
+        return candidate;
+      }
+    }
+  }
+  if (isBank && text.length <= 40) {
+    const clean = text.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    if (clean.length >= 8 && clean.length <= 30 && validateUtrValue(clean, true).ok) {
+      return clean;
+    }
+  }
+  return null;
 }
 
 function generateUniqueTxnRef(): string {
@@ -151,6 +176,9 @@ export function AddMoneyModal({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [upiLaunchNote, setUpiLaunchNote] = useState<string | null>(null);
+  const [clipboardAutoNote, setClipboardAutoNote] = useState<string | null>(null);
+  const [pasteFeedback, setPasteFeedback] = useState<string | null>(null);
+  const [showUtrHelp, setShowUtrHelp] = useState(false);
   const [trackedPaymentId, setTrackedPaymentId] = useState<string | null>(null);
   const [trackedFallback, setTrackedFallback] = useState<PaymentRequestRecord | null>(null);
   const [livePaymentOverride, setLivePaymentOverride] = useState<PaymentSettings | null>(null);
@@ -169,6 +197,64 @@ export function AddMoneyModal({
       window.removeEventListener('online', onOnline);
     };
   }, []);
+
+  const tryReadClipboardUtr = useCallback(
+    async (manualTrigger: boolean) => {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
+        if (manualTrigger) {
+          setPasteFeedback('Auto-paste supported nahi hai — UTR box par long-press karke Paste karein.');
+        }
+        return;
+      }
+      try {
+        const clipText = await navigator.clipboard.readText();
+        const extracted = extractUtrFromClipboardText(clipText, selectedMethod === 'bank');
+        if (extracted) {
+          setUtrReference(extracted);
+          setErrorMsg(null);
+          setPasteFeedback(null);
+          setClipboardAutoNote(
+            `Clipboard se UTR (${extracted}) auto-fill ho gaya! Ab niche "Submit Payment & UTR" dabayein.`,
+          );
+          return;
+        }
+        if (manualTrigger) {
+          const fallbackClean = clipText.trim().replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+          if (fallbackClean && fallbackClean.length <= 32) {
+            setUtrReference(fallbackClean);
+            setPasteFeedback(
+              'Clipboard text paste ho gaya — check karein ki ye sahi 12-digit UTR number hai.',
+            );
+          } else {
+            setPasteFeedback(
+              'Clipboard me 12-digit UTR nahi mila. Pehle PhonePe / GPay / Paytm History se UTR copy karein.',
+            );
+            setShowUtrHelp(true);
+          }
+        }
+      } catch {
+        if (manualTrigger) {
+          setPasteFeedback('UTR input box par tap karke long-press → Paste karein.');
+        }
+      }
+    },
+    [selectedMethod],
+  );
+
+  useEffect(() => {
+    if (!open || step !== 'verify') return;
+    const onReturnToApp = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (utrReference.trim()) return;
+      void tryReadClipboardUtr(false);
+    };
+    window.addEventListener('focus', onReturnToApp);
+    document.addEventListener('visibilitychange', onReturnToApp);
+    return () => {
+      window.removeEventListener('focus', onReturnToApp);
+      document.removeEventListener('visibilitychange', onReturnToApp);
+    };
+  }, [open, step, utrReference, tryReadClipboardUtr]);
 
   // Live Supabase fetch + realtime subscription (app_settings) whenever modal opens
   useEffect(() => {
@@ -273,12 +359,16 @@ export function AddMoneyModal({
       document.body.removeChild(link);
       if (shouldRevoke) URL.revokeObjectURL(href);
     } catch {
-      window.open(src, '_blank', 'noopener,noreferrer');
+      setErrorMsg('QR download blocked by device — screenshot QR or tap Copy UPI ID below.');
     }
   }
 
   function handleGenerateQrOrPay(method: PaymentMethodId) {
     setErrorMsg(null);
+    setUpiLaunchNote(null);
+    setClipboardAutoNote(null);
+    setPasteFeedback(null);
+    setShowUtrHelp(false);
     if (!isValidAmount) {
       setErrorMsg(`Minimum amount is ₹${MIN_DEPOSIT_INR}.`);
       return;
@@ -321,8 +411,9 @@ export function AddMoneyModal({
       setErrorMsg('Payment was cancelled or failed in the UPI app.');
       return;
     }
+    setShowUtrHelp(true);
     setUpiLaunchNote(
-      'UPI app wapas switch ho gaya. Agar payment ho gaya hai to UPI app ki History se 12-digit UTR copy karke niche daalein (aage se Download QR use karne par screen auto-close nahi hogi).',
+      'UPI app se wapas aa gaye hain. Agar payment ho gaya hai aur UTR copy nahi kiya, to PhonePe / GPay / Paytm History se 12-digit UTR copy karein aur yahan Paste UTR dabayein.',
     );
   }
 
@@ -369,6 +460,10 @@ export function AddMoneyModal({
     setStep('pay');
     setSelectedMethod('all_upi');
     setErrorMsg(null);
+    setUpiLaunchNote(null);
+    setClipboardAutoNote(null);
+    setPasteFeedback(null);
+    setShowUtrHelp(false);
     setTrackedPaymentId(null);
     setTrackedFallback(null);
     onClose();
@@ -747,7 +842,7 @@ export function AddMoneyModal({
             <div className="rounded-2xl bg-[#0a0d22]/85 border border-violet-300/14 p-3 flex items-start gap-2.5 text-xs text-slate-300">
               <ShieldCheck className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
               <p className="leading-relaxed">
-                Pay via QR or UPI and enter your 12-digit UTR — verified deposits credit automatically or after quick admin review.
+                Payment karne ke baad PhonePe / GPay / Paytm se <strong>12-digit UTR zaroor copy karein</strong> — app par wapas aate hi UTR auto-fill / paste karke submit karein.
               </p>
             </div>
           </div>
@@ -756,16 +851,35 @@ export function AddMoneyModal({
         {/* STEP 2: Dynamic UPI QR Code with Unique Txn ID + UPI Intent + UTR Submit */}
         {step === 'verify' && (
           <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="rounded-2xl border border-amber-400/35 bg-amber-500/10 p-3 flex items-start gap-2.5">
-              <Clock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-              <div className="text-xs text-amber-100 leading-relaxed">
-                <p className="font-semibold text-amber-200">
-                  Amount: {formatINR(parsedAmount)} · Ref: <span className="font-mono">{txnRef}</span>
-                </p>
-                <p>
-                  Scan QR or pay via any UPI app, then enter your real 12-digit UTR below for server verification.
-                </p>
+            <div className="rounded-2xl border border-amber-400/45 bg-gradient-to-br from-amber-500/18 to-orange-500/10 p-3.5 space-y-2.5">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                <div className="text-xs text-amber-100 leading-relaxed">
+                  <p className="font-bold text-amber-200">
+                    {selectedMethod === 'bank'
+                      ? `Pay ${formatINR(parsedAmount)} & UTR/Ref Copy Karein · ${txnRef}`
+                      : `Zaroori: Pay ${formatINR(parsedAmount)} ke baad UTR Copy zaroor karein!`}
+                  </p>
+                  <p className="text-[11px] text-amber-100/90 mt-0.5">
+                    {selectedMethod === 'bank'
+                      ? 'Bank transfer ke baad 8+ digit Reference / UTR number copy karke niche paste karein.'
+                      : 'PhonePe / GPay / Paytm me payment complete hote hi 12-digit UTR copy karein, fir yahan aayein (auto-fill ho jayega).'}
+                  </p>
+                </div>
               </div>
+              {selectedMethod !== 'bank' && (
+                <div className="grid grid-cols-3 gap-1.5 text-[10px] font-semibold text-center">
+                  <div className="rounded-lg bg-[#0d1027]/75 border border-amber-300/20 px-2 py-1.5 text-amber-200">
+                    1. Pay {formatINR(parsedAmount)}
+                  </div>
+                  <div className="rounded-lg bg-[#0d1027]/75 border border-amber-300/35 px-2 py-1.5 text-white">
+                    2. Copy 12-Digit UTR
+                  </div>
+                  <div className="rounded-lg bg-[#0d1027]/75 border border-emerald-400/30 px-2 py-1.5 text-emerald-300">
+                    3. Auto-Fill / Submit
+                  </div>
+                </div>
+              )}
             </div>
 
             {selectedMethod === 'bank' && effectiveBank ? (
@@ -965,10 +1079,27 @@ export function AddMoneyModal({
                 </div>
               )}
 
+              {clipboardAutoNote && (
+                <div className="rounded-2xl border border-emerald-400/45 bg-emerald-500/14 p-3 text-xs text-emerald-200 flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
+                  <span>{clipboardAutoNote}</span>
+                </div>
+              )}
+
               <div>
-                <label htmlFor="deposit-utr" className="block text-sm font-semibold text-white mb-1.5">
-                  UTR / Transaction Reference ID <span className="text-rose-300">*</span>
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label htmlFor="deposit-utr" className="block text-sm font-semibold text-white">
+                    UTR / Transaction Reference ID <span className="text-rose-300">*</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void tryReadClipboardUtr(true)}
+                    className="min-h-[30px] px-2.5 rounded-lg border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-[11px] font-semibold text-amber-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5" />
+                    <span>Paste UTR</span>
+                  </button>
+                </div>
                 <input
                   id="deposit-utr"
                   type="text"
@@ -978,9 +1109,11 @@ export function AddMoneyModal({
                   value={utrReference}
                   onChange={(e) => {
                     setErrorMsg(null);
+                    setClipboardAutoNote(null);
+                    setPasteFeedback(null);
                     setUtrReference(e.target.value);
                   }}
-                  placeholder={selectedMethod === 'bank' ? 'Enter IMPS/NEFT Reference ID' : 'Enter 12-digit UTR after payment'}
+                  placeholder={selectedMethod === 'bank' ? 'Enter IMPS/NEFT Reference ID' : '12-digit UTR yahan paste ya type karein'}
                   className="input-dark w-full min-h-[48px] px-4 rounded-2xl text-sm font-mono uppercase"
                 />
                 <p
@@ -990,6 +1123,45 @@ export function AddMoneyModal({
                 >
                   {utrValidation.reason}
                 </p>
+                {pasteFeedback && (
+                  <p className="text-[11px] mt-1 text-amber-200/95">{pasteFeedback}</p>
+                )}
+
+                {selectedMethod !== 'bank' && (
+                  <div className="mt-2.5 rounded-xl border border-violet-300/18 bg-[#0b0e24]/85 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowUtrHelp((prev) => !prev)}
+                      className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left text-xs font-semibold text-amber-200 hover:bg-[#13183b]/70 cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <HelpCircle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        <span>Bina UTR copy kiye wapas aa gaye? Yahan dekhein UTR kahan milega</span>
+                      </span>
+                      {showUtrHelp ? (
+                        <ChevronUp className="w-4 h-4 text-slate-300 shrink-0" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 text-slate-300 shrink-0" />
+                      )}
+                    </button>
+                    {showUtrHelp && (
+                      <div className="px-3 pb-3 pt-1 space-y-1.5 text-[11px] text-slate-200 border-t border-violet-300/12 leading-relaxed">
+                        <p>
+                          <strong className="text-violet-200">PhonePe:</strong> App kholein → Neeche <strong>History</strong> → Last payment kholein → <strong>UTR</strong> ke side me <strong>Copy</strong> dabayein.
+                        </p>
+                        <p>
+                          <strong className="text-sky-200">Google Pay (GPay):</strong> App kholein → Last payment par tap karein → <strong>UPI transaction ID</strong> (12 digit) copy karein.
+                        </p>
+                        <p>
+                          <strong className="text-cyan-200">Paytm:</strong> App kholein → <strong>Balance & History</strong> → Last payment kholein → <strong>UPI Ref No.</strong> copy karein.
+                        </p>
+                        <p className="text-emerald-300/95 pt-0.5">
+                          Copy karke is app par wapas aayenge to UTR apne aap bhar jayega (ya upar <strong>Paste UTR</strong> dabayein).
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>

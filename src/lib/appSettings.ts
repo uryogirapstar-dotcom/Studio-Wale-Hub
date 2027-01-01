@@ -17,8 +17,8 @@ import { supabase } from './supabase';
 
 export type Unsubscribe = () => void;
 
-export const APP_VERSION_CODE = 13;
-export const APP_VERSION_NAME = '1.0.12';
+export const APP_VERSION_CODE = 14;
+export const APP_VERSION_NAME = '1.0.13';
 export const DEFAULT_CLIENT_APK_URL =
   'https://github.com/uryogirapstar-dotcom/Studio-Wale-Hub/releases/latest/download/Studio-Wale-Hub-Final-Release.apk';
 export const DEFAULT_ADMIN_APK_URL =
@@ -90,7 +90,7 @@ export const DEFAULT_APP_CONTROL: AppControlSettings = {
   maintenanceMessage: 'App is temporarily under maintenance. We will be back shortly.',
   forceUpdateEnabled: false,
   minVersionCode: 1,
-  latestVersionName: '1.0.12',
+  latestVersionName: '1.0.13',
   updateUrl: DEFAULT_CLIENT_APK_URL,
   privacyPolicyUrl: '',
   supportLink: '',
